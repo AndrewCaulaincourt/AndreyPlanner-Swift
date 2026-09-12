@@ -1,0 +1,6 @@
+PASS: 250 Python → Swift differential schedule cases
+PASS: old SQLite tasks/messages/drafts/plans/events read by Swift without conversion
+PASS: Swift-created task read and completed in Python; status read back in Swift
+PASS: Python reference rejects native schema v2 without downgrading it
+PASS: future schema remains untouched after rejected Python open
+PASS: no user database opened; all data created inside a temporary directory

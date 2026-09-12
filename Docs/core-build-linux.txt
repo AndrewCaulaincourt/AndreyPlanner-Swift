@@ -1,0 +1,4 @@
+[0/1] Planning build
+Building for debugging...
+[0/2] Write swift-version--1BA0962812E73E12.txt
+Build of product 'PlannerTool' complete! (0.11s)

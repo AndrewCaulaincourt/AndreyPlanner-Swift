@@ -1,0 +1,7 @@
+NOTE: Linux uses swift-corelibs-foundation. Proxies cleared in test process; macOS CFNetwork proxy controls are NOT verified here.
+PASS: actual Swift URLSession /api/tags, ready
+PASS: actual Swift URLSession /api/tags, missing
+PASS: actual Swift URLSession /api/tags, redirect
+PASS: actual Swift URLSession /api/tags, large
+PASS: actual Swift URLSession /api/tags, broken
+PASS: actual Swift URLSession POST /api/chat with structured response and no tools

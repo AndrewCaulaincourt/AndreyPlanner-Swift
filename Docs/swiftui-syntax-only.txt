@@ -1,0 +1,2 @@
+PASS: swiftc -frontend -parse Sources/PlannerApp/AndreyPlannerApp.swift Sources/PlannerApp/AppModel.swift Sources/PlannerApp/AssistantView.swift Sources/PlannerApp/RootView.swift Sources/PlannerApp/SettingsView.swift Sources/PlannerApp/TasksView.swift Sources/PlannerApp/Theme.swift Sources/PlannerApp/TodayView.swift
+Syntax only. Apple SDK, SwiftUI type checking, macOS linking, and rendering NOT tested.
