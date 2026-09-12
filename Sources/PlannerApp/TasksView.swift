@@ -5,45 +5,50 @@ import PlannerCore
 
 @MainActor struct TasksView:View {
     @EnvironmentObject private var model:AppModel
+    @Environment(\.plannerLayout) private var layout
     @FocusState private var searchFocused:Bool
     @State private var archiveCandidate:PlannerTask?
     var body:some View {
         ScrollView {
-            VStack(alignment:.leading,spacing:22) {
+            VStack(alignment:.leading,spacing:layout.scaled(22)) {
                 HStack {
-                    VStack(alignment:.leading,spacing:9) {
-                        Text("От мысли к результату").font(.system(size:11)).foregroundStyle(.secondary)
-                        Text("Твои задачи").font(.system(size:34,weight:.bold)).tracking(-1)
-                        Text("Один понятный следующий шаг.").font(.system(size:12)).foregroundStyle(.secondary)
+                    VStack(alignment:.leading,spacing:layout.scaled(9)) {
+                        Text("От мысли к результату").plannerFont(size:11).foregroundStyle(.secondary)
+                        Text("Твои задачи").plannerFont(size:34,weight:.bold).tracking(-layout.scaled(1))
+                        Text("Один понятный следующий шаг.").plannerFont(size:12).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button { model.newTask() } label: { Label("Новая задача",systemImage:"plus") }
                         .buttonStyle(PlannerPrimaryStyle()).disabled(!model.dataReady)
-                }.padding(.vertical,9)
-                HStack(spacing:14) {
-                    Picker("Статус",selection:$model.taskStatus) {
-                        Text("В работе").tag("todo"); Text("Выполнено").tag("done"); Text("Архив").tag("archived")
-                    }.pickerStyle(.segmented).frame(width:330)
-                    Spacer(minLength:0)
-                    Picker("Проект",selection:$model.projectFilter) {
-                        Text("Все проекты").tag("")
-                        ForEach(model.projects,id:\.self) { Text($0).tag($0) }
-                    }.labelsHidden().frame(maxWidth:190)
+                }.padding(.vertical,layout.scaled(9))
+                ViewThatFits(in:.horizontal) {
+                    HStack(spacing:layout.scaled(14)) {
+                        statusPicker.frame(width:layout.scaled(330))
+                        Spacer(minLength:0)
+                        projectPicker.frame(width:layout.scaled(190))
+                    }
+                    VStack(alignment:.leading,spacing:layout.scaled(10)) {
+                        statusPicker.frame(maxWidth:.infinity)
+                        projectPicker.frame(maxWidth:.infinity)
+                    }
                 }
-                HStack(spacing:9) {
-                    Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                HStack(spacing:layout.scaled(9)) {
+                    Image(systemName:"magnifyingglass").plannerFont(size:13).foregroundStyle(.secondary)
                     TextField("Название, результат или проект",text:$model.search)
-                        .textFieldStyle(.plain).focused($searchFocused).accessibilityLabel("Поиск задач")
+                        .plannerFont(size:13).textFieldStyle(.plain).focused($searchFocused).accessibilityLabel("Поиск задач")
                     if !model.search.isEmpty {
-                        Button { model.search = "" } label: { Image(systemName:"xmark.circle.fill").foregroundStyle(.tertiary) }
+                        Button { model.search = "" } label: {
+                            Image(systemName:"xmark.circle.fill").plannerFont(size:13).foregroundStyle(.tertiary)
+                        }
                             .buttonStyle(.plain).accessibilityLabel("Очистить поиск").help("Очистить поиск")
                     }
-                }.padding(13).background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:11))
-                    .overlay(RoundedRectangle(cornerRadius:11).strokeBorder(Color.primary.opacity(0.06)))
+                }.padding(layout.scaled(13))
+                    .background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:layout.scaled(11)))
+                    .overlay(RoundedRectangle(cornerRadius:layout.scaled(11)).strokeBorder(Color.primary.opacity(0.06)))
                 if model.isReloading {
-                    HStack(spacing:9) {
-                        ProgressView().controlSize(.small)
-                        Text("Обновляю список задач…").font(.system(size:11)).foregroundStyle(.secondary)
+                    HStack(spacing:layout.scaled(9)) {
+                        ProgressView().controlSize(layout.controlSize)
+                        Text("Обновляю список задач…").plannerFont(size:11).foregroundStyle(.secondary)
                     }
                     .accessibilityElement(children:.combine)
                     .accessibilityLabel("Обновляю список задач")
@@ -60,15 +65,15 @@ import PlannerCore
                         }
                     }
                 } else {
-                    LazyVStack(spacing:12) {
+                    LazyVStack(spacing:layout.scaled(12)) {
                         ForEach(model.filteredTasks) { task in
                             TaskRowView(task:task,onArchive:{archiveCandidate = task})
                         }
                     }
                 }
                 Text(model.taskStatus == "archived" ? "Архивные задачи можно вернуть в работу. Запись и её история сохраняются." : "Выполненные задачи можно вернуть в работу. «Убрать» переносит запись в архив.")
-                    .font(.system(size:11)).foregroundStyle(.secondary).padding(.vertical,10)
-            }.padding(28).frame(maxWidth:1200).frame(maxWidth:.infinity)
+                    .plannerFont(size:11).foregroundStyle(.secondary).padding(.vertical,layout.scaled(10))
+            }.padding(layout.scaled(28)).frame(maxWidth:layout.scaled(1200)).frame(maxWidth:.infinity)
         }
         .onReceive(NotificationCenter.default.publisher(for:.focusTaskSearch)) { _ in searchFocused = true }
         .confirmationDialog("Убрать задачу из списка?",isPresented:Binding(get:{archiveCandidate != nil},set:{if !$0 {archiveCandidate = nil}}),titleVisibility:.visible) {
@@ -78,36 +83,49 @@ import PlannerCore
             Button("Отмена",role:.cancel) { archiveCandidate = nil }
         } message: { Text("Запись останется в экспорте данных. Связанные планы потребуется пересобрать.") }
     }
+    private var statusPicker:some View {
+        Picker("Статус",selection:$model.taskStatus) {
+            Text("В работе").tag("todo"); Text("Выполнено").tag("done"); Text("Архив").tag("archived")
+        }.pickerStyle(.segmented).plannerFont(size:12)
+    }
+    private var projectPicker:some View {
+        Picker("Проект",selection:$model.projectFilter) {
+            Text("Все проекты").tag("")
+            ForEach(model.projects,id:\.self) { Text($0).tag($0) }
+        }.labelsHidden().plannerFont(size:12)
+    }
 }
 
 @MainActor struct TaskRowView:View {
     @EnvironmentObject private var model:AppModel
+    @Environment(\.plannerLayout) private var layout
     var task:PlannerTask
     var onArchive:()->Void
     private var isArchived:Bool { task.status == "archived" }
     var body:some View {
         PlannerCard(padding:19) {
-            HStack(alignment:.top,spacing:14) {
+            HStack(alignment:.top,spacing:layout.scaled(14)) {
                 Button {
                     if isArchived { model.restore(task) } else { model.toggle(task) }
                 } label: {
                     Image(systemName:isArchived ? "arrow.uturn.backward.circle" : task.status == "done" ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size:23,weight:.light))
+                        .plannerFont(size:23,weight:.light)
                         .foregroundStyle(isArchived ? PlannerTheme.blue : task.status == "done" ? Color.green : Color.secondary.opacity(0.5))
-                }.buttonStyle(.plain).padding(.top,2)
+                }.buttonStyle(.plain).padding(.top,layout.scaled(2))
                     .accessibilityLabel(isArchived ? "Восстановить задачу и вернуть в работу" : task.status == "done" ? "Вернуть задачу в работу" : "Отметить задачу выполненной")
-                VStack(alignment:.leading,spacing:10) {
+                VStack(alignment:.leading,spacing:layout.scaled(10)) {
                     if isArchived {
-                        Text(task.title).font(.system(size:14,weight:.semibold)).strikethrough(task.status == "done")
+                        Text(task.title).plannerFont(size:14,weight:.semibold).strikethrough(task.status == "done")
                             .multilineTextAlignment(.leading).frame(maxWidth:.infinity,alignment:.leading)
                     } else {
                         Button { model.edit(task) } label: {
-                            Text(task.title).font(.system(size:14,weight:.semibold)).strikethrough(task.status == "done")
+                            Text(task.title).plannerFont(size:14,weight:.semibold).strikethrough(task.status == "done")
                                 .multilineTextAlignment(.leading).frame(maxWidth:.infinity,alignment:.leading)
                         }.buttonStyle(.plain)
                     }
                     if !task.result.isEmpty {
-                        Text(task.result).font(.system(size:12)).foregroundStyle(.secondary).lineSpacing(3).lineLimit(3).textSelection(.enabled)
+                        Text(task.result).plannerFont(size:12).foregroundStyle(.secondary)
+                            .lineSpacing(layout.scaled(3)).lineLimit(3).textSelection(.enabled)
                     }
                     TaskBadgesView(input:task.input)
                 }
@@ -120,7 +138,7 @@ import PlannerCore
                         Divider()
                         Button("Убрать…",role:.destructive,action:onArchive)
                     }
-                } label: { Image(systemName:"ellipsis").font(.system(size:17)) }
+                } label: { Image(systemName:"ellipsis").plannerFont(size:17) }
                     .menuStyle(.borderlessButton).fixedSize()
                     .accessibilityLabel("Действия с задачей \(task.title)").help("Действия с задачей")
             }
@@ -128,11 +146,12 @@ import PlannerCore
     }
 }
 struct TaskBadgesView:View {
+    @Environment(\.plannerLayout) private var layout
     var input:TaskInput
     var body:some View {
         ViewThatFits(in:.horizontal) {
-            HStack(spacing:6) { badges }
-            VStack(alignment:.leading,spacing:6) { badges }
+            HStack(spacing:layout.scaled(6)) { badges }
+            VStack(alignment:.leading,spacing:layout.scaled(6)) { badges }
         }
     }
     @ViewBuilder private var badges:some View {
@@ -153,6 +172,7 @@ struct TaskBadgesView:View {
 @MainActor struct TaskEditorView:View {
     @EnvironmentObject private var model:AppModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.plannerLayout) private var layout
     let item:TaskEditorItem
     @State private var input:TaskInput
     @State private var minutes:String
@@ -171,76 +191,83 @@ struct TaskBadgesView:View {
     }
     var body:some View {
         VStack(alignment:.leading,spacing:0) {
-            HStack {
+            HStack(spacing:layout.scaled(8)) {
                 IconTile(symbol:item.draftID != nil ? "sparkles" : "checkmark.square",tint:item.draftID != nil ? .purple : .blue,size:34)
-                VStack(alignment:.leading,spacing:5) {
-                    Text(item.title).font(.system(size:21,weight:.semibold))
+                VStack(alignment:.leading,spacing:layout.scaled(5)) {
+                    Text(item.title).plannerFont(size:21,weight:.semibold)
                     Text(item.draftID != nil ? "Проверь результат, время и срок." : "Один проверяемый результат.")
-                        .font(.system(size:11)).foregroundStyle(.secondary)
+                        .plannerFont(size:11).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button { requestDismiss() } label: { Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary).font(.system(size:20)) }
+                Button { requestDismiss() } label: {
+                    Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary).plannerFont(size:20)
+                }
                     .buttonStyle(.plain).accessibilityLabel("Закрыть редактор").disabled(saving)
-            }.padding(24)
+            }.padding(layout.scaled(24))
             Divider()
             ScrollView {
-                VStack(alignment:.leading,spacing:18) {
+                VStack(alignment:.leading,spacing:layout.scaled(18)) {
                     FieldCaption("Что сделать") {
-                        TextField("Например, проверить воспроизведение аудиосессии",text:$input.title).focused($titleFocused)
+                        TextField("Например, проверить воспроизведение аудиосессии",text:$input.title)
+                            .plannerFont(size:13).focused($titleFocused)
                     }
                     FieldCaption("Проект") {
-                        HStack {
-                            TextField("Название проекта",text:$input.project)
+                        HStack(spacing:layout.scaled(8)) {
+                            TextField("Название проекта",text:$input.project).plannerFont(size:13)
                             if !model.projects.isEmpty {
                                 Menu { ForEach(model.projects,id:\.self) { project in Button(project){input.project = project} } }
-                                label:{Image(systemName:"chevron.down")}.fixedSize().help("Выбрать существующий проект")
+                                label:{Image(systemName:"chevron.down").plannerFont(size:13)}.fixedSize().help("Выбрать существующий проект")
                             }
                         }
                     }
                     FieldCaption("Как понять, что готово") {
-                        TextEditor(text:$input.result).frame(height:105).font(.system(size:13))
-                            .scrollContentBackground(.hidden).padding(8)
-                            .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:9))
-                            .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(Color.primary.opacity(0.08)))
+                        TextEditor(text:$input.result).frame(height:layout.scaled(105)).plannerFont(size:13)
+                            .scrollContentBackground(.hidden).padding(layout.scaled(8))
+                            .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:layout.scaled(9)))
+                            .overlay(RoundedRectangle(cornerRadius:layout.scaled(9)).strokeBorder(Color.primary.opacity(0.08)))
                     }
-                    HStack(spacing:16) {
-                        FieldCaption("Осталось работы, мин") { TextField("30",text:$minutes).accessibilityLabel("Оставшаяся длительность в минутах") }
+                    HStack(spacing:layout.scaled(16)) {
+                        FieldCaption("Осталось работы, мин") {
+                            TextField("30",text:$minutes).plannerFont(size:13).accessibilityLabel("Оставшаяся длительность в минутах")
+                        }
                         FieldCaption("Приоритет") {
                             Picker("Приоритет",selection:$input.priority) {
                                 Text("Высокий").tag(1); Text("Обычный").tag(2); Text("Низкий").tag(3)
-                            }.labelsHidden()
+                            }.labelsHidden().plannerFont(size:13)
                         }
                     }
-                    HStack {
-                        Toggle("Есть срок",isOn:$hasDeadline).toggleStyle(.switch).controlSize(.small)
+                    HStack(spacing:layout.scaled(8)) {
+                        Toggle("Есть срок",isOn:$hasDeadline).toggleStyle(.switch).controlSize(layout.controlSize)
                         Spacer()
-                        if hasDeadline { DatePicker("Срок",selection:$deadline,displayedComponents:.date).labelsHidden() }
-                    }.font(.system(size:12))
+                        if hasDeadline {
+                            DatePicker("Срок",selection:$deadline,displayedComponents:.date).labelsHidden().plannerFont(size:12)
+                        }
+                    }.plannerFont(size:12)
                     if item.taskID != nil {
                         Text("Изменения сбросят связанные планы дней. Их нужно будет пересобрать. Завершение отмечается отдельно.")
-                            .font(.system(size:11)).foregroundStyle(.secondary).lineSpacing(4)
+                            .plannerFont(size:11).foregroundStyle(.secondary).lineSpacing(layout.scaled(4))
                     }
-                    if let error { Text(error).font(.system(size:12)).foregroundStyle(.red).textSelection(.enabled) }
+                    if let error { Text(error).plannerFont(size:12).foregroundStyle(.red).textSelection(.enabled) }
                     if !model.dataReady, model.startupError != nil {
                         Text("База перешла в режим восстановления. Введённые данные оставлены в редакторе: их можно скопировать перед закрытием.")
-                            .font(.system(size:12)).foregroundStyle(.orange).textSelection(.enabled)
+                            .plannerFont(size:12).foregroundStyle(.orange).textSelection(.enabled)
                     }
-                }.textFieldStyle(.roundedBorder).padding(24)
+                }.textFieldStyle(.roundedBorder).padding(layout.scaled(24))
             }.disabled(saving)
             Divider()
-            HStack {
-                Text("Сохраняется только на этом Mac").font(.system(size:11)).foregroundStyle(.secondary)
+            HStack(spacing:layout.scaled(8)) {
+                Text("Сохраняется только на этом Mac").plannerFont(size:11).foregroundStyle(.secondary)
                 Spacer()
                 Button("Отмена") { requestDismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
                 Button(action:save) {
                     if saving {
-                        HStack(spacing:7) { ProgressView().controlSize(.small); Text("Сохраняю…") }
+                        HStack(spacing:layout.scaled(7)) { ProgressView().controlSize(layout.controlSize); Text("Сохраняю…") }
                     }
                     else { Text("Сохранить задачу") }
                 }.buttonStyle(PlannerPrimaryStyle()).keyboardShortcut(.defaultAction).disabled(saving || !model.dataReady)
                     .accessibilityLabel(saving ? "Сохраняю задачу" : "Сохранить задачу")
-            }.padding(20)
-        }.frame(width:570,height:620)
+            }.padding(layout.scaled(20))
+        }.frame(width:layout.scaled(570),height:layout.scaled(620))
             .onAppear {
                 titleFocused = true
                 model.updateTaskEditorDirty(hasUnsavedChanges,editorID:item.id)

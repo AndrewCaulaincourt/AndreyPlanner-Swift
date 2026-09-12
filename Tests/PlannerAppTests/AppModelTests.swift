@@ -61,6 +61,36 @@ private func waitForChatStart(_ gate:ChatGate,timeout:TimeInterval = 5) async ->
     return await gate.hasStarted()
 }
 
+final class PlannerLayoutMetricsTests:XCTestCase {
+    func testScaleIsCompactAtMinimumInterpolatedOnDesktopAndCappedOnLargeScreens() {
+        let compact = PlannerLayoutMetrics(viewport:CGSize(width:900,height:660))
+        XCTAssertEqual(compact.expansion,0,accuracy:0.0001)
+        XCTAssertEqual(compact.scale,1,accuracy:0.0001)
+
+        let desktop = PlannerLayoutMetrics(viewport:CGSize(width:1440,height:900))
+        XCTAssertEqual(desktop.expansion,2.0 / 3.0,accuracy:0.0001)
+        XCTAssertEqual(desktop.scale,1.16,accuracy:0.0001)
+
+        let large = PlannerLayoutMetrics(viewport:CGSize(width:2560,height:1440))
+        XCTAssertEqual(large.expansion,1,accuracy:0.0001)
+        XCTAssertEqual(large.scale,PlannerLayoutMetrics.maximumScale,accuracy:0.0001)
+    }
+
+    func testSidebarAndElementMetricsGrowWithoutChangingCompactBaseline() {
+        let compact = PlannerLayoutMetrics(viewport:CGSize(width:900,height:660))
+        XCTAssertEqual(compact.sidebarMinimum,205,accuracy:0.0001)
+        XCTAssertEqual(compact.sidebarIdeal,225,accuracy:0.0001)
+        XCTAssertEqual(compact.sidebarMaximum,280,accuracy:0.0001)
+        XCTAssertEqual(compact.scaled(22),22,accuracy:0.0001)
+
+        let large = PlannerLayoutMetrics(viewport:CGSize(width:2560,height:1440))
+        XCTAssertEqual(large.sidebarMinimum,240,accuracy:0.0001)
+        XCTAssertEqual(large.sidebarIdeal,300,accuracy:0.0001)
+        XCTAssertEqual(large.sidebarMaximum,360,accuracy:0.0001)
+        XCTAssertEqual(large.scaled(22),27.5,accuracy:0.0001)
+    }
+}
+
 final class AppModelTests:XCTestCase {
     func testTerminationDecisionRequiresConfirmationOnlyForActiveRisk() {
         XCTAssertEqual(PlannerTerminationState().decision,.terminateImmediately)

@@ -280,7 +280,7 @@
 				"CODE_SIGN_IDENTITY" = "-";
 				"CODE_SIGN_STYLE" = "Manual";
 				"COMBINE_HIDPI_IMAGES" = "YES";
-				"CURRENT_PROJECT_VERSION" = "5";
+				"CURRENT_PROJECT_VERSION" = "6";
 				"ENABLE_APP_SANDBOX" = "NO";
 				"ENABLE_USER_SCRIPT_SANDBOX" = "NO";
 				"EXECUTABLE_NAME" = "AndreyPlannerApp";
@@ -290,7 +290,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				"MARKETING_VERSION" = "0.4.1";
+				"MARKETING_VERSION" = "0.4.2";
 				"PRODUCT_BUNDLE_IDENTIFIER" = "local.andrey.planner";
 				"PRODUCT_NAME" = "AndreyPlanner";
 				"SUPPORTED_PLATFORMS" = "macosx";
@@ -325,7 +325,7 @@
 				"CODE_SIGN_IDENTITY" = "-";
 				"CODE_SIGN_STYLE" = "Manual";
 				"COMBINE_HIDPI_IMAGES" = "YES";
-				"CURRENT_PROJECT_VERSION" = "5";
+				"CURRENT_PROJECT_VERSION" = "6";
 				"ENABLE_APP_SANDBOX" = "NO";
 				"ENABLE_USER_SCRIPT_SANDBOX" = "NO";
 				"EXECUTABLE_NAME" = "AndreyPlannerApp";
@@ -335,7 +335,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				"MARKETING_VERSION" = "0.4.1";
+				"MARKETING_VERSION" = "0.4.2";
 				"PRODUCT_BUNDLE_IDENTIFIER" = "local.andrey.planner";
 				"PRODUCT_NAME" = "AndreyPlanner";
 				"SUPPORTED_PLATFORMS" = "macosx";
