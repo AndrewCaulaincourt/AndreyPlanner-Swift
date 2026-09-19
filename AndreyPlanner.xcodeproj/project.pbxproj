@@ -65,6 +65,26 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "4856B0C7C7E723E621A614EA";
 		};
+		"B7A1E5C9D3F24768A0BC129E" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "Sources/PlannerApp/ProjectsView.swift";
+			"sourceTree" = "<group>";
+		};
+		"C8D2F6A0E4B35879A1CD230F" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "B7A1E5C9D3F24768A0BC129E";
+		};
+		"9F39AB35C05B4B6E9E0F1221" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "Sources/PlannerApp/ProjectNotesView.swift";
+			"sourceTree" = "<group>";
+		};
+		"A1476A51B9E64F2694F6B36D" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "9F39AB35C05B4B6E9E0F1221";
+		};
 		"93E55B251DFEC35A07130C82" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -179,6 +199,8 @@
 				"60CE3A5EC7B9881EB2FAB3D7",
 				"DCAFE8E0087B959540892FB8",
 				"4856B0C7C7E723E621A614EA",
+				"B7A1E5C9D3F24768A0BC129E",
+				"9F39AB35C05B4B6E9E0F1221",
 				"93E55B251DFEC35A07130C82",
 				"679877BBCA12A3216BBD020B",
 				"F54D5A1D05E788A626D67E5B",
@@ -220,6 +242,8 @@
 				"12217B7026D199B2B10A0079",
 				"7570447207327847E760A63C",
 				"346E0A19EBF14E786911CE5F",
+				"C8D2F6A0E4B35879A1CD230F",
+				"A1476A51B9E64F2694F6B36D",
 				"42EBE40C854C6716F705A2D0",
 				"141A0614B9ACC87C447F5AFF",
 				"E87E9CBDA3C95584ADE28E25",
@@ -280,7 +304,7 @@
 				"CODE_SIGN_IDENTITY" = "-";
 				"CODE_SIGN_STYLE" = "Manual";
 				"COMBINE_HIDPI_IMAGES" = "YES";
-				"CURRENT_PROJECT_VERSION" = "6";
+				"CURRENT_PROJECT_VERSION" = "7";
 				"ENABLE_APP_SANDBOX" = "NO";
 				"ENABLE_USER_SCRIPT_SANDBOX" = "NO";
 				"EXECUTABLE_NAME" = "AndreyPlannerApp";
@@ -290,7 +314,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				"MARKETING_VERSION" = "0.4.2";
+				"MARKETING_VERSION" = "0.5.0";
 				"PRODUCT_BUNDLE_IDENTIFIER" = "local.andrey.planner";
 				"PRODUCT_NAME" = "AndreyPlanner";
 				"SUPPORTED_PLATFORMS" = "macosx";
@@ -325,7 +349,7 @@
 				"CODE_SIGN_IDENTITY" = "-";
 				"CODE_SIGN_STYLE" = "Manual";
 				"COMBINE_HIDPI_IMAGES" = "YES";
-				"CURRENT_PROJECT_VERSION" = "6";
+				"CURRENT_PROJECT_VERSION" = "7";
 				"ENABLE_APP_SANDBOX" = "NO";
 				"ENABLE_USER_SCRIPT_SANDBOX" = "NO";
 				"EXECUTABLE_NAME" = "AndreyPlannerApp";
@@ -335,7 +359,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				"MARKETING_VERSION" = "0.4.2";
+				"MARKETING_VERSION" = "0.5.0";
 				"PRODUCT_BUNDLE_IDENTIFIER" = "local.andrey.planner";
 				"PRODUCT_NAME" = "AndreyPlanner";
 				"SUPPORTED_PLATFORMS" = "macosx";

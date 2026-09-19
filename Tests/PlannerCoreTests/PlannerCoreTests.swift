@@ -13,6 +13,23 @@ private func task(_ id:Int64 = 1,minutes:Int = 30,project:String = "MindFlow",pr
     PlannerTask(id:id,input:input(minutes,project:project,priority:priority,due:due),status:status)
 }
 private func settings() -> PlanSettings { PlanSettings(day:"2026-09-12",start:"10:00",end:"12:00") }
+private func material(identity:String = "volume:file-1",name:String = "Техническое задание.pdf",
+                      path:String = "/Users/test/Documents/Техническое задание.pdf",
+                      bookmark:Data = Data([0,1,2,0,255]),size:Int64 = 42) -> ProjectMaterialInput {
+    ProjectMaterialInput(display_name:name,content_type:"com.adobe.pdf",byte_size:size,
+                         bookmark_data:bookmark,last_known_path:path,file_identity:identity)
+}
+private func executeSQLiteSQL(at url:URL,sql:String) throws {
+    var handle:OpaquePointer?
+    guard sqlite3_open(url.path,&handle) == SQLITE_OK,let handle else {
+        throw PlannerError.storage("Не удалось создать тестовую SQLite.")
+    }
+    defer { sqlite3_close(handle) }
+    sqlite3_busy_timeout(handle,5_000)
+    guard sqlite3_exec(handle,sql,nil,nil,nil) == SQLITE_OK else {
+        throw PlannerError.storage(String(cString:sqlite3_errmsg(handle)))
+    }
+}
 
 final class ValidationTests:XCTestCase {
     func testTaskDefaultsAndTrim() throws {
@@ -41,6 +58,10 @@ final class ValidationTests:XCTestCase {
     func testNullAndUnicodeLimit() {
         var t = input(); t.title = "abc\0def"; XCTAssertThrowsError(try t.validated())
         t.title = String(repeating:"é",count:181); XCTAssertThrowsError(try t.validated())
+        t = input(); t.result = String(repeating:"э",count:1600); XCTAssertNoThrow(try t.validated())
+        t.result = String(repeating:"э",count:1601); XCTAssertThrowsError(try t.validated())
+        t = input(); t.project = String(repeating:"я",count:60); XCTAssertNoThrow(try t.validated())
+        t.project = String(repeating:"я",count:61); XCTAssertThrowsError(try t.validated())
     }
     func testBooleanNotAcceptedAsMinutes() {
         let json = #"{"title":"x","project":"p","result":"","minutes":true,"priority":2,"due_date":""}"#
@@ -49,6 +70,245 @@ final class ValidationTests:XCTestCase {
     func testPythonTimestamps() {
         XCTAssertNotNil(PlannerClock.timestampDate("2026-09-12T10:30:00+00:00"))
         XCTAssertNotNil(PlannerClock.timestampDate("2026-09-12T10:30:00.123456+00:00"))
+    }
+    func testPlannerTaskDecodesLegacyJSONWithoutHierarchyMetadata() throws {
+        let legacy = #"{"id":1,"title":"Шаг","project":"MindFlow","result":"","minutes":30,"priority":2,"due_date":"","status":"todo","created_at":"now","updated_at":"now","completed_at":null}"#
+        let decoded = try JSONDecoder().decode(PlannerTask.self,from:Data(legacy.utf8))
+        XCTAssertNil(decoded.parent_task_id)
+        XCTAssertNil(decoded.subtask_position)
+    }
+    func testProjectInputValidationCanonicalizationAndLegacyDefaults() throws {
+        let checked = try ProjectInput(
+            name:"  Платформа \n",goal:"  Выпустить защищённый MVP  ",
+            definition_of_done:"  Сборка принята командой  ",state:.paused,
+            planned_start_date:"2026-09-13",planned_end_date:"2026-10-01",
+            accent:.indigo,owner:"  Андрей Романов  "
+        ).validated()
+        XCTAssertEqual(checked.name,"Платформа")
+        XCTAssertEqual(checked.goal,"Выпустить защищённый MVP")
+        XCTAssertEqual(checked.definition_of_done,"Сборка принята командой")
+        XCTAssertEqual(checked.state,.paused)
+        XCTAssertEqual(checked.planned_start_date,"2026-09-13")
+        XCTAssertEqual(checked.planned_end_date,"2026-10-01")
+        XCTAssertEqual(checked.accent,.indigo)
+        XCTAssertEqual(checked.owner,"Андрей Романов")
+
+        XCTAssertNoThrow(try ProjectInput(
+            name:String(repeating:"п",count:60),goal:String(repeating:"ц",count:1_600),
+            definition_of_done:String(repeating:"г",count:2_000),
+            owner:String(repeating:"о",count:120)
+        ).validated())
+        XCTAssertThrowsError(try ProjectInput(name:" ").validated())
+        XCTAssertThrowsError(try ProjectInput(name:String(repeating:"п",count:61)).validated())
+        XCTAssertThrowsError(try ProjectInput(
+            name:"Проект",goal:String(repeating:"ц",count:1_601)
+        ).validated())
+        XCTAssertThrowsError(try ProjectInput(
+            name:"Проект",definition_of_done:String(repeating:"г",count:2_001)
+        ).validated())
+        XCTAssertThrowsError(try ProjectInput(
+            name:"Проект",owner:String(repeating:"о",count:121)
+        ).validated())
+        XCTAssertThrowsError(try ProjectInput(name:"Проект\0").validated())
+        XCTAssertThrowsError(try ProjectInput(
+            name:"Проект",planned_start_date:"2026-02-30"
+        ).validated())
+        XCTAssertThrowsError(try ProjectInput(
+            name:"Проект",planned_start_date:"2026-10-01",planned_end_date:"2026-09-30"
+        ).validated())
+
+        let legacy = #"{"id":7,"name":"Старый проект","created_at":"now","updated_at":"now"}"#
+        let decoded = try JSONDecoder().decode(PlannerProject.self,from:Data(legacy.utf8))
+        XCTAssertEqual(decoded.input,ProjectInput(name:"Старый проект"))
+        XCTAssertEqual(decoded.created_at,"now")
+        XCTAssertEqual(decoded.updated_at,"now")
+    }
+    func testProjectMaterialInputValidation() throws {
+        let checked = try material().validated()
+        XCTAssertEqual(checked.bookmark_data,Data([0,1,2,0,255]))
+        XCTAssertEqual(checked.last_known_path,"/Users/test/Documents/Техническое задание.pdf")
+        XCTAssertThrowsError(try material(identity:" ").validated())
+        XCTAssertThrowsError(try material(bookmark:Data()).validated())
+        XCTAssertThrowsError(try material(size:-1).validated())
+        XCTAssertThrowsError(try material(path:"bad\0path").validated())
+        XCTAssertThrowsError(try material(bookmark:Data(repeating:1,count:4 * 1024 * 1024 + 1)).validated())
+    }
+    func testProjectStageInputValidationAndCanonicalization() throws {
+        let checked = try ProjectStageInput(
+            name:"  Разработка MVP \n",goal:"  Проверить гипотезу  ",
+            definition_of_done:"  Сборка передана тестировщикам  "
+        ).validated()
+        XCTAssertEqual(checked.name,"Разработка MVP")
+        XCTAssertEqual(checked.goal,"Проверить гипотезу")
+        XCTAssertEqual(checked.definition_of_done,"Сборка передана тестировщикам")
+        XCTAssertNoThrow(try ProjectStageInput(
+            name:String(repeating:"э",count:60),goal:String(repeating:"ц",count:1_200),
+            definition_of_done:String(repeating:"г",count:2_000)
+        ).validated())
+        XCTAssertThrowsError(try ProjectStageInput(name:" ").validated())
+        XCTAssertThrowsError(try ProjectStageInput(name:String(repeating:"э",count:61)).validated())
+        XCTAssertThrowsError(try ProjectStageInput(name:"Этап",goal:String(repeating:"ц",count:1_201)).validated())
+        XCTAssertThrowsError(try ProjectStageInput(
+            name:"Этап",definition_of_done:String(repeating:"г",count:2_001)
+        ).validated())
+        XCTAssertThrowsError(try ProjectStageInput(name:"Этап\0").validated())
+    }
+    func testProjectStageControlsValidateAndLegacyCodableUsesSafeDefaults() throws {
+        XCTAssertEqual(ProjectStageInput(name:"Новый").state,.planned)
+        let checked = try ProjectStageInput(
+            name:"Разработка",state:.active,planned_start_date:"2026-09-10",
+            planned_end_date:"2026-09-30",accent:.indigo,wip_limit:7,
+            owner:"  Андрей Романов  "
+        ).validated()
+        XCTAssertEqual(checked.owner,"Андрей Романов")
+        XCTAssertEqual(checked.state,.active)
+        XCTAssertEqual(checked.accent,.indigo)
+        XCTAssertEqual(checked.wip_limit,7)
+        XCTAssertThrowsError(try ProjectStageInput(
+            name:"Этап",planned_start_date:"2026-10-01",planned_end_date:"2026-09-30"
+        ).validated())
+        XCTAssertThrowsError(try ProjectStageInput(
+            name:"Этап",planned_start_date:"2026-02-30"
+        ).validated())
+        XCTAssertThrowsError(try ProjectStageInput(name:"Этап",wip_limit:-1).validated())
+        XCTAssertThrowsError(try ProjectStageInput(name:"Этап",wip_limit:100).validated())
+        XCTAssertThrowsError(try ProjectStageInput(
+            name:"Этап",owner:String(repeating:"в",count:121)
+        ).validated())
+
+        let legacyInput = #"{"name":"Legacy","goal":"","definition_of_done":""}"#
+        let decodedInput = try JSONDecoder().decode(
+            ProjectStageInput.self,from:Data(legacyInput.utf8)
+        )
+        XCTAssertEqual(decodedInput.state,.automatic)
+        XCTAssertEqual(decodedInput.accent,.automatic)
+        XCTAssertEqual(decodedInput.planned_start_date,"")
+        XCTAssertEqual(decodedInput.planned_end_date,"")
+        XCTAssertEqual(decodedInput.wip_limit,0)
+        XCTAssertEqual(decodedInput.owner,"")
+
+        let legacyStage = #"{"id":4,"project_id":2,"name":"Legacy","position":0}"#
+        let decodedStage = try JSONDecoder().decode(
+            ProjectStage.self,from:Data(legacyStage.utf8)
+        )
+        XCTAssertEqual(decodedStage.state,.automatic)
+        XCTAssertEqual(decodedStage.accent,.automatic)
+        XCTAssertEqual(decodedStage.owner,"")
+    }
+    func testTaskPlanningDetailsValidationAndLegacyCodableDefaults() throws {
+        XCTAssertEqual(ProjectWorkItemKind.allCases.map(\.rawValue),
+                       ["task","feature","bug","research","technical_debt","documentation","testing"])
+        XCTAssertEqual(ProjectWorkflowState.allCases.map(\.rawValue),
+                       ["automatic","backlog","ready","in_progress","review","testing","paused"])
+        XCTAssertEqual(ProjectScheduleMode.allCases.map(\.rawValue),
+                       ["automatic","task","milestone"])
+        let checked = try TaskPlanningDetailsInput(
+            kind:.bug,state:.review,assignee:"  Ирина  ",story_points:8,
+            labels:["backend","critical"],description:"  Исправить гонку данных.  ",
+            schedule_mode:.milestone
+        ).validated()
+        XCTAssertEqual(checked.assignee,"Ирина")
+        XCTAssertEqual(checked.description,"Исправить гонку данных.")
+        XCTAssertEqual(checked.labels,["backend","critical"])
+        XCTAssertThrowsError(try TaskPlanningDetailsInput(story_points:-1).validated())
+        XCTAssertThrowsError(try TaskPlanningDetailsInput(story_points:101).validated())
+        XCTAssertThrowsError(try TaskPlanningDetailsInput(
+            assignee:String(repeating:"a",count:121)
+        ).validated())
+        XCTAssertThrowsError(try TaskPlanningDetailsInput(
+            labels:Array(repeating:"label",count:9)
+        ).validated())
+        XCTAssertThrowsError(try TaskPlanningDetailsInput(labels:["API","api"]).validated())
+        XCTAssertThrowsError(try TaskPlanningDetailsInput(labels:[" "]).validated())
+        XCTAssertThrowsError(try TaskPlanningDetailsInput(
+            labels:[String(repeating:"м",count:33)]
+        ).validated())
+        XCTAssertThrowsError(try TaskPlanningDetailsInput(
+            description:String(repeating:"о",count:5_001)
+        ).validated())
+
+        let legacyDetails = try JSONDecoder().decode(
+            TaskPlanningDetailsInput.self,from:Data("{}".utf8)
+        )
+        XCTAssertEqual(legacyDetails,TaskPlanningDetailsInput())
+
+        let legacy = #"{"task_id":9,"project_id":3,"stage_id":null,"start_date":"","due_date":"","manual_block_reason":"","predecessor_ids":[]}"#
+        let planning = try JSONDecoder().decode(TaskPlanning.self,from:Data(legacy.utf8))
+        XCTAssertEqual(planning.kind,.task)
+        XCTAssertEqual(planning.state,.automatic)
+        XCTAssertEqual(planning.assignee,"")
+        XCTAssertEqual(planning.story_points,0)
+        XCTAssertEqual(planning.labels,[])
+        XCTAssertEqual(planning.description,"")
+        XCTAssertEqual(planning.schedule_mode,.automatic)
+    }
+    func testProjectNoteInputValidationKindsAndCanonicalization() throws {
+        XCTAssertEqual(ProjectNoteKind.allCases.map(\.rawValue),
+                       ["general","requirement","decision","risk","meeting"])
+        let checked = try ProjectNoteInput(
+            title:"  Решение по API  ",body:"  Используем REST для первой версии. \n",
+            kind:.decision,stage_id:42,is_pinned:true,status:.resolved,
+            owner:"  Андрей  ",tags:[" Backend ","ADR"],target_date:"2026-09-30",
+            decision_rationale:"  Меньше рисков для MVP. ",decision_date:"2026-09-12"
+        ).validated()
+        XCTAssertEqual(checked.title,"Решение по API")
+        XCTAssertEqual(checked.body,"Используем REST для первой версии.")
+        XCTAssertEqual(checked.kind,.decision)
+        XCTAssertEqual(checked.stage_id,42)
+        XCTAssertTrue(checked.is_pinned)
+        XCTAssertEqual(checked.status,.resolved)
+        XCTAssertEqual(checked.owner,"Андрей")
+        XCTAssertEqual(checked.tags,["Backend","ADR"])
+        XCTAssertEqual(checked.target_date,"2026-09-30")
+        XCTAssertEqual(checked.decision_rationale,"Меньше рисков для MVP.")
+        XCTAssertEqual(checked.decision_date,"2026-09-12")
+        XCTAssertEqual(ProjectNoteStatus.allCases.map(\.rawValue),["draft","active","resolved","archived"])
+        XCTAssertEqual(ProjectRiskLevel.allCases.map(\.rawValue),
+                       ["unspecified","low","medium","high","critical"])
+        XCTAssertNoThrow(try ProjectNoteInput(title:"Черновик",status:.draft).validated())
+        XCTAssertNoThrow(try ProjectNoteInput(title:"Архивный черновик",status:.archived).validated())
+        XCTAssertNoThrow(try ProjectNoteInput(
+            title:String(repeating:"з",count:160),body:String(repeating:"т",count:20_000)
+        ).validated())
+        XCTAssertThrowsError(try ProjectNoteInput(title:" ",body:"Текст").validated())
+        XCTAssertThrowsError(try ProjectNoteInput(title:"Заметка",body:" ").validated())
+        XCTAssertThrowsError(try ProjectNoteInput(
+            title:String(repeating:"з",count:161),body:"Текст"
+        ).validated())
+        XCTAssertThrowsError(try ProjectNoteInput(
+            title:"Заметка",body:String(repeating:"т",count:20_001)
+        ).validated())
+        XCTAssertThrowsError(try ProjectNoteInput(title:"Заметка",body:"Текст",stage_id:0).validated())
+        XCTAssertThrowsError(try ProjectNoteInput(title:"Заметка",body:"Текст\0").validated())
+        XCTAssertThrowsError(try ProjectNoteInput(
+            title:"Заметка",body:"Текст",tags:["API"," api "]
+        ).validated())
+        XCTAssertThrowsError(try ProjectNoteInput(
+            title:"Заметка",body:"Текст",target_date:"30.09.2026"
+        ).validated())
+        XCTAssertThrowsError(try ProjectNoteInput(
+            title:"Встреча",body:"Текст",kind:.meeting,
+            participants:Array(repeating:"Участник",count:31)
+        ).validated())
+
+        let legacy = """
+        {"title":"Контекст","body":"Текст","kind":"general","stage_id":null,"is_pinned":false}
+        """
+        let decoded = try JSONDecoder().decode(ProjectNoteInput.self,from:Data(legacy.utf8))
+        XCTAssertEqual(decoded.status,.active)
+        XCTAssertEqual(decoded.owner,"")
+        XCTAssertEqual(decoded.tags,[])
+        XCTAssertEqual(decoded.risk_impact,.unspecified)
+        XCTAssertEqual(decoded.participants,[])
+
+        let legacyNote = """
+        {"id":1,"project_id":2,"title":"Контекст","body":"Текст","kind":"general",\
+        "stage_id":null,"is_pinned":false,"position":0,"created_at":"","updated_at":""}
+        """
+        let decodedNote = try JSONDecoder().decode(ProjectNote.self,from:Data(legacyNote.utf8))
+        XCTAssertEqual(decodedNote.status,.active)
+        XCTAssertEqual(decodedNote.owner,"")
+        XCTAssertEqual(decodedNote.action_items,[])
     }
 }
 
@@ -136,6 +396,92 @@ final class StoreTests:XCTestCase {
         try second.setStatus(id:id,status:"done"); XCTAssertNotNil(try store.tasks().first?.completed_at)
         try second.setStatus(id:id,status:"todo"); XCTAssertNil(try store.tasks().first?.completed_at)
     }
+    func testUnifiedTaskStateTransitionsPersistAtomically() throws {
+        let id = try store.addTask(input())
+        _ = try store.updateTaskPlanning(
+            taskID:id,stageID:nil,startDate:"",dueDate:"",manualBlockReason:"Старая причина",
+            predecessorIDs:[],details:TaskPlanningDetailsInput(state:.review)
+        )
+        var edited = input(45)
+        edited.title = "Обновлённая задача"
+
+        try store.updateTask(id:id,input:edited,stateChange:.inProgress)
+        XCTAssertEqual(try store.task(id:id)?.status,"todo")
+        XCTAssertEqual(try store.taskPlanning(taskID:id).state,.in_progress)
+        XCTAssertEqual(try store.taskPlanning(taskID:id).manual_block_reason,"")
+
+        try store.updateTask(id:id,input:edited,stateChange:.testing)
+        XCTAssertEqual(try store.taskPlanning(taskID:id).state,.testing)
+
+        try store.updateTask(id:id,input:edited,stateChange:.blocked(reason:"  Ждём API  "))
+        XCTAssertEqual(try store.task(id:id)?.status,"todo")
+        XCTAssertEqual(try store.taskPlanning(taskID:id).state,.testing)
+        XCTAssertEqual(try store.taskPlanning(taskID:id).manual_block_reason,"Ждём API")
+
+        try store.updateTask(id:id,input:edited,stateChange:.completed)
+        XCTAssertEqual(try store.task(id:id)?.status,"done")
+        XCTAssertNotNil(try store.task(id:id)?.completed_at)
+        XCTAssertEqual(try store.taskPlanning(taskID:id).state,.testing)
+        XCTAssertEqual(try store.taskPlanning(taskID:id).manual_block_reason,"")
+
+        edited.title = "Архивная редакция"
+        try store.updateTask(id:id,input:edited,stateChange:.archived)
+        let reopened = try PlannerStore(url:url,backupBeforeNative:false)
+        let archived = try XCTUnwrap(reopened.tasks(includeArchived:true).first { $0.id == id })
+        XCTAssertEqual(archived.status,"archived")
+        XCTAssertEqual(archived.title,"Архивная редакция")
+        XCTAssertEqual(try reopened.taskPlanning(taskID:id).state,.testing)
+    }
+    func testUnifiedActiveStatesRespectDependenciesWithoutPartialWrite() throws {
+        let predecessor = try store.addTask(input())
+        var dependentInput = input()
+        dependentInput.title = "Зависимая задача"
+        let dependent = try store.addTask(dependentInput)
+        _ = try store.updateTaskPlanning(
+            taskID:dependent,stageID:nil,startDate:"",dueDate:"",manualBlockReason:"",
+            predecessorIDs:[predecessor]
+        )
+        var changed = dependentInput
+        changed.title = "Не должна сохраниться"
+
+        XCTAssertThrowsError(try store.updateTask(id:dependent,input:changed,stateChange:.testing))
+        XCTAssertEqual(try store.task(id:dependent)?.title,"Зависимая задача")
+        XCTAssertEqual(try store.taskPlanning(taskID:dependent).state,.automatic)
+        XCTAssertEqual(try store.taskPlanning(taskID:dependent).predecessor_ids,[predecessor])
+
+        try store.updateTask(id:dependent,input:dependentInput,stateChange:.blocked(reason:""))
+        XCTAssertEqual(try store.task(id:dependent)?.status,"todo")
+        XCTAssertEqual(try store.taskPlanning(taskID:dependent).manual_block_reason,"")
+
+        try store.setStatus(id:predecessor,status:"done")
+        XCTAssertThrowsError(try store.updateTask(id:dependent,input:changed,stateChange:.blocked(reason:" ")))
+        XCTAssertEqual(try store.task(id:dependent)?.title,"Зависимая задача")
+
+        try store.updateTask(id:dependent,input:changed,stateChange:.testing)
+        XCTAssertEqual(try store.task(id:dependent)?.title,"Не должна сохраниться")
+        XCTAssertEqual(try store.taskPlanning(taskID:dependent).state,.testing)
+        XCTAssertEqual(try store.taskPlanning(taskID:dependent).predecessor_ids,[predecessor])
+    }
+    func testUnifiedCompletionRollsBackAndReactivatingChildReopensParent() throws {
+        let parent = try store.addTask(input())
+        let child = try store.addSubtask(input(),to:parent)
+        var changedParent = input()
+        changedParent.title = "Не должна сохраниться"
+        XCTAssertThrowsError(try store.updateTask(id:parent,input:changedParent,stateChange:.completed))
+        XCTAssertEqual(try store.task(id:parent)?.title,input().title)
+        XCTAssertEqual(try store.task(id:parent)?.status,"todo")
+
+        try store.setStatus(id:child,status:"done")
+        try store.setStatus(id:parent,status:"done")
+        try store.updateTask(id:child,input:input(),stateChange:.testing)
+        XCTAssertEqual(try store.task(id:child)?.status,"todo")
+        XCTAssertEqual(try store.taskPlanning(taskID:child).state,.testing)
+        XCTAssertEqual(try store.task(id:parent)?.status,"todo")
+
+        try store.setStatus(id:parent,status:"archived")
+        XCTAssertThrowsError(try store.updateTask(id:child,input:input(),stateChange:.inProgress))
+        XCTAssertEqual(try store.tasks(includeArchived:true).first { $0.id == child }?.status,"todo")
+    }
     func testDraftConfirmationIdempotent() throws {
         try store.addMessage(role:"assistant",content:"Шаг",drafts:[input()])
         let draft = try XCTUnwrap(store.messages().first?.drafts.first)
@@ -218,6 +564,12 @@ final class StoreTests:XCTestCase {
         try store.setStatus(id:id,status:"done")
         XCTAssertNotNil(try store.plan(day:"2026-09-12"))
     }
+    func testUnifiedStatusOnlyCompletionRetainsPlan() throws {
+        let id = try store.addTask(input()); try store.savePlan(settings())
+        try store.updateTask(id:id,input:input(),stateChange:.completed)
+        XCTAssertEqual(try store.task(id:id)?.status,"done")
+        XCTAssertNotNil(try store.plan(day:"2026-09-12"))
+    }
     func testNewTaskDoesNotSilentlyReplan() throws {
         try store.addTask(input()); let plan = try store.savePlan(settings())
         try store.addTask(input())
@@ -237,6 +589,1644 @@ final class StoreTests:XCTestCase {
         try store.setStatus(id:id,status:"todo")
         XCTAssertEqual(try store.tasks().first?.id,id)
         XCTAssertEqual(try store.tasks().first?.status,"todo")
+    }
+    func testSubtasksPersistOrderedMetadataAndInheritProject() throws {
+        var parentInput = input(project:"Работа"); parentInput.title = "Большая задача"
+        let parentID = try store.addTask(parentInput)
+        var first = input(project:"Чужой проект"); first.title = "Первый шаг"
+        var second = input(project:"Чужой проект"); second.title = "Второй шаг"
+        let firstID = try store.addSubtask(first,to:parentID)
+        let secondID = try store.addSubtask(second,to:parentID,at:0)
+
+        XCTAssertEqual(try store.rootTasks().map(\.id),[parentID])
+        let children = try store.subtasks(of:parentID)
+        XCTAssertEqual(children.map(\.id),[secondID,firstID])
+        XCTAssertEqual(children.map(\.subtask_position),[0,1])
+        XCTAssertTrue(children.allSatisfy { $0.parent_task_id == parentID && $0.project == "Работа" })
+        XCTAssertEqual(try PlannerStore(url:url,backupBeforeNative:false).subtasks(of:parentID).map(\.id),[secondID,firstID])
+    }
+    func testSubtasksRemainStrictlyOneLevelAndMoveAtomically() throws {
+        let firstParent = try store.addTask(input(project:"Первый"))
+        let secondParent = try store.addTask(input(project:"Второй"))
+        let child = try store.addSubtask(input(project:"Не используется"),to:firstParent)
+
+        XCTAssertThrowsError(try store.addSubtask(input(),to:child))
+        XCTAssertThrowsError(try store.moveSubtask(id:firstParent,to:secondParent))
+        try store.moveSubtask(id:child,to:secondParent,at:0)
+        XCTAssertTrue(try store.subtasks(of:firstParent).isEmpty)
+        XCTAssertEqual(try store.subtasks(of:secondParent).first?.id,child)
+        XCTAssertEqual(try store.task(id:child)?.project,"Второй")
+
+        try store.moveSubtask(id:child,to:nil)
+        XCTAssertNil(try store.task(id:child)?.parent_task_id)
+        XCTAssertEqual(Set(try store.rootTasks().map(\.id)),Set([firstParent,secondParent,child]))
+    }
+    func testRootProjectChangeCascadesButChildCannotDiverge() throws {
+        var parentInput = input(project:"Старый"); parentInput.title = "Родитель"
+        let parent = try store.addTask(parentInput)
+        let child = try store.addSubtask(input(),to:parent)
+
+        var changedParent = try XCTUnwrap(store.task(id:parent)?.input)
+        changedParent.project = "Новый"
+        try store.updateTask(id:parent,input:changedParent)
+        XCTAssertEqual(try store.task(id:child)?.project,"Новый")
+
+        var divergentChild = try XCTUnwrap(store.task(id:child)?.input)
+        divergentChild.project = "Отдельный"
+        XCTAssertThrowsError(try store.updateTask(id:child,input:divergentChild))
+        XCTAssertEqual(try store.task(id:child)?.project,"Новый")
+    }
+    func testConcurrentSubtaskAppendKeepsDenseUniqueOrder() throws {
+        let parent = try store.addTask(input())
+        let second = try PlannerStore(url:url,backupBeforeNative:false)
+        let group = DispatchGroup()
+        let errors = LockedErrors()
+        for index in 0..<10 {
+            let target = index.isMultiple(of:2) ? store! : second
+            group.enter()
+            DispatchQueue.global().async {
+                defer { group.leave() }
+                do {
+                    var child = input(); child.title = "Шаг \(index)"
+                    _ = try target.addSubtask(child,to:parent)
+                } catch { errors.add(error) }
+            }
+        }
+        XCTAssertEqual(group.wait(timeout:.now()+20),.success)
+        XCTAssertEqual(errors.count,0)
+        let children = try store.subtasks(of:parent)
+        XCTAssertEqual(children.count,10)
+        XCTAssertEqual(children.map(\.subtask_position),Array(0..<10).map(Int64.init))
+    }
+    func testParentCompletionAndReopeningFollowChildState() throws {
+        let parent = try store.addTask(input())
+        let first = try store.addSubtask(input(),to:parent)
+        let second = try store.addSubtask(input(),to:parent)
+        XCTAssertThrowsError(try store.setStatus(id:parent,status:"done"))
+
+        try store.setStatus(id:first,status:"done")
+        try store.setStatus(id:second,status:"done")
+        try store.setStatus(id:parent,status:"done")
+        XCTAssertEqual(try store.task(id:parent)?.status,"done")
+        XCTAssertEqual(try store.progress(id:parent),TaskProgress(completed:2,total:2))
+
+        try store.setStatus(id:first,status:"todo")
+        XCTAssertEqual(try store.task(id:parent)?.status,"todo")
+        try store.setStatus(id:first,status:"done")
+        try store.setStatus(id:parent,status:"done")
+        _ = try store.addSubtask(input(),to:parent)
+        XCTAssertEqual(try store.task(id:parent)?.status,"todo")
+    }
+    func testArchivingParentHidesChildrenWithoutOverwritingTheirStates() throws {
+        let parent = try store.addTask(input())
+        let doneChild = try store.addSubtask(input(),to:parent)
+        let todoChild = try store.addSubtask(input(),to:parent)
+        try store.setStatus(id:doneChild,status:"done")
+
+        try store.setStatus(id:parent,status:"archived")
+        XCTAssertTrue(try store.tasks().isEmpty)
+        let stored = Dictionary(uniqueKeysWithValues:try store.tasks(includeArchived:true).map { ($0.id,$0.status) })
+        XCTAssertEqual(stored[parent],"archived")
+        XCTAssertEqual(stored[doneChild],"done")
+        XCTAssertEqual(stored[todoChild],"todo")
+
+        try store.setStatus(id:parent,status:"todo")
+        XCTAssertEqual(Set(try store.tasks().map(\.id)),Set([parent,doneChild,todoChild]))
+        XCTAssertEqual(try store.task(id:doneChild)?.status,"done")
+        XCTAssertEqual(try store.task(id:todoChild)?.status,"todo")
+    }
+    func testReorderUsesVisibleChildrenAndKeepsArchivedSlotsStable() throws {
+        let parent = try store.addTask(input())
+        let first = try store.addSubtask(input(),to:parent)
+        let archived = try store.addSubtask(input(),to:parent)
+        let third = try store.addSubtask(input(),to:parent)
+        try store.setStatus(id:archived,status:"archived")
+
+        try store.reorderSubtasks(parentID:parent,orderedIDs:[third,first])
+        XCTAssertEqual(try store.subtasks(of:parent).map(\.id),[third,first])
+        XCTAssertEqual(try store.subtasks(of:parent,includeArchived:true).map(\.id),[third,archived,first])
+        try store.setStatus(id:archived,status:"todo")
+        XCTAssertEqual(try store.subtasks(of:parent).map(\.id),[third,archived,first])
+        XCTAssertThrowsError(try store.reorderSubtasks(parentID:parent,orderedIDs:[third]))
+    }
+    func testSchedulerPlansLeavesButNeverTheirContainer() throws {
+        var parentInput = input(60); parentInput.title = "Контейнер"
+        let parent = try store.addTask(parentInput)
+        var childInput = input(25); childInput.title = "Исполнимый шаг"
+        let child = try store.addSubtask(childInput,to:parent)
+
+        let plan = try store.savePlan(settings())
+        XCTAssertEqual(Set(plan.blocks.compactMap(\.task_id)),[child])
+        XCTAssertFalse(plan.blocks.contains { $0.task_id == parent })
+
+        try store.setStatus(id:parent,status:"archived")
+        XCTAssertNil(try store.plan(day:settings().day))
+        let empty = try store.savePlan(settings())
+        XCTAssertTrue(empty.blocks.allSatisfy { $0.task_id == nil })
+    }
+    func testAddingFirstSubtaskInvalidatesOnlyPlansContainingParent() throws {
+        let parent = try store.addTask(input(project:"Проект A"))
+        let unrelated = try store.addTask(input(project:"Проект B"))
+        var parentDay = settings(); parentDay.project = "Проект A"
+        var unrelatedDay = settings(); unrelatedDay.day = "2026-09-13"; unrelatedDay.project = "Проект B"
+        XCTAssertEqual(Set(try store.savePlan(parentDay).blocks.compactMap(\.task_id)),[parent])
+        XCTAssertEqual(Set(try store.savePlan(unrelatedDay).blocks.compactMap(\.task_id)),[unrelated])
+
+        _ = try store.addSubtask(input(project:"Будет унаследован"),to:parent)
+
+        XCTAssertNil(try store.plan(day:parentDay.day))
+        XCTAssertNotNil(try store.plan(day:unrelatedDay.day),"An unrelated cached day must survive hierarchy changes.")
+    }
+    func testExportFormatEightContainsStableHierarchyRows() throws {
+        let parent = try store.addTask(input())
+        let child = try store.addSubtask(input(),to:parent)
+        let exported = try export()
+        XCTAssertEqual(exported["schema_version"] as? Int,8)
+        let hierarchy = try XCTUnwrap(exported["task_hierarchy"] as? [[String:Any]])
+        XCTAssertEqual(hierarchy.count,1)
+        XCTAssertEqual(hierarchy[0]["child_task_id"] as? Int64,child)
+        XCTAssertEqual(hierarchy[0]["parent_task_id"] as? Int64,parent)
+        XCTAssertEqual(hierarchy[0]["position"] as? Int64,0)
+    }
+    func testProjectsAreStableAndEnsuredForTaskMutations() throws {
+        XCTAssertTrue(try store.projects().isEmpty)
+        let root = try store.addTask(input(project:"Работа"))
+        let first = try XCTUnwrap(store.project(named:"Работа"))
+        XCTAssertEqual(try store.projects(),[first])
+
+        var changed = try XCTUnwrap(store.task(id:root)?.input)
+        changed.project = "Новый проект"
+        try store.updateTask(id:root,input:changed)
+        XCTAssertEqual(Set(try store.projects().map(\.name)),Set(["Работа","Новый проект"]))
+        XCTAssertEqual(try store.project(named:"Новый проект")?.id,
+                       try PlannerStore(url:url,backupBeforeNative:false).project(named:"Новый проект")?.id)
+    }
+    func testProjectStateChangeInvalidatesAffectedAndGlobalPlansButPreservesIndependentFilter() throws {
+        let affectedProject = try store.createProject(
+            input:ProjectInput(name:"Платформа")
+        ).project
+        _ = try store.createProject(input:ProjectInput(name:"Маркетинг"))
+        let affectedTask = try store.addTask(input(project:"Платформа"))
+        let independentTask = try store.addTask(input(project:"Маркетинг"))
+
+        let affectedSettings = PlanSettings(
+            day:"2026-09-12",start:"10:00",end:"12:00",project:"Платформа"
+        )
+        let independentSettings = PlanSettings(
+            day:"2026-09-13",start:"10:00",end:"12:00",project:"Маркетинг"
+        )
+        let globalSettings = PlanSettings(day:"2026-09-14",start:"10:00",end:"12:00")
+        XCTAssertEqual(
+            Set(try store.savePlan(affectedSettings).blocks.compactMap(\.task_id)),
+            [affectedTask]
+        )
+        let independentPlan = try store.savePlan(independentSettings)
+        XCTAssertEqual(Set(independentPlan.blocks.compactMap(\.task_id)),[independentTask])
+        XCTAssertEqual(
+            Set(try store.savePlan(globalSettings).blocks.compactMap(\.task_id)),
+            [affectedTask,independentTask]
+        )
+
+        var paused = affectedProject.input
+        paused.state = .paused
+        _ = try store.updateProject(id:affectedProject.id,input:paused)
+
+        XCTAssertNil(try store.plan(day:affectedSettings.day))
+        XCTAssertNil(try store.plan(day:globalSettings.day))
+        XCTAssertEqual(try store.plan(day:independentSettings.day),independentPlan)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM plans"),1)
+    }
+    func testProjectMetadataEditAllowsLegacyCaseDuplicateWhenNameIsUnchanged() throws {
+        let project = try store.createProject(input:ProjectInput(name:"Legacy")).project
+        try executeSQL(at:url,sql:"""
+        INSERT INTO projects(name,created_at,updated_at)
+        VALUES('LEGACY','2026-09-13T00:00:00+00:00','2026-09-13T00:00:00+00:00')
+        """)
+
+        var edited = project.input
+        edited.goal = "Сохранить настройки старого проекта"
+        edited.owner = "Команда платформы"
+        edited.accent = .purple
+        let updated = try store.updateProject(id:project.id,input:edited)
+
+        XCTAssertEqual(updated.project.input,edited)
+        XCTAssertEqual(try store.project(named:"Legacy")?.input,edited)
+        XCTAssertEqual(try store.project(named:"LEGACY")?.input,ProjectInput(name:"LEGACY"))
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM projects"),2)
+    }
+    func testIdempotentProjectUpdatePreservesTimestampsAndCachedPlan() throws {
+        let created = try store.createProject(
+            input:ProjectInput(name:"Стабильный",goal:"Не выполнять лишних записей")
+        ).project
+        let taskID = try store.addTask(input(project:created.name))
+        let planSettings = PlanSettings(
+            day:"2026-09-15",start:"10:00",end:"12:00",project:created.name
+        )
+        XCTAssertEqual(
+            Set(try store.savePlan(planSettings).blocks.compactMap(\.task_id)),
+            [taskID]
+        )
+        try executeSQL(at:url,sql:"""
+        UPDATE projects
+        SET updated_at='2001-01-01T00:00:00+00:00'
+        WHERE id=\(created.id);
+        UPDATE project_details
+        SET updated_at='2002-02-02T00:00:00+00:00'
+        WHERE project_id=\(created.id);
+        """)
+        let planBefore = try XCTUnwrap(textScalar(
+            at:url,sql:"SELECT plan_json FROM plans WHERE day='\(planSettings.day)'"
+        ))
+
+        let result = try store.updateProject(id:created.id,input:created.input)
+
+        XCTAssertEqual(result.project.updated_at,"2001-01-01T00:00:00+00:00")
+        XCTAssertEqual(
+            try textScalar(at:url,sql:"SELECT updated_at FROM projects WHERE id=\(created.id)"),
+            "2001-01-01T00:00:00+00:00"
+        )
+        XCTAssertEqual(
+            try textScalar(
+                at:url,sql:"SELECT updated_at FROM project_details WHERE project_id=\(created.id)"
+            ),
+            "2002-02-02T00:00:00+00:00"
+        )
+        XCTAssertEqual(
+            try textScalar(at:url,sql:"SELECT plan_json FROM plans WHERE day='\(planSettings.day)'"),
+            planBefore
+        )
+    }
+    func testTaskWriteReusesCanonicalProjectInsteadOfCreatingCaseVariant() throws {
+        let project = try store.createProject(input:ProjectInput(name:"MindFlow")).project
+
+        let taskID = try store.addTask(input(project:"MINDFLOW"))
+
+        XCTAssertEqual(try store.task(id:taskID)?.project,project.name)
+        XCTAssertEqual(try store.projects().map(\.id),[project.id])
+        XCTAssertEqual(try store.projects().map(\.name),["MindFlow"])
+    }
+    func testCreateAndUpdateProjectPersistSettingsAndInitialStagesAtomically() throws {
+        let proposed = ProjectInput(
+            name:"  Платформа  ",goal:"  Выпустить защищённый MVP  ",
+            definition_of_done:"  Все обязательные сценарии приняты  ",state:.active,
+            planned_start_date:"2026-09-13",planned_end_date:"2026-10-15",
+            accent:.indigo,owner:"  Андрей  "
+        )
+        let initialStages = [
+            ProjectStageInput(
+                name:"Исследование",goal:"Снять риски",state:.active,
+                planned_start_date:"2026-09-13",planned_end_date:"2026-09-20",
+                accent:.teal,wip_limit:2,owner:"Аналитик"
+            ),
+            ProjectStageInput(
+                name:"Реализация",definition_of_done:"Сборка прошла CI",state:.planned,
+                planned_start_date:"2026-09-21",planned_end_date:"2026-10-10",
+                accent:.purple,wip_limit:4,owner:"Команда"
+            )
+        ]
+
+        let created = try store.createProject(input:proposed,initialStages:initialStages)
+        XCTAssertEqual(created.project.input,try proposed.validated())
+        XCTAssertEqual(created.stages.map(\.input),initialStages)
+        XCTAssertEqual(created.stages.map(\.position),[0,1])
+        XCTAssertTrue(created.tasks.isEmpty)
+        XCTAssertTrue(created.task_planning.isEmpty)
+        XCTAssertTrue(created.dependencies.isEmpty)
+        XCTAssertTrue(created.notes.isEmpty)
+        XCTAssertEqual(try intScalar(
+            at:url,sql:"SELECT count(*) FROM project_details WHERE project_id=\(created.project.id)"
+        ),1)
+
+        let reopened = try PlannerStore(url:url,backupBeforeNative:false)
+        XCTAssertEqual(try reopened.project(named:"Платформа"),created.project)
+        XCTAssertEqual(
+            try reopened.projectStages(projectID:created.project.id).map(\.input),initialStages
+        )
+
+        let taskID = try store.addTask(input(project:"Платформа"))
+        var day = settings(); day.project = "Платформа"
+        XCTAssertEqual(Set(try store.savePlan(day).blocks.compactMap(\.task_id)),[taskID])
+
+        try executeSQL(at:url,sql:"""
+        CREATE TRIGGER reject_project_details_update
+        BEFORE INSERT ON project_details
+        WHEN NEW.owner='Сбой'
+        BEGIN SELECT RAISE(ABORT,'forced project details failure'); END;
+        """)
+        var rejected = created.project.input
+        rejected.name = "Имя не должно сохраниться"
+        rejected.owner = "Сбой"
+        XCTAssertThrowsError(try store.updateProject(id:created.project.id,input:rejected))
+        XCTAssertEqual(try store.project(named:"Платформа")?.input,created.project.input)
+        XCTAssertNil(try store.project(named:"Имя не должно сохраниться"))
+        XCTAssertEqual(try store.task(id:taskID)?.project,"Платформа")
+        XCTAssertNotNil(try store.plan(day:day.day),"The failed transaction must restore cached plans too.")
+        try executeSQL(at:url,sql:"DROP TRIGGER reject_project_details_update")
+
+        let updatedInput = ProjectInput(
+            name:"Платформа 2",goal:"Выпустить стабильную версию",
+            definition_of_done:"Релиз опубликован",state:.active,
+            planned_start_date:"2026-09-14",planned_end_date:"2026-10-20",
+            accent:.green,owner:"Ирина"
+        )
+        let updated = try store.updateProject(id:created.project.id,input:updatedInput)
+        XCTAssertEqual(updated.project.id,created.project.id)
+        XCTAssertEqual(updated.project.input,updatedInput)
+        XCTAssertEqual(updated.stages.map(\.id),created.stages.map(\.id))
+        XCTAssertEqual(updated.stages.map(\.input),initialStages)
+        XCTAssertEqual(updated.tasks.map(\.id),[taskID])
+        XCTAssertEqual(updated.tasks.first?.project,"Платформа 2")
+        XCTAssertNil(try store.project(named:"Платформа"))
+        XCTAssertNil(try store.plan(day:day.day))
+        XCTAssertEqual(
+            try PlannerStore(url:url,backupBeforeNative:false)
+                .project(named:"Платформа 2")?.input,
+            updatedInput
+        )
+    }
+    func testCreateProjectRejectsDuplicatesAndRollsBackAStageWriteFailure() throws {
+        _ = try store.createProject(input:ProjectInput(name:"Продукт"))
+        XCTAssertThrowsError(try store.createProject(input:ProjectInput(name:"ПРОДУКТ")))
+        XCTAssertEqual(try store.projects().map(\.name),["Продукт"])
+
+        XCTAssertThrowsError(try store.createProject(
+            input:ProjectInput(name:"Повтор этапа"),
+            initialStages:[ProjectStageInput(name:"Разработка"),ProjectStageInput(name:"РАЗРАБОТКА")]
+        ))
+        XCTAssertNil(try store.project(named:"Повтор этапа"))
+        XCTAssertThrowsError(try store.createProject(
+            input:ProjectInput(name:"Слишком много этапов"),
+            initialStages:(0...50).map { ProjectStageInput(name:"Этап \($0)") }
+        ))
+        XCTAssertNil(try store.project(named:"Слишком много этапов"))
+
+        try executeSQL(at:url,sql:"""
+        CREATE TRIGGER reject_second_initial_stage
+        BEFORE INSERT ON project_stages
+        WHEN NEW.name='Сбой'
+        BEGIN SELECT RAISE(ABORT,'forced stage failure'); END;
+        """)
+        XCTAssertThrowsError(try store.createProject(
+            input:ProjectInput(name:"Атомарный",goal:"Не оставить половину проекта"),
+            initialStages:[ProjectStageInput(name:"Первый"),ProjectStageInput(name:"Сбой")]
+        ))
+        XCTAssertNil(try store.project(named:"Атомарный"))
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM projects"),1)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_details"),0)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_stages"),0)
+    }
+    func testProjectStateControlsDayPlanEligibilityAndStateChangeInvalidatesPlans() throws {
+        let cases:[(ProjectState,String,String,Bool)] = [
+            (.planned,"Запланирован","2026-09-12",false),
+            (.active,"Активен","2026-09-13",true),
+            (.paused,"Приостановлен","2026-09-14",false),
+            (.completed,"Завершён","2026-09-15",false)
+        ]
+        var activeProject:PlannerProject?
+        var activeSettings:PlanSettings?
+        var activeTaskID:Int64?
+        for (state,name,day,shouldBeScheduled) in cases {
+            let project = try store.createProject(input:ProjectInput(name:name,state:state)).project
+            let taskID = try store.addTask(input(project:name))
+            let settings = PlanSettings(day:day,start:"10:00",end:"12:00",project:name)
+            let scheduledIDs = Set(try store.savePlan(settings).blocks.compactMap(\.task_id))
+            let expectedIDs:Set<Int64> = shouldBeScheduled ? [taskID] : []
+            XCTAssertEqual(scheduledIDs,expectedIDs,"Unexpected plan for \(state.rawValue)")
+            if state == .active {
+                activeProject = project
+                activeSettings = settings
+                activeTaskID = taskID
+            }
+        }
+
+        let project = try XCTUnwrap(activeProject)
+        let settings = try XCTUnwrap(activeSettings)
+        let taskID = try XCTUnwrap(activeTaskID)
+        XCTAssertEqual(Set(try XCTUnwrap(store.plan(day:settings.day)).blocks.compactMap(\.task_id)),
+                       [taskID])
+        var paused = project.input
+        paused.state = .paused
+        _ = try store.updateProject(id:project.id,input:paused)
+        XCTAssertNil(try store.plan(day:settings.day),
+                     "A project state change must invalidate plans built with the old eligibility state.")
+        XCTAssertTrue(try store.savePlan(settings).blocks.compactMap(\.task_id).isEmpty)
+    }
+    func testProjectMaterialsRoundTripBlobOrderAndIdempotentIdentity() throws {
+        _ = try store.addTask(input(project:"Работа"))
+        let projectID = try XCTUnwrap(store.project(named:"Работа")?.id)
+        let first = try XCTUnwrap(store.addProjectMaterials([material()],to:projectID).first)
+        XCTAssertEqual(first.position,0)
+        XCTAssertEqual(first.bookmark_data,Data([0,1,2,0,255]))
+
+        let replacement = material(name:"Обновлённое имя.pdf",path:"/moved/file.pdf",
+                                   bookmark:Data([9,0,8]),size:99)
+        let duplicate = try XCTUnwrap(store.addProjectMaterials([replacement],to:projectID).first)
+        XCTAssertEqual(duplicate.id,first.id)
+        XCTAssertEqual(duplicate.position,0)
+        XCTAssertEqual(duplicate.display_name,"Обновлённое имя.pdf")
+        XCTAssertEqual(duplicate.bookmark_data,Data([9,0,8]))
+        XCTAssertEqual(try store.materials(projectID:projectID).count,1)
+
+        let second = try XCTUnwrap(store.addProjectMaterials([material(identity:"volume:file-2")],to:projectID).first)
+        XCTAssertEqual(second.position,1)
+        let reopened = try PlannerStore(url:url,backupBeforeNative:false)
+        XCTAssertEqual(try reopened.materials(projectID:projectID).map(\.id),[first.id,second.id])
+        XCTAssertEqual(try reopened.materials(projectID:projectID).first?.bookmark_data,Data([9,0,8]))
+    }
+    func testSameFileAcrossProjectsAndSameNameForDifferentFiles() throws {
+        _ = try store.addTask(input(project:"A"))
+        _ = try store.addTask(input(project:"B"))
+        let a = try XCTUnwrap(store.project(named:"A")?.id)
+        let b = try XCTUnwrap(store.project(named:"B")?.id)
+        let aFirst = try XCTUnwrap(store.addProjectMaterials([material()],to:a).first)
+        let aSecond = try XCTUnwrap(store.addProjectMaterials([material(identity:"volume:file-2")],to:a).first)
+        let bFirst = try XCTUnwrap(store.addProjectMaterials([material()],to:b).first)
+        XCTAssertNotEqual(aFirst.id,aSecond.id)
+        XCTAssertNotEqual(aFirst.id,bFirst.id)
+        XCTAssertEqual(try store.materials(projectID:a).count,2)
+        XCTAssertEqual(try store.materials(projectID:b).count,1)
+    }
+    func testProjectMaterialBatchValidationIsAtomicAndUnknownProjectRejected() throws {
+        _ = try store.addTask(input(project:"Работа"))
+        let projectID = try XCTUnwrap(store.project(named:"Работа")?.id)
+        var invalid = material(identity:"bad")
+        invalid.bookmark_data = Data()
+        XCTAssertThrowsError(try store.addProjectMaterials([material(),invalid],to:projectID))
+        XCTAssertTrue(try store.materials(projectID:projectID).isEmpty)
+        XCTAssertThrowsError(try store.addProjectMaterials([material()],to:999))
+        XCTAssertThrowsError(try store.materials(projectID:999))
+    }
+    func testRefreshReorderAndRemoveMaterialKeepIdentityAndExternalFile() throws {
+        _ = try store.addTask(input(project:"Работа"))
+        let projectID = try XCTUnwrap(store.project(named:"Работа")?.id)
+        let added = try store.addProjectMaterials([
+            material(identity:"one",name:"one.txt"),material(identity:"two",name:"two.txt"),material(identity:"three",name:"three.txt")
+        ],to:projectID)
+        let createdAt = added[0].created_at
+        let refreshed = try store.refreshProjectMaterial(
+            id:added[0].id,input:material(identity:"one-new",name:"renamed.txt",bookmark:Data([7,0,7]))
+        )
+        XCTAssertEqual(refreshed.id,added[0].id)
+        XCTAssertEqual(refreshed.created_at,createdAt)
+        XCTAssertEqual(refreshed.position,0)
+        XCTAssertThrowsError(try store.refreshProjectMaterial(id:added[0].id,input:material(identity:"two")))
+
+        try store.reorderProjectMaterials(projectID:projectID,orderedIDs:[added[2].id,added[0].id,added[1].id])
+        XCTAssertEqual(try store.materials(projectID:projectID).map(\.id),[added[2].id,added[0].id,added[1].id])
+        XCTAssertThrowsError(try store.reorderProjectMaterials(projectID:projectID,orderedIDs:[added[0].id]))
+
+        let source = directory.appendingPathComponent("user-owned.txt")
+        let bytes = Data("не удалять".utf8)
+        try bytes.write(to:source)
+        _ = try store.refreshProjectMaterial(
+            id:added[0].id,input:material(identity:"one-new",name:source.lastPathComponent,path:source.path)
+        )
+        try store.removeProjectMaterial(id:added[0].id)
+        XCTAssertEqual(try Data(contentsOf:source),bytes)
+        XCTAssertEqual(try store.materials(projectID:projectID).map(\.position),[0,1])
+        XCTAssertThrowsError(try store.removeProjectMaterial(id:added[0].id))
+    }
+    func testRenameProjectPreservesMaterialIdentityAndUpdatesTaskFamily() throws {
+        let root = try store.addTask(input(project:"Старое имя"))
+        let child = try store.addSubtask(input(project:"Другое"),to:root)
+        _ = try store.addTask(input(project:"Занято"))
+        let project = try XCTUnwrap(store.project(named:"Старое имя"))
+        let materialID = try XCTUnwrap(store.addProjectMaterials([material()],to:project.id).first?.id)
+
+        let renamed = try store.renameProject(id:project.id,to:"Новое имя")
+        XCTAssertEqual(renamed.id,project.id)
+        XCTAssertEqual(renamed.name,"Новое имя")
+        XCTAssertNil(try store.project(named:"Старое имя"))
+        XCTAssertEqual(try store.task(id:root)?.project,"Новое имя")
+        XCTAssertEqual(try store.task(id:child)?.project,"Новое имя")
+        XCTAssertEqual(try store.materials(projectID:project.id).first?.id,materialID)
+        XCTAssertThrowsError(try store.renameProject(id:project.id,to:"Занято"))
+        XCTAssertEqual(try store.project(named:"Новое имя")?.id,project.id)
+    }
+    func testMaterialBackupIsCompleteButJSONExportIsSanitized() throws {
+        _ = try store.addTask(input(project:"Работа"))
+        let projectID = try XCTUnwrap(store.project(named:"Работа")?.id)
+        let secretBookmark = Data("secret-bookmark-token".utf8)
+        let secretPath = "/Users/private/secret.pdf"
+        let added = try XCTUnwrap(store.addProjectMaterials([
+            material(path:secretPath,bookmark:secretBookmark)
+        ],to:projectID).first)
+
+        let backupURL = directory.appendingPathComponent("materials-backup.sqlite3")
+        try store.backup(to:backupURL)
+        let backup = try PlannerStore(url:backupURL,backupBeforeNative:false)
+        XCTAssertEqual(try backup.materials(projectID:projectID).first,added)
+        XCTAssertEqual(try permissions(backupURL),0o600)
+
+        let data = try store.exportJSON()
+        let text = String(decoding:data,as:UTF8.self)
+        XCTAssertFalse(text.contains("secret-bookmark-token"))
+        XCTAssertFalse(text.contains(secretPath))
+        let exported = try XCTUnwrap(JSONSerialization.jsonObject(with:data) as? [String:Any])
+        XCTAssertEqual(exported["schema_version"] as? Int,8)
+        XCTAssertEqual((exported["projects"] as? [[String:Any]])?.count,1)
+        let materials = try XCTUnwrap(exported["project_materials"] as? [[String:Any]])
+        XCTAssertEqual(materials.count,1)
+        XCTAssertNil(materials[0]["bookmark_data"])
+        XCTAssertNil(materials[0]["last_known_path"])
+        XCTAssertEqual(materials[0]["file_identity"] as? String,added.file_identity)
+    }
+    func testProjectSettingsSurviveBackupAndAppearInExportVersionEight() throws {
+        let input = ProjectInput(
+            name:"Инфраструктура",goal:"Стабильный деплой",
+            definition_of_done:"SLO подтверждён",state:.paused,
+            planned_start_date:"2026-09-13",planned_end_date:"2026-11-01",
+            accent:.orange,owner:"Platform Team"
+        )
+        let created = try store.createProject(input:input)
+        let backupURL = directory.appendingPathComponent("project-settings-backup.sqlite3")
+        try store.backup(to:backupURL)
+        let backup = try PlannerStore(url:backupURL,backupBeforeNative:false)
+        XCTAssertEqual(try backup.project(named:input.name)?.input,input)
+
+        let exported = try export()
+        XCTAssertEqual(exported["schema_version"] as? Int,8)
+        let projects = try XCTUnwrap(exported["projects"] as? [[String:Any]])
+        XCTAssertEqual(projects.count,1)
+        XCTAssertEqual(projects[0]["id"] as? Int64,created.project.id)
+        XCTAssertEqual(projects[0]["name"] as? String,input.name)
+        let details = try XCTUnwrap(exported["project_details"] as? [[String:Any]])
+        XCTAssertEqual(details.count,1)
+        XCTAssertEqual(details[0]["project_id"] as? Int64,created.project.id)
+        XCTAssertEqual(details[0]["goal"] as? String,input.goal)
+        XCTAssertEqual(details[0]["definition_of_done"] as? String,input.definition_of_done)
+        XCTAssertEqual(details[0]["state"] as? String,input.state.rawValue)
+        XCTAssertEqual(details[0]["planned_start_date"] as? String,input.planned_start_date)
+        XCTAssertEqual(details[0]["planned_end_date"] as? String,input.planned_end_date)
+        XCTAssertEqual(details[0]["accent"] as? String,input.accent.rawValue)
+        XCTAssertEqual(details[0]["owner"] as? String,input.owner)
+    }
+    func testProjectStagesCRUDKeepsDenseOrderAndDeletionUnassignsTasks() throws {
+        let taskID = try store.addTask(input(project:"Запуск"))
+        let detailedTaskID = try store.addTask(input(project:"Запуск"))
+        let projectID = try XCTUnwrap(store.project(named:"Запуск")?.id)
+        let research = try store.addProjectStage(name:"Исследование",to:projectID)
+        let release = try store.addProjectStage(name:"Релиз",to:projectID)
+        let build = try store.addProjectStage(name:"Разработка",to:projectID,at:1)
+
+        XCTAssertEqual(try store.projectStages(projectID:projectID).map(\.id),
+                       [research.id,build.id,release.id])
+        XCTAssertEqual(try store.projectStages(projectID:projectID).map(\.position),[0,1,2])
+        XCTAssertThrowsError(try store.addProjectStage(name:"Разработка",to:projectID))
+
+        let renamed = try store.renameProjectStage(id:build.id,to:"MVP")
+        XCTAssertEqual(renamed.name,"MVP")
+        try store.reorderProjectStages(projectID:projectID,
+                                       orderedIDs:[release.id,research.id,build.id])
+        XCTAssertEqual(try store.projectStages(projectID:projectID).map(\.position),[0,1,2])
+        XCTAssertEqual(try store.projectStages(projectID:projectID).map(\.id),
+                       [release.id,research.id,build.id])
+
+        _ = try store.setTaskStage(taskID:taskID,stageID:research.id)
+        _ = try store.updateTaskPlanning(
+            taskID:detailedTaskID,stageID:research.id,startDate:"2026-09-01",
+            dueDate:"2026-09-10",manualBlockReason:"Ждём решение",predecessorIDs:[]
+        )
+        try executeSQL(at:url,sql:"UPDATE task_planning SET updated_at='old' WHERE task_id=\(detailedTaskID)")
+        try store.deleteProjectStage(id:research.id)
+        XCTAssertNil(try store.taskPlanning(taskID:taskID).stage_id)
+        XCTAssertEqual(try intScalar(
+            at:url,sql:"SELECT count(*) FROM task_planning WHERE task_id=\(taskID)"
+        ),0,"A stage-only row must not survive as empty planning metadata.")
+        let detailed = try store.taskPlanning(taskID:detailedTaskID)
+        XCTAssertNil(detailed.stage_id)
+        XCTAssertEqual(detailed.start_date,"2026-09-01")
+        XCTAssertEqual(detailed.manual_block_reason,"Ждём решение")
+        XCTAssertNotEqual(detailed.updated_at,"old")
+        XCTAssertEqual(try intScalar(
+            at:url,sql:"SELECT count(*) FROM task_planning WHERE task_id=\(detailedTaskID)"
+        ),1,"Meaningful planning metadata must survive stage deletion.")
+        XCTAssertNotEqual(try textScalar(
+            at:url,sql:"SELECT updated_at FROM task_planning WHERE task_id=\(detailedTaskID)"
+        ),"old","The surviving planning row must record the ON DELETE SET NULL change.")
+        XCTAssertEqual(try store.projectStages(projectID:projectID).map(\.position),[0,1])
+        XCTAssertThrowsError(try store.reorderProjectStages(projectID:projectID,
+                                                             orderedIDs:[release.id]))
+    }
+    func testProjectStageDetailsCreateUpdateMoveAndLegacyRenameAreAtomic() throws {
+        _ = try store.addTask(input(project:"Платформа"))
+        let projectID = try XCTUnwrap(store.project(named:"Платформа")?.id)
+        let research = try store.createProjectStage(
+            input:ProjectStageInput(
+                name:"  Исследование  ",goal:"  Проверить технические риски  ",
+                definition_of_done:"  Архитектура согласована  "
+            ),to:projectID
+        )
+        let delivery = try store.addProjectStage(name:"Реализация",to:projectID)
+
+        XCTAssertEqual(research.name,"Исследование")
+        XCTAssertEqual(research.goal,"Проверить технические риски")
+        XCTAssertEqual(research.definition_of_done,"Архитектура согласована")
+        XCTAssertEqual(try intScalar(
+            at:url,sql:"SELECT count(*) FROM project_stage_details WHERE stage_id=\(research.id)"
+        ),1)
+        XCTAssertEqual(try intScalar(
+            at:url,sql:"SELECT count(*) FROM project_stage_details WHERE stage_id=\(delivery.id)"
+        ),0,"Пустые дополнительные настройки не должны создавать лишнюю строку.")
+
+        XCTAssertThrowsError(try store.createProjectStage(
+            input:ProjectStageInput(name:"иСсЛеДоВаНиЕ"),to:projectID
+        ))
+        let beforeInvalidUpdate = try store.projectStages(projectID:projectID)
+        XCTAssertThrowsError(try store.updateProjectStage(
+            id:delivery.id,input:ProjectStageInput(
+                name:"Реализация",goal:String(repeating:"x",count:1_201)
+            ),position:0
+        ))
+        XCTAssertEqual(try store.projectStages(projectID:projectID),beforeInvalidUpdate)
+
+        let moved = try store.updateProjectStage(
+            id:delivery.id,input:ProjectStageInput(
+                name:"Разработка",goal:"Собрать MVP",definition_of_done:"Пройдены smoke-тесты"
+            ),position:0
+        )
+        XCTAssertEqual(moved.position,0)
+        XCTAssertEqual(moved.goal,"Собрать MVP")
+        XCTAssertEqual(try store.projectStages(projectID:projectID).map(\.id),
+                       [delivery.id,research.id])
+
+        let renamed = try store.renameProjectStage(id:delivery.id,to:"Разработка MVP")
+        XCTAssertEqual(renamed.goal,"Собрать MVP")
+        XCTAssertEqual(renamed.definition_of_done,"Пройдены smoke-тесты")
+        XCTAssertEqual(try store.projectPlanning(projectID:projectID).stages,
+                       try store.projectStages(projectID:projectID))
+
+        try store.deleteProjectStage(id:delivery.id)
+        XCTAssertEqual(try intScalar(
+            at:url,sql:"SELECT count(*) FROM project_stage_details WHERE stage_id=\(delivery.id)"
+        ),0,"Удаление этапа должно каскадно удалить его дополнительные настройки.")
+    }
+    func testProjectStageControlsRoundTripSparseStorageAndStateInvalidatesPlans() throws {
+        let taskID = try store.addTask(input(project:"Платформа"))
+        let projectID = try XCTUnwrap(store.project(named:"Платформа")?.id)
+        var stage = try store.createProjectStage(
+            input:ProjectStageInput(
+                name:"Реализация",goal:"Собрать MVP",definition_of_done:"Пройдены тесты",
+                state:.active,planned_start_date:"2026-09-01",planned_end_date:"2026-09-30",
+                accent:.purple,wip_limit:4,owner:"Команда платформы"
+            ),to:projectID
+        )
+        XCTAssertEqual(stage.state,.active)
+        XCTAssertEqual(stage.planned_start_date,"2026-09-01")
+        XCTAssertEqual(stage.planned_end_date,"2026-09-30")
+        XCTAssertEqual(stage.accent,.purple)
+        XCTAssertEqual(stage.wip_limit,4)
+        XCTAssertEqual(stage.owner,"Команда платформы")
+        XCTAssertEqual(try intScalar(
+            at:url,sql:"SELECT count(*) FROM project_stage_controls WHERE stage_id=\(stage.id)"
+        ),1)
+
+        let reopened = try PlannerStore(url:url,backupBeforeNative:false)
+        XCTAssertEqual(try reopened.projectStages(projectID:projectID).first,stage)
+        _ = try store.setTaskStage(taskID:taskID,stageID:stage.id)
+        _ = try store.savePlan(settings())
+        XCTAssertNotNil(try store.plan(day:settings().day))
+
+        var unchangedState = stage.input
+        unchangedState.owner = "Владелец потока"
+        stage = try store.updateProjectStage(id:stage.id,input:unchangedState)
+        XCTAssertNotNil(try store.plan(day:settings().day),
+                        "Изменение подписи владельца не меняет сохранённый календарный план.")
+
+        var paused = stage.input
+        paused.state = .paused
+        stage = try store.updateProjectStage(id:stage.id,input:paused)
+        XCTAssertEqual(stage.state,.paused)
+        XCTAssertNil(try store.plan(day:settings().day),
+                     "Смена состояния этапа должна инвалидировать планы назначенных ему задач.")
+
+        let automatic = try store.updateProjectStage(
+            id:stage.id,input:ProjectStageInput(
+                name:stage.name,goal:stage.goal,definition_of_done:stage.definition_of_done,
+                state:.automatic
+            )
+        )
+        XCTAssertEqual(automatic.state,.automatic)
+        XCTAssertEqual(automatic.owner,"")
+        XCTAssertEqual(try intScalar(
+            at:url,sql:"SELECT count(*) FROM project_stage_controls WHERE stage_id=\(stage.id)"
+        ),0,"Полностью автоматические настройки хранятся разреженно.")
+
+        let defaultStage = try store.addProjectStage(name:"Тестирование",to:projectID)
+        XCTAssertEqual(defaultStage.state,.planned,
+                       "Новый этап должен быть явно запланирован, а не выглядеть как legacy-этап.")
+        XCTAssertEqual(try intScalar(
+            at:url,sql:"SELECT count(*) FROM project_stage_controls WHERE stage_id=\(defaultStage.id)"
+        ),1)
+        try store.deleteProjectStage(id:defaultStage.id)
+        XCTAssertEqual(try intScalar(
+            at:url,sql:"SELECT count(*) FROM project_stage_controls WHERE stage_id=\(defaultStage.id)"
+        ),0)
+    }
+    func testProjectNotesCRUDOrderingPinningStageGuardAndPlanningSnapshot() throws {
+        _ = try store.addTask(input(project:"Платформа"))
+        _ = try store.addTask(input(project:"Сайт"))
+        let projectID = try XCTUnwrap(store.project(named:"Платформа")?.id)
+        let foreignProjectID = try XCTUnwrap(store.project(named:"Сайт")?.id)
+        let research = try store.addProjectStage(name:"Исследование",to:projectID)
+        let delivery = try store.addProjectStage(name:"Реализация",to:projectID)
+        let foreignStage = try store.addProjectStage(name:"Дизайн",to:foreignProjectID)
+
+        let general = try store.addProjectNote(
+            input:ProjectNoteInput(title:"Контекст",body:"Общая информация"),to:projectID
+        )
+        let risk = try store.addProjectNote(
+            input:ProjectNoteInput(
+                title:"Риск API",body:"Поставщик не подтвердил SLA",kind:.risk,
+                stage_id:research.id,is_pinned:true,owner:"Андрей",tags:["API","SLA"],
+                target_date:"2026-09-20",risk_impact:.critical,risk_probability:.high,
+                mitigation:"Подготовить резервного поставщика"
+            ),to:projectID,at:0
+        )
+        let decision = try store.addProjectNote(
+            input:ProjectNoteInput(
+                title:"Решение",body:"Переносим кэш на клиент",kind:.decision,
+                stage_id:delivery.id,status:.resolved,owner:"Команда платформы",
+                tags:["ADR"],decision_rationale:"Снижаем нагрузку на API",
+                decision_date:"2026-09-12"
+            ),to:projectID,at:1
+        )
+        XCTAssertEqual(try store.projectNotes(projectID:projectID).map(\.id),
+                       [risk.id,decision.id,general.id])
+        XCTAssertEqual(try store.projectNotes(projectID:projectID).map(\.position),[0,1,2])
+        XCTAssertTrue(try XCTUnwrap(store.projectNotes(projectID:projectID).first).is_pinned)
+        XCTAssertEqual(risk.risk_impact,.critical)
+        XCTAssertEqual(risk.risk_probability,.high)
+        XCTAssertEqual(risk.mitigation,"Подготовить резервного поставщика")
+        XCTAssertEqual(decision.status,.resolved)
+        XCTAssertEqual(decision.decision_rationale,"Снижаем нагрузку на API")
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_note_details"),2)
+
+        let beforeCrossProjectEdit = try store.projectNotes(projectID:projectID)
+        XCTAssertThrowsError(try store.updateProjectNote(
+            id:decision.id,input:ProjectNoteInput(
+                title:"Решение",body:"Другой этап",kind:.decision,stage_id:foreignStage.id
+            ),position:0
+        ))
+        XCTAssertEqual(try store.projectNotes(projectID:projectID),beforeCrossProjectEdit,
+                       "Ошибка связи с чужим этапом не должна частично менять заметку или порядок.")
+
+        let edited = try store.updateProjectNote(
+            id:general.id,input:ProjectNoteInput(
+                title:"Итоги встречи",body:"Зафиксировали владельца API",kind:.meeting,
+                stage_id:research.id,is_pinned:true,owner:"Андрей",tags:["API"],
+                occurred_date:"2026-09-12",participants:["Андрей","Ирина"],
+                action_items:["Уточнить SLA","Подготовить прототип"]
+            ),position:0
+        )
+        XCTAssertEqual(edited.kind,.meeting)
+        XCTAssertEqual(edited.stage_id,research.id)
+        XCTAssertEqual(edited.position,0)
+        XCTAssertEqual(edited.occurred_date,"2026-09-12")
+        XCTAssertEqual(edited.participants,["Андрей","Ирина"])
+        XCTAssertEqual(edited.action_items,["Уточнить SLA","Подготовить прототип"])
+        XCTAssertEqual(try store.projectNotes(projectID:projectID).map(\.id),
+                       [general.id,risk.id,decision.id])
+
+        let unpinned = try store.setProjectNotePinned(id:general.id,isPinned:false)
+        XCTAssertFalse(unpinned.is_pinned)
+        XCTAssertEqual(unpinned.position,0,"Закрепление — представление, а не отдельный порядок.")
+        XCTAssertEqual(unpinned.title,"Итоги встречи")
+        XCTAssertEqual(unpinned.body,"Зафиксировали владельца API")
+        XCTAssertEqual(unpinned.stage_id,research.id)
+        XCTAssertEqual(unpinned.owner,"Андрей")
+        XCTAssertEqual(unpinned.tags,["API"])
+        try store.reorderProjectNotes(
+            projectID:projectID,orderedIDs:[decision.id,general.id,risk.id]
+        )
+        XCTAssertEqual(try store.projectNotes(projectID:projectID).map(\.position),[0,1,2])
+        let beforePartialReorder = try store.projectNotes(projectID:projectID)
+        XCTAssertThrowsError(try store.reorderProjectNotes(
+            projectID:projectID,orderedIDs:[decision.id,general.id]
+        ))
+        XCTAssertEqual(try store.projectNotes(projectID:projectID),beforePartialReorder)
+
+        let planning = try store.projectPlanning(projectID:projectID)
+        XCTAssertEqual(planning.notes,try store.projectNotes(projectID:projectID))
+        try store.deleteProjectNote(id:general.id)
+        XCTAssertEqual(try store.projectNotes(projectID:projectID).map(\.id),[decision.id,risk.id])
+        XCTAssertEqual(try store.projectNotes(projectID:projectID).map(\.position),[0,1])
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_note_details"),2,
+                       "Расширенные поля удалённой заметки должны каскадно удаляться.")
+
+        try store.deleteProjectStage(id:delivery.id)
+        let detached = try XCTUnwrap(store.projectNotes(projectID:projectID).first(where:{ $0.id == decision.id }))
+        XCTAssertNil(detached.stage_id,"Заметка должна пережить удаление этапа и потерять только связь.")
+        XCTAssertEqual(detached.body,"Переносим кэш на клиент")
+
+        let reset = try store.updateProjectNote(
+            id:decision.id,
+            input:ProjectNoteInput(
+                title:"Решение",body:"Переносим кэш на клиент",kind:.decision
+            )
+        )
+        XCTAssertEqual(reset.status,.active)
+        XCTAssertEqual(reset.owner,"")
+        XCTAssertEqual(reset.tags,[])
+        XCTAssertEqual(reset.decision_rationale,"")
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_note_details"),1,
+                       "Сброс всех расширенных полей должен удалить разреженную companion-строку.")
+    }
+    func testProjectNoteArchiveRestoresOriginalStatusAcrossBackupAndReopen() throws {
+        _ = try store.addTask(input(project:"Платформа"))
+        let projectID = try XCTUnwrap(store.project(named:"Платформа")?.id)
+        let draft = try store.addProjectNote(
+            input:ProjectNoteInput(title:"Пустой черновик",status:.draft),to:projectID
+        )
+        let active = try store.addProjectNote(
+            input:ProjectNoteInput(title:"Контекст",body:"Рабочая заметка"),to:projectID
+        )
+        let resolved = try store.addProjectNote(
+            input:ProjectNoteInput(title:"Решение",body:"Решение принято",status:.resolved),
+            to:projectID
+        )
+
+        XCTAssertEqual(try store.setProjectNoteArchived(id:draft.id,isArchived:true).status,.archived)
+        XCTAssertEqual(try store.setProjectNoteArchived(id:active.id,isArchived:true).status,.archived)
+        XCTAssertEqual(try store.setProjectNoteArchived(id:resolved.id,isArchived:true).status,.archived)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_note_archive_states"),3)
+
+        var editedDraft = try XCTUnwrap(
+            store.projectNotes(projectID:projectID).first(where:{ $0.id == draft.id })
+        ).input
+        editedDraft.title = "Переименованный черновик"
+        _ = try store.updateProjectNote(id:draft.id,input:editedDraft)
+
+        let backupURL = directory.appendingPathComponent("archive-backup.sqlite3")
+        try store.backup(to:backupURL)
+        let reopened = try PlannerStore(url:backupURL,backupBeforeNative:false)
+        XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),10)
+        XCTAssertEqual(try reopened.setProjectNoteArchived(id:draft.id,isArchived:false).status,.draft)
+        XCTAssertEqual(try reopened.projectNotes(projectID:projectID)
+            .first(where:{ $0.id == draft.id })?.body,"")
+        XCTAssertEqual(try reopened.setProjectNoteArchived(id:active.id,isArchived:false).status,.active)
+        XCTAssertEqual(try reopened.setProjectNoteArchived(id:resolved.id,isArchived:false).status,.resolved)
+        XCTAssertEqual(try intScalar(at:backupURL,sql:"SELECT count(*) FROM project_note_archive_states"),0)
+
+        let exported = try export()
+        XCTAssertNil(exported["project_note_archive_states"],
+                     "Служебная история восстановления не раскрывается в безопасном JSON.")
+    }
+    func testDeletingArchivedNoteCascadesItsRestoreState() throws {
+        _ = try store.addTask(input(project:"Платформа"))
+        let projectID = try XCTUnwrap(store.project(named:"Платформа")?.id)
+        let note = try store.addProjectNote(
+            input:ProjectNoteInput(title:"Черновик",status:.draft),to:projectID
+        )
+        _ = try store.setProjectNoteArchived(id:note.id,isArchived:true)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_note_archive_states"),1)
+        try store.deleteProjectNote(id:note.id)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_note_archive_states"),0)
+
+        let projectNote = try store.addProjectNote(
+            input:ProjectNoteInput(title:"Решение",body:"Принято",status:.resolved),to:projectID
+        )
+        _ = try store.setProjectNoteArchived(id:projectNote.id,isArchived:true)
+        store = nil
+        try executeSQL(at:url,sql:"""
+        PRAGMA foreign_keys=ON;
+        DELETE FROM tasks WHERE project='Платформа';
+        DELETE FROM projects WHERE id=\(projectID);
+        """)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_notes"),0)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_note_archive_states"),0)
+        store = try PlannerStore(url:url,backupBeforeNative:false)
+    }
+    func testProjectKnowledgeIsIncludedInBackupAndSafeJSONExport() throws {
+        _ = try store.addTask(input(project:"Платформа"))
+        let projectID = try XCTUnwrap(store.project(named:"Платформа")?.id)
+        let stage = try store.createProjectStage(
+            input:ProjectStageInput(
+                name:"Релиз",goal:"Передать MVP пользователям",
+                definition_of_done:"Релиз развернут и метрики доступны"
+            ),to:projectID
+        )
+        let note = try store.addProjectNote(
+            input:ProjectNoteInput(
+                title:"Go / No-Go",body:"Решение принимается после нагрузочного теста",
+                kind:.decision,stage_id:stage.id,is_pinned:true,status:.resolved,
+                owner:"Tech Lead",tags:["ADR","Release"],target_date:"2026-09-20",
+                decision_rationale:"Метрики должны подтвердить запас производительности",
+                decision_date:"2026-09-18"
+            ),to:projectID
+        )
+
+        let backupURL = directory.appendingPathComponent("knowledge-backup.sqlite3")
+        try store.backup(to:backupURL)
+        let backup = try PlannerStore(url:backupURL,backupBeforeNative:false)
+        XCTAssertEqual(try backup.projectStages(projectID:projectID).first,stage)
+        XCTAssertEqual(try backup.projectNotes(projectID:projectID).first,note)
+
+        let exported = try export()
+        XCTAssertEqual(exported["schema_version"] as? Int,8)
+        let details = try XCTUnwrap(exported["project_stage_details"] as? [[String:Any]])
+        let notes = try XCTUnwrap(exported["project_notes"] as? [[String:Any]])
+        let noteDetails = try XCTUnwrap(exported["project_note_details"] as? [[String:Any]])
+        XCTAssertEqual(details.count,1)
+        XCTAssertEqual(details[0]["goal"] as? String,"Передать MVP пользователям")
+        XCTAssertEqual(notes.count,1)
+        XCTAssertEqual(notes[0]["kind"] as? String,"decision")
+        XCTAssertEqual(notes[0]["body"] as? String,"Решение принимается после нагрузочного теста")
+        XCTAssertEqual(noteDetails.count,1)
+        XCTAssertEqual(noteDetails[0]["note_id"] as? Int,Int(note.id))
+        XCTAssertEqual(noteDetails[0]["status"] as? String,"resolved")
+        XCTAssertEqual(noteDetails[0]["owner"] as? String,"Tech Lead")
+        XCTAssertEqual(noteDetails[0]["tags_json"] as? String,"[\"ADR\",\"Release\"]")
+        XCTAssertEqual(noteDetails[0]["decision_date"] as? String,"2026-09-18")
+    }
+    func testCorruptProjectKnowledgeIsRejectedBeforeBackupOrWrite() throws {
+        let gapURL = directory.appendingPathComponent("note-gap.sqlite3")
+        var gapStore:PlannerStore? = try PlannerStore(url:gapURL,backupBeforeNative:false)
+        _ = try gapStore!.addTask(input(project:"A"))
+        let gapProjectID = try XCTUnwrap(gapStore!.project(named:"A")?.id)
+        _ = try gapStore!.addProjectNote(
+            input:ProjectNoteInput(title:"Первая",body:"Текст"),to:gapProjectID
+        )
+        _ = try gapStore!.addProjectNote(
+            input:ProjectNoteInput(title:"Вторая",body:"Текст"),to:gapProjectID
+        )
+        gapStore = nil
+        try executeSQL(at:gapURL,sql:"UPDATE project_notes SET position=3 WHERE position=1")
+        let gapBytes = try Data(contentsOf:gapURL)
+        XCTAssertThrowsError(try PlannerStore(url:gapURL,backupBeforeNative:true)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("Порядок заметок"))
+        }
+        XCTAssertEqual(try Data(contentsOf:gapURL),gapBytes)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath:gapURL.deletingLastPathComponent().appendingPathComponent("Backups").path
+        ))
+
+        let crossURL = directory.appendingPathComponent("note-cross-stage.sqlite3")
+        var crossStore:PlannerStore? = try PlannerStore(url:crossURL,backupBeforeNative:false)
+        _ = try crossStore!.addTask(input(project:"A"))
+        _ = try crossStore!.addTask(input(project:"B"))
+        let aProjectID = try XCTUnwrap(crossStore!.project(named:"A")?.id)
+        let bProjectID = try XCTUnwrap(crossStore!.project(named:"B")?.id)
+        let aStage = try crossStore!.addProjectStage(name:"A1",to:aProjectID)
+        let bStage = try crossStore!.addProjectStage(name:"B1",to:bProjectID)
+        _ = try crossStore!.addProjectNote(
+            input:ProjectNoteInput(title:"Связь",body:"Текст",stage_id:aStage.id),to:aProjectID
+        )
+        crossStore = nil
+        try executeSQL(at:crossURL,sql:"UPDATE project_notes SET stage_id=\(bStage.id)")
+        let crossBytes = try Data(contentsOf:crossURL)
+        XCTAssertThrowsError(try PlannerStore(url:crossURL,backupBeforeNative:true)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("этапом другого проекта"))
+        }
+        XCTAssertEqual(try Data(contentsOf:crossURL),crossBytes)
+
+        let canonicalURL = directory.appendingPathComponent("noncanonical-stage-details.sqlite3")
+        var canonicalStore:PlannerStore? = try PlannerStore(url:canonicalURL,backupBeforeNative:false)
+        _ = try canonicalStore!.addTask(input(project:"A"))
+        let canonicalProjectID = try XCTUnwrap(canonicalStore!.project(named:"A")?.id)
+        let detailed = try canonicalStore!.createProjectStage(
+            input:ProjectStageInput(name:"Этап",goal:"Цель"),to:canonicalProjectID
+        )
+        canonicalStore = nil
+        try executeSQL(
+            at:canonicalURL,
+            sql:"UPDATE project_stage_details SET goal='  неконаничное значение  ' WHERE stage_id=\(detailed.id)"
+        )
+        XCTAssertThrowsError(try PlannerStore(url:canonicalURL,backupBeforeNative:false)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("настройках этапов"))
+        }
+
+        let noteDetailsURL = directory.appendingPathComponent("corrupt-note-details.sqlite3")
+        var noteDetailsStore:PlannerStore? = try PlannerStore(
+            url:noteDetailsURL,backupBeforeNative:false
+        )
+        _ = try noteDetailsStore!.addTask(input(project:"A"))
+        let detailsProjectID = try XCTUnwrap(noteDetailsStore!.project(named:"A")?.id)
+        _ = try noteDetailsStore!.addProjectNote(
+            input:ProjectNoteInput(
+                title:"Риск",body:"Описание",kind:.risk,tags:["API"],risk_impact:.high
+            ),to:detailsProjectID
+        )
+        noteDetailsStore = nil
+        try executeSQL(at:noteDetailsURL,sql:"UPDATE project_note_details SET tags_json='not-json'")
+        let noteDetailsBytes = try Data(contentsOf:noteDetailsURL)
+        XCTAssertThrowsError(try PlannerStore(url:noteDetailsURL,backupBeforeNative:true)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("заметках проекта"))
+        }
+        XCTAssertEqual(try Data(contentsOf:noteDetailsURL),noteDetailsBytes)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath:noteDetailsURL.deletingLastPathComponent().appendingPathComponent("Backups").path
+        ))
+    }
+    func testCorruptStageControlsAndTaskPlanningDetailsAreRejectedBeforeWrites() throws {
+        let controlsURL = directory.appendingPathComponent("corrupt-stage-controls.sqlite3")
+        var controlsStore:PlannerStore? = try PlannerStore(url:controlsURL,backupBeforeNative:false)
+        _ = try controlsStore!.addTask(input(project:"A"))
+        let controlsProjectID = try XCTUnwrap(controlsStore!.project(named:"A")?.id)
+        _ = try controlsStore!.addProjectStage(name:"Этап",to:controlsProjectID)
+        controlsStore = nil
+        try executeSQL(at:controlsURL,sql:"UPDATE project_stage_controls SET owner='  bad  '")
+        let controlsBytes = try Data(contentsOf:controlsURL)
+        XCTAssertThrowsError(try PlannerStore(url:controlsURL,backupBeforeNative:true)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("настройках этапов"))
+        }
+        XCTAssertEqual(try Data(contentsOf:controlsURL),controlsBytes)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath:controlsURL.deletingLastPathComponent().appendingPathComponent("Backups").path
+        ))
+
+        let detailsURL = directory.appendingPathComponent("corrupt-task-details/case.sqlite3")
+        var detailsStore:PlannerStore? = try PlannerStore(url:detailsURL,backupBeforeNative:false)
+        let detailsTaskID = try detailsStore!.addTask(input(project:"A"))
+        _ = try detailsStore!.updateTaskPlanning(
+            taskID:detailsTaskID,stageID:nil,startDate:"",dueDate:"",
+            manualBlockReason:"",predecessorIDs:[],
+            details:TaskPlanningDetailsInput(labels:["backend"])
+        )
+        detailsStore = nil
+        try executeSQL(
+            at:detailsURL,
+            sql:#"UPDATE task_planning_details SET labels_json='["API","api"]'"#
+        )
+        let detailsBytes = try Data(contentsOf:detailsURL)
+        XCTAssertThrowsError(try PlannerStore(url:detailsURL,backupBeforeNative:true)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("дополнительных настройках задач"))
+        }
+        XCTAssertEqual(try Data(contentsOf:detailsURL),detailsBytes)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath:detailsURL.deletingLastPathComponent().appendingPathComponent("Backups").path
+        ))
+    }
+    func testTaskScheduleUsesDueDateAsSourceOfTruthAndShiftsMilestonesAndIntervals() throws {
+        let intervalID = try store.addTask(input(project:"План"))
+        var planning = try store.setTaskSchedule(
+            taskID:intervalID,startDate:"2026-09-10",dueDate:"2026-09-12"
+        )
+        XCTAssertEqual(planning.start_date,"2026-09-10")
+        XCTAssertEqual(planning.due_date,"2026-09-12")
+        XCTAssertEqual(try store.task(id:intervalID)?.due_date,"2026-09-12")
+
+        planning = try store.shiftTaskSchedule(taskID:intervalID,byDays:3)
+        XCTAssertEqual(planning.start_date,"2026-09-13")
+        XCTAssertEqual(planning.due_date,"2026-09-15")
+        var edited = try XCTUnwrap(store.task(id:intervalID)?.input)
+        edited.due_date = "2026-09-16"
+        try store.updateTask(id:intervalID,input:edited)
+        XCTAssertEqual(try store.taskPlanning(taskID:intervalID).due_date,"2026-09-16")
+        edited.due_date = "2026-09-01"
+        XCTAssertThrowsError(try store.updateTask(id:intervalID,input:edited))
+        XCTAssertEqual(try store.task(id:intervalID)?.due_date,"2026-09-16")
+
+        let milestoneID = try store.addTask(input(project:"План",due:"2026-10-01"))
+        let milestone = try store.shiftTaskSchedule(taskID:milestoneID,byDays:2)
+        XCTAssertEqual(milestone.start_date,"")
+        XCTAssertEqual(milestone.due_date,"2026-10-03")
+        XCTAssertThrowsError(try store.setTaskSchedule(
+            taskID:milestoneID,startDate:"2026-10-05",dueDate:""
+        ))
+    }
+    func testDependenciesRejectDuplicatesSelfCrossProjectAndCycles() throws {
+        let first = try store.addTask(input(project:"A"))
+        let second = try store.addTask(input(project:"A"))
+        let third = try store.addTask(input(project:"A"))
+        let foreign = try store.addTask(input(project:"B"))
+
+        _ = try store.addTaskDependency(taskID:second,predecessorID:first)
+        _ = try store.addTaskDependency(taskID:third,predecessorID:second)
+        XCTAssertEqual(try store.taskPlanning(taskID:third).predecessor_ids,[second])
+        XCTAssertThrowsError(try store.addTaskDependency(taskID:second,predecessorID:first))
+        XCTAssertThrowsError(try store.addTaskDependency(taskID:first,predecessorID:first))
+        XCTAssertThrowsError(try store.addTaskDependency(taskID:first,predecessorID:foreign))
+        XCTAssertThrowsError(try store.addTaskDependency(taskID:first,predecessorID:third))
+        XCTAssertTrue(try store.taskPlanning(taskID:first).predecessor_ids.isEmpty)
+
+        try store.setStatus(id:first,status:"archived")
+        XCTAssertEqual(try store.dependencies(taskID:second).map(\.predecessor_task_id),[first])
+        try store.removeTaskDependency(taskID:second,predecessorID:first)
+        XCTAssertTrue(try store.dependencies(taskID:second).isEmpty)
+        XCTAssertThrowsError(try store.removeTaskDependency(taskID:second,predecessorID:first))
+    }
+    func testDependenciesCannotConnectParentAndChildAndHierarchyMoveIsAtomic() throws {
+        let parent = try store.addTask(input(project:"A"))
+        let child = try store.addSubtask(input(project:"A"),to:parent)
+        XCTAssertThrowsError(try store.addTaskDependency(taskID:child,predecessorID:parent))
+        XCTAssertThrowsError(try store.addTaskDependency(taskID:parent,predecessorID:child))
+        XCTAssertTrue(try store.dependencies(taskID:child).isEmpty)
+        XCTAssertTrue(try store.dependencies(taskID:parent).isEmpty)
+
+        let futureParent = try store.addTask(input(project:"A"))
+        let futureChild = try store.addTask(input(project:"A"))
+        _ = try store.addTaskDependency(taskID:futureChild,predecessorID:futureParent)
+        XCTAssertThrowsError(try store.moveSubtask(id:futureChild,to:futureParent))
+        XCTAssertNil(try store.task(id:futureChild)?.parent_task_id)
+        XCTAssertEqual(try store.dependencies(taskID:futureChild).map(\.predecessor_task_id),
+                       [futureParent])
+    }
+    func testBulkPlanningMutationIsAtomicWhenDependencyWouldCycle() throws {
+        let first = try store.addTask(input(project:"A"))
+        let second = try store.addTask(input(project:"A"))
+        let projectID = try XCTUnwrap(store.project(named:"A")?.id)
+        let firstStage = try store.addProjectStage(name:"Первый",to:projectID)
+        let secondStage = try store.addProjectStage(name:"Второй",to:projectID)
+        _ = try store.updateTaskPlanning(
+            taskID:first,stageID:firstStage.id,startDate:"2026-09-01",dueDate:"2026-09-05",
+            manualBlockReason:"Ждём решение",predecessorIDs:[]
+        )
+        _ = try store.addTaskDependency(taskID:second,predecessorID:first)
+        let before = try store.projectPlanning(projectID:projectID)
+
+        XCTAssertThrowsError(try store.updateTaskPlanning(
+            taskID:first,stageID:secondStage.id,startDate:"2026-10-01",dueDate:"2026-10-10",
+            manualBlockReason:"Новое значение",predecessorIDs:[second]
+        ))
+        XCTAssertEqual(try store.projectPlanning(projectID:projectID),before)
+        XCTAssertEqual(try store.task(id:first)?.due_date,"2026-09-05")
+    }
+    func testProjectRenamePreservesPlanningAndTaskFamilyMoveDropsProjectSpecificLinks() throws {
+        let root = try store.addTask(input(project:"Старый"))
+        let child = try store.addSubtask(input(),to:root)
+        let peer = try store.addTask(input(project:"Старый"))
+        let oldProject = try XCTUnwrap(store.project(named:"Старый"))
+        let stage = try store.addProjectStage(name:"Работа",to:oldProject.id)
+        _ = try store.updateTaskPlanning(
+            taskID:root,stageID:stage.id,startDate:"2026-09-01",dueDate:"2026-09-10",
+            manualBlockReason:"Ручная причина",predecessorIDs:[peer]
+        )
+        _ = try store.updateTaskPlanning(
+            taskID:child,stageID:stage.id,startDate:"2026-09-02",dueDate:"2026-09-08",
+            manualBlockReason:"Причина шага",predecessorIDs:[peer]
+        )
+
+        _ = try store.renameProject(id:oldProject.id,to:"Переименованный")
+        XCTAssertEqual(try store.taskPlanning(taskID:root).stage_id,stage.id)
+        XCTAssertEqual(try store.projectStages(projectID:oldProject.id).first?.id,stage.id)
+
+        var changed = try XCTUnwrap(store.task(id:root)?.input)
+        changed.project = "Новый"
+        try store.updateTask(id:root,input:changed)
+        for taskID in [root,child] {
+            let planning = try store.taskPlanning(taskID:taskID)
+            XCTAssertNil(planning.stage_id)
+            XCTAssertFalse(planning.start_date.isEmpty)
+            XCTAssertFalse(planning.manual_block_reason.isEmpty)
+            XCTAssertTrue(planning.predecessor_ids.isEmpty)
+        }
+        XCTAssertTrue(try store.dependencies(taskID:peer).isEmpty)
+        XCTAssertEqual(try store.task(id:child)?.project,"Новый")
+    }
+    func testMovingSubtaskAcrossProjectsClearsStageAndEdgesButKeepsPortableMetadata() throws {
+        let source = try store.addTask(input(project:"A"))
+        let child = try store.addSubtask(input(),to:source)
+        let predecessor = try store.addTask(input(project:"A"))
+        let destination = try store.addTask(input(project:"B"))
+        let projectID = try XCTUnwrap(store.project(named:"A")?.id)
+        let stage = try store.addProjectStage(name:"В работе",to:projectID)
+        _ = try store.updateTaskPlanning(
+            taskID:child,stageID:stage.id,startDate:"2026-09-03",dueDate:"2026-09-08",
+            manualBlockReason:"Ждём макет",predecessorIDs:[predecessor]
+        )
+
+        try store.moveSubtask(id:child,to:destination)
+
+        let planning = try store.taskPlanning(taskID:child)
+        XCTAssertEqual(try store.task(id:child)?.project,"B")
+        XCTAssertNil(planning.stage_id)
+        XCTAssertEqual(planning.start_date,"2026-09-03")
+        XCTAssertEqual(planning.due_date,"2026-09-08")
+        XCTAssertEqual(planning.manual_block_reason,"Ждём макет")
+        XCTAssertTrue(planning.predecessor_ids.isEmpty)
+    }
+    func testPlanningMetadataIsIncludedInSafeJSONExport() throws {
+        let predecessor = try store.addTask(input(project:"A"))
+        let taskID = try store.addTask(input(project:"A"))
+        let projectID = try XCTUnwrap(store.project(named:"A")?.id)
+        let stage = try store.addProjectStage(name:"MVP",to:projectID)
+        _ = try store.updateTaskPlanning(
+            taskID:taskID,stageID:stage.id,startDate:"2026-09-01",dueDate:"2026-09-20",
+            manualBlockReason:"Нужен API",predecessorIDs:[predecessor],
+            details:TaskPlanningDetailsInput(
+                kind:.feature,state:.in_progress,assignee:"Андрей",story_points:5,
+                labels:["mvp"],description:"Собрать рабочий сценарий.",schedule_mode:.task
+            )
+        )
+
+        let backupURL = directory.appendingPathComponent("planning-backup.sqlite3")
+        try store.backup(to:backupURL)
+        let backup = try PlannerStore(url:backupURL,backupBeforeNative:false)
+        XCTAssertEqual(try backup.projectPlanning(projectID:projectID),
+                       try store.projectPlanning(projectID:projectID))
+
+        let exported = try export()
+        XCTAssertEqual(exported["schema_version"] as? Int,8)
+        XCTAssertEqual((exported["project_stages"] as? [[String:Any]])?.count,1)
+        XCTAssertEqual((exported["project_stage_controls"] as? [[String:Any]])?.count,1)
+        XCTAssertEqual((exported["task_planning"] as? [[String:Any]])?.count,1)
+        let taskDetails = try XCTUnwrap(exported["task_planning_details"] as? [[String:Any]])
+        XCTAssertEqual(taskDetails.count,1)
+        XCTAssertEqual(taskDetails[0]["kind"] as? String,"feature")
+        XCTAssertEqual(taskDetails[0]["state"] as? String,"in_progress")
+        XCTAssertEqual(taskDetails[0]["description"] as? String,"Собрать рабочий сценарий.")
+        XCTAssertEqual(taskDetails[0]["schedule_mode"] as? String,"task")
+        XCTAssertEqual((exported["task_dependencies"] as? [[String:Any]])?.count,1)
+        let tasks = try XCTUnwrap(exported["tasks"] as? [[String:Any]])
+        XCTAssertEqual(tasks.first(where:{ $0["id"] as? Int64 == taskID })?["due_date"] as? String,
+                       "2026-09-20")
+    }
+    func testTaskPlanningDetailsEstimateAndPriorityRoundTripAtomically() throws {
+        let predecessor = try store.addTask(input(project:"A"))
+        let taskID = try store.addTask(input(project:"A"))
+        let projectID = try XCTUnwrap(store.project(named:"A")?.id)
+        let stage = try store.addProjectStage(name:"Разработка",to:projectID)
+        let details = TaskPlanningDetailsInput(
+            kind:.bug,state:.review,assignee:"Ирина",story_points:8,
+            labels:["backend","critical"],description:"Устранить гонку при синхронизации.",
+            schedule_mode:.milestone
+        )
+        var snapshot = try store.updateTaskPlanning(
+            taskID:taskID,stageID:stage.id,startDate:"2026-09-10",dueDate:"2026-09-20",
+            manualBlockReason:"Нужен стенд",predecessorIDs:[predecessor],details:details,
+            remainingMinutes:90,priority:1
+        )
+        var planning = try XCTUnwrap(snapshot.task_planning.first(where:{ $0.task_id == taskID }))
+        XCTAssertEqual(planning.detailsInput,details)
+        XCTAssertEqual(planning.predecessor_ids,[predecessor])
+        XCTAssertEqual(try store.task(id:taskID)?.minutes,90)
+        XCTAssertEqual(try store.task(id:taskID)?.priority,1)
+        XCTAssertEqual(try intScalar(
+            at:url,sql:"SELECT count(*) FROM task_planning_details WHERE task_id=\(taskID)"
+        ),1)
+
+        let backupURL = directory.appendingPathComponent("workflow-backup.sqlite3")
+        try store.backup(to:backupURL)
+        let backup = try PlannerStore(url:backupURL,backupBeforeNative:false)
+        XCTAssertEqual(try backup.taskPlanning(taskID:taskID).detailsInput,details)
+
+        snapshot = try store.updateTaskPlanning(
+            taskID:taskID,stageID:stage.id,startDate:"2026-09-10",dueDate:"2026-09-21",
+            manualBlockReason:"Стенд доступен",predecessorIDs:[predecessor]
+        )
+        planning = try XCTUnwrap(snapshot.task_planning.first(where:{ $0.task_id == taskID }))
+        XCTAssertEqual(planning.detailsInput,details,
+                       "Старая сигнатура обновления не должна затирать новые настройки.")
+        XCTAssertEqual(try store.task(id:taskID)?.minutes,90)
+        XCTAssertEqual(try store.task(id:taskID)?.priority,1)
+
+        let beforeInvalid = try store.projectPlanning(projectID:projectID)
+        XCTAssertThrowsError(try store.updateTaskPlanning(
+            taskID:taskID,stageID:nil,startDate:"",dueDate:"2026-10-01",
+            manualBlockReason:"Будет отменено",predecessorIDs:[],
+            details:TaskPlanningDetailsInput(labels:["API","api"]),
+            remainingMinutes:120,priority:3
+        ))
+        XCTAssertEqual(try store.projectPlanning(projectID:projectID),beforeInvalid,
+                       "Ошибка новых полей должна откатить даты, связи и старые поля задачи.")
+
+        _ = try store.updateTaskPlanning(
+            taskID:taskID,stageID:stage.id,startDate:"2026-09-10",dueDate:"2026-09-21",
+            manualBlockReason:"Стенд доступен",predecessorIDs:[predecessor],
+            details:TaskPlanningDetailsInput()
+        )
+        planning = try store.taskPlanning(taskID:taskID)
+        XCTAssertEqual(planning.detailsInput,TaskPlanningDetailsInput())
+        XCTAssertEqual(try intScalar(
+            at:url,sql:"SELECT count(*) FROM task_planning_details WHERE task_id=\(taskID)"
+        ),0,"Значения по умолчанию не должны создавать строку companion-таблицы.")
+    }
+    func testAllPlanningMutationsInvalidatePlansContainingChangedTask() throws {
+        let predecessor = try store.addTask(input(project:"MindFlow"))
+        let taskID = try store.addTask(input(project:"MindFlow"))
+
+        func assertInvalidated(_ mutation:() throws -> Void,
+                               file:StaticString = #filePath,line:UInt = #line) throws {
+            _ = try store.savePlan(settings())
+            XCTAssertNotNil(try store.plan(day:settings().day),file:file,line:line)
+            try mutation()
+            XCTAssertNil(try store.plan(day:settings().day),file:file,line:line)
+        }
+
+        try assertInvalidated {
+            _ = try store.setTaskSchedule(
+                taskID:taskID,startDate:"2026-09-10",dueDate:"2026-09-20"
+            )
+        }
+        try assertInvalidated {
+            _ = try store.setTaskManualBlockReason(taskID:taskID,reason:"Ждём API")
+        }
+        try assertInvalidated {
+            _ = try store.addTaskDependency(taskID:taskID,predecessorID:predecessor)
+        }
+        try assertInvalidated {
+            _ = try store.updateTaskPlanning(
+                taskID:taskID,stageID:nil,startDate:"2026-09-10",dueDate:"2026-09-20",
+                manualBlockReason:"Ждём API",predecessorIDs:[predecessor],
+                details:TaskPlanningDetailsInput(kind:.feature,state:.in_progress)
+            )
+        }
+        try assertInvalidated {
+            _ = try store.updateTaskPlanning(
+                taskID:taskID,stageID:nil,startDate:"2026-09-10",dueDate:"2026-09-20",
+                manualBlockReason:"Ждём API",predecessorIDs:[predecessor],remainingMinutes:45
+            )
+        }
+        try assertInvalidated {
+            _ = try store.updateTaskPlanning(
+                taskID:taskID,stageID:nil,startDate:"2026-09-10",dueDate:"2026-09-20",
+                manualBlockReason:"Ждём API",predecessorIDs:[predecessor],priority:1
+            )
+        }
+    }
+    func testDayPlanEligibilityUsesWorkflowDependenciesDatesAndStageState() throws {
+        func add(_ title:String) throws -> Int64 {
+            var value = input(project:"MindFlow")
+            value.title = title
+            return try store.addTask(value)
+        }
+        func configure(
+            _ taskID:Int64,stageID:Int64? = nil,start:String = "",due:String = "",
+            reason:String = "",predecessors:[Int64] = [],
+            details:TaskPlanningDetailsInput? = nil
+        ) throws {
+            _ = try store.updateTaskPlanning(
+                taskID:taskID,stageID:stageID,startDate:start,dueDate:due,
+                manualBlockReason:reason,predecessorIDs:predecessors,details:details
+            )
+        }
+        func consideredIDs(_ plan:DayPlan) -> Set<Int64> {
+            Set(plan.blocks.compactMap(\.task_id)).union(plan.remaining.map(\.task_id))
+        }
+
+        let eligible = try add("Доступна автоматически")
+        let inReview = try add("На проверке")
+        try configure(inReview,details:TaskPlanningDetailsInput(state:.review))
+
+        let manuallyBlocked = try add("Ручная блокировка")
+        try configure(manuallyBlocked,reason:"Ждём доступ")
+        let future = try add("Будущая задача")
+        try configure(future,start:"2026-09-13",due:"2026-09-20")
+        let backlog = try add("Бэклог")
+        try configure(backlog,details:TaskPlanningDetailsInput(state:.backlog))
+        let paused = try add("На паузе")
+        try configure(paused,details:TaskPlanningDetailsInput(state:.paused))
+        let milestone = try add("Контрольная точка")
+        try configure(milestone,details:TaskPlanningDetailsInput(schedule_mode:.milestone))
+
+        let projectID = try XCTUnwrap(store.project(named:"MindFlow")?.id)
+        let plannedStage = try store.addProjectStage(name:"Запланирован",to:projectID)
+        let automaticStage = try store.createProjectStage(
+            input:ProjectStageInput(name:"Автоматический",state:.automatic),to:projectID
+        )
+        let activeStage = try store.createProjectStage(
+            input:ProjectStageInput(name:"Активный",state:.active),to:projectID
+        )
+        let pausedStage = try store.createProjectStage(
+            input:ProjectStageInput(name:"Пауза",state:.paused),to:projectID
+        )
+        let completedStage = try store.createProjectStage(
+            input:ProjectStageInput(name:"Завершён",state:.completed),to:projectID
+        )
+        let skippedStage = try store.createProjectStage(
+            input:ProjectStageInput(name:"Пропущен",state:.skipped),to:projectID
+        )
+        let plannedStageTask = try add("Задача будущего этапа")
+        let automaticStageTask = try add("Задача автоматического этапа")
+        let activeStageTask = try add("Задача активного этапа")
+        let pausedStageTask = try add("Задача этапа на паузе")
+        let completedStageTask = try add("Задача завершённого этапа")
+        let skippedStageTask = try add("Задача пропущенного этапа")
+        try configure(plannedStageTask,stageID:plannedStage.id)
+        try configure(automaticStageTask,stageID:automaticStage.id)
+        try configure(activeStageTask,stageID:activeStage.id)
+        try configure(pausedStageTask,stageID:pausedStage.id)
+        try configure(completedStageTask,stageID:completedStage.id)
+        try configure(skippedStageTask,stageID:skippedStage.id)
+
+        let predecessor = try add("Незавершённый предшественник")
+        let dependent = try add("Зависимая задача")
+        try configure(dependent,predecessors:[predecessor])
+
+        let first = try store.savePlan(settings())
+        XCTAssertEqual(consideredIDs(first),Set([
+            eligible,inReview,automaticStageTask,activeStageTask,predecessor
+        ]))
+        XCTAssertFalse(consideredIDs(first).contains(dependent))
+
+        try store.setStatus(id:predecessor,status:"done")
+        let second = try store.savePlan(settings())
+        XCTAssertEqual(consideredIDs(second),Set([
+            eligible,inReview,automaticStageTask,activeStageTask,dependent
+        ]))
+
+        _ = try store.updateProjectStage(
+            id:plannedStage.id,input:ProjectStageInput(name:"Запланирован",state:.active)
+        )
+        XCTAssertNil(try store.plan(day:settings().day))
+        XCTAssertTrue(consideredIDs(try store.savePlan(settings())).contains(plannedStageTask))
+    }
+    func testDayPlanSubtaskInheritsParentStageUntilExplicitlyAssigned() throws {
+        var parentInput = input(project:"MindFlow")
+        parentInput.title = "Контейнер"
+        let parentID = try store.addTask(parentInput)
+        var childInput = input(project:"MindFlow")
+        childInput.title = "Исполнимый шаг"
+        let childID = try store.addSubtask(childInput,to:parentID)
+        let projectID = try XCTUnwrap(store.project(named:"MindFlow")?.id)
+        let pausedStage = try store.createProjectStage(
+            input:ProjectStageInput(name:"Приостановлен",state:.paused),to:projectID
+        )
+        let activeStage = try store.createProjectStage(
+            input:ProjectStageInput(name:"Активен",state:.active),to:projectID
+        )
+        _ = try store.setTaskStage(taskID:parentID,stageID:pausedStage.id)
+
+        var plan = try store.savePlan(settings())
+        XCTAssertFalse(plan.blocks.contains(where:{ $0.task_id == childID }))
+        XCTAssertFalse(plan.remaining.contains(where:{ $0.task_id == childID }))
+
+        _ = try store.setTaskStage(taskID:childID,stageID:activeStage.id)
+        plan = try store.savePlan(settings())
+        XCTAssertTrue(
+            plan.blocks.contains(where:{ $0.task_id == childID }) ||
+            plan.remaining.contains(where:{ $0.task_id == childID }),
+            "Явный этап подзадачи должен иметь приоритет над унаследованным этапом родителя."
+        )
+
+        _ = try store.setTaskStage(taskID:childID,stageID:nil)
+        _ = try store.updateProjectStage(
+            id:pausedStage.id,
+            input:ProjectStageInput(name:"Приостановлен",state:.active)
+        )
+        plan = try store.savePlan(settings())
+        XCTAssertTrue(
+            plan.blocks.contains(where:{ $0.task_id == childID }) ||
+            plan.remaining.contains(where:{ $0.task_id == childID })
+        )
+    }
+    func testTaskPlanningReadUsesOneSnapshotAcrossBaseAndDependencyQueries() throws {
+        let predecessor = try store.addTask(input(project:"A"))
+        let taskID = try store.addTask(input(project:"A",due:"2026-09-10"))
+        let reader = try PlannerStore(url:url,backupBeforeNative:false)
+        let reachedCheckpoint = DispatchSemaphore(value:0)
+        let resumeRead = DispatchSemaphore(value:0)
+        let readDone = DispatchSemaphore(value:0)
+        let writerDone = DispatchSemaphore(value:0)
+        let readResult = LockedBox<Result<TaskPlanning,Error>>()
+        let writeResult = LockedBox<Result<Void,Error>>()
+        reader.readCheckpointForTesting = { checkpoint in
+            guard checkpoint == "taskPlanning.base" else { return }
+            reachedCheckpoint.signal()
+            _ = resumeRead.wait(timeout:.now()+5)
+        }
+
+        DispatchQueue.global().async {
+            defer { readDone.signal() }
+            do { readResult.set(.success(try reader.taskPlanning(taskID:taskID))) }
+            catch { readResult.set(.failure(error)) }
+        }
+        XCTAssertEqual(reachedCheckpoint.wait(timeout:.now()+5),.success)
+        DispatchQueue.global().async { [store] in
+            defer { writerDone.signal() }
+            do {
+                _ = try store!.updateTaskPlanning(
+                    taskID:taskID,stageID:nil,startDate:"2026-09-11",dueDate:"2026-09-12",
+                    manualBlockReason:"",predecessorIDs:[predecessor]
+                )
+                writeResult.set(.success(()))
+            } catch { writeResult.set(.failure(error)) }
+        }
+        XCTAssertEqual(writerDone.wait(timeout:.now()+0.1),.timedOut,
+                       "Writer must not commit between the two logical read steps.")
+        resumeRead.signal()
+        XCTAssertEqual(readDone.wait(timeout:.now()+5),.success)
+        XCTAssertEqual(writerDone.wait(timeout:.now()+5),.success)
+
+        let read = try readResult.get()?.get()
+        XCTAssertEqual(read?.due_date,"2026-09-10")
+        XCTAssertTrue(read?.predecessor_ids.isEmpty == true)
+        XCTAssertNoThrow(try writeResult.get()?.get())
+        XCTAssertEqual(try store.taskPlanning(taskID:taskID).predecessor_ids,[predecessor])
+    }
+    func testDependenciesReadUsesOneSnapshotAcrossProjectAndEdgeQueries() throws {
+        let oldPredecessor = try store.addTask(input(project:"A"))
+        let taskID = try store.addTask(input(project:"A"))
+        let newPredecessor = try store.addTask(input(project:"B"))
+        _ = try store.addTaskDependency(taskID:taskID,predecessorID:oldPredecessor)
+        let reader = try PlannerStore(url:url,backupBeforeNative:false)
+        let reachedCheckpoint = DispatchSemaphore(value:0)
+        let resumeRead = DispatchSemaphore(value:0)
+        let readDone = DispatchSemaphore(value:0)
+        let writerDone = DispatchSemaphore(value:0)
+        let readResult = LockedBox<Result<[TaskDependency],Error>>()
+        let writeResult = LockedBox<Result<Void,Error>>()
+        reader.readCheckpointForTesting = { checkpoint in
+            guard checkpoint == "dependencies.project" else { return }
+            reachedCheckpoint.signal()
+            _ = resumeRead.wait(timeout:.now()+5)
+        }
+
+        DispatchQueue.global().async {
+            defer { readDone.signal() }
+            do { readResult.set(.success(try reader.dependencies(taskID:taskID))) }
+            catch { readResult.set(.failure(error)) }
+        }
+        XCTAssertEqual(reachedCheckpoint.wait(timeout:.now()+5),.success)
+        let databaseURL = url
+        DispatchQueue.global().async {
+            defer { writerDone.signal() }
+            do {
+                try executeSQLiteSQL(at:databaseURL,sql:"""
+                BEGIN IMMEDIATE;
+                UPDATE tasks SET project='B',updated_at='new' WHERE id=\(taskID);
+                DELETE FROM task_dependencies WHERE task_id=\(taskID) OR predecessor_task_id=\(taskID);
+                INSERT INTO task_dependencies(task_id,predecessor_task_id,created_at)
+                VALUES(\(taskID),\(newPredecessor),'new');
+                COMMIT;
+                """)
+                writeResult.set(.success(()))
+            } catch { writeResult.set(.failure(error)) }
+        }
+        XCTAssertEqual(writerDone.wait(timeout:.now()+0.1),.timedOut,
+                       "Writer must not commit after only the project lookup.")
+        resumeRead.signal()
+        XCTAssertEqual(readDone.wait(timeout:.now()+5),.success)
+        XCTAssertEqual(writerDone.wait(timeout:.now()+5),.success)
+
+        XCTAssertEqual(try readResult.get()?.get().map(\.predecessor_task_id),[oldPredecessor])
+        XCTAssertNoThrow(try writeResult.get()?.get())
+        XCTAssertEqual(try store.dependencies(taskID:taskID).map(\.predecessor_task_id),[newPredecessor])
+    }
+    func testStoreSnapshotCannotMixProjectsWithTasksFromConcurrentCommit() throws {
+        let originalTask = try store.addTask(input(project:"A"))
+        let reader = try PlannerStore(url:url,backupBeforeNative:false)
+        let reachedCheckpoint = DispatchSemaphore(value:0)
+        let resumeRead = DispatchSemaphore(value:0)
+        let readDone = DispatchSemaphore(value:0)
+        let writerDone = DispatchSemaphore(value:0)
+        let readResult = LockedBox<Result<PlannerStoreSnapshot,Error>>()
+        let writeResult = LockedBox<Result<Void,Error>>()
+        reader.readCheckpointForTesting = { checkpoint in
+            guard checkpoint == "snapshot.projects" else { return }
+            reachedCheckpoint.signal()
+            _ = resumeRead.wait(timeout:.now()+5)
+        }
+
+        DispatchQueue.global().async {
+            defer { readDone.signal() }
+            do { readResult.set(.success(try reader.snapshot(day:"2026-09-12"))) }
+            catch { readResult.set(.failure(error)) }
+        }
+        XCTAssertEqual(reachedCheckpoint.wait(timeout:.now()+5),.success)
+        DispatchQueue.global().async { [store] in
+            defer { writerDone.signal() }
+            do {
+                _ = try store!.addTask(input(project:"B"))
+                writeResult.set(.success(()))
+            } catch { writeResult.set(.failure(error)) }
+        }
+        XCTAssertEqual(writerDone.wait(timeout:.now()+0.1),.timedOut)
+        resumeRead.signal()
+        XCTAssertEqual(readDone.wait(timeout:.now()+5),.success)
+        XCTAssertEqual(writerDone.wait(timeout:.now()+5),.success)
+
+        let snapshot = try readResult.get()?.get()
+        XCTAssertEqual(snapshot?.projects.map(\.name),["A"])
+        XCTAssertEqual(snapshot?.tasks.map(\.id),[originalTask])
+        XCTAssertEqual(snapshot?.project_planning.map(\.project.name),["A"])
+        XCTAssertNoThrow(try writeResult.get()?.get())
+        XCTAssertEqual(Set(try store.projects().map(\.name)),Set(["A","B"]))
+    }
+    func testConcurrentDuplicateMaterialInsertIsIdempotent() throws {
+        _ = try store.addTask(input(project:"Работа"))
+        let projectID = try XCTUnwrap(store.project(named:"Работа")?.id)
+        let second = try PlannerStore(url:url,backupBeforeNative:false)
+        let group = DispatchGroup()
+        let errors = LockedErrors()
+        for index in 0..<12 {
+            let target = index.isMultiple(of:2) ? store! : second
+            group.enter()
+            DispatchQueue.global().async {
+                defer { group.leave() }
+                do { _ = try target.addProjectMaterials([material()],to:projectID) }
+                catch { errors.add(error) }
+            }
+        }
+        XCTAssertEqual(group.wait(timeout:.now()+20),.success)
+        XCTAssertEqual(errors.count,0)
+        XCTAssertEqual(try store.materials(projectID:projectID).count,1)
+        XCTAssertEqual(try store.materials(projectID:projectID).first?.position,0)
+    }
+    func testPermanentDeleteRejectsContainerAndCompactsSiblingOrder() throws {
+        let parent = try store.addTask(input())
+        let first = try store.addSubtask(input(),to:parent)
+        let second = try store.addSubtask(input(),to:parent)
+        XCTAssertThrowsError(try store.deleteTask(id:parent))
+
+        try store.deleteTask(id:first)
+        XCTAssertNil(try store.task(id:first,includeArchived:true))
+        XCTAssertEqual(try store.subtasks(of:parent).map(\.id),[second])
+        XCTAssertEqual(try store.subtasks(of:parent).first?.subtask_position,0)
+        try store.deleteTask(id:second)
+        try store.deleteTask(id:parent)
+        XCTAssertTrue(try store.tasks(includeArchived:true).isEmpty)
     }
     func testMessageOrderAndLimits() throws {
         for n in 0..<90 { try store.addMessage(role:"user",content:"\(n)") }
@@ -324,11 +2314,12 @@ final class StoreTests:XCTestCase {
         XCTAssertNil(try PlannerStore(url:url).initialBackupURL)
     }
     func testLegacyNativeMarkerTriggersOneReplacementBackup() throws {
-        let marker = directory.appendingPathComponent(".native-v03-initialized")
-        try Data("Native 0.3 initialized. Backup, when required, completed before writes.\n".utf8).write(to:marker)
+        let legacyMarker = directory.appendingPathComponent(".native-v03-initialized")
+        try Data("Native 0.3 initialized. Backup, when required, completed before writes.\n".utf8).write(to:legacyMarker)
         let migrated = try PlannerStore(url:url)
         XCTAssertNotNil(migrated.initialBackupURL)
-        XCTAssertTrue(String(decoding:try Data(contentsOf:marker),as:UTF8.self).hasPrefix("AndreyPlanner native marker v3\n"))
+        let marker = directory.appendingPathComponent(".native-v10-initialized")
+        XCTAssertTrue(String(decoding:try Data(contentsOf:marker),as:UTF8.self).hasPrefix("AndreyPlanner native marker v10\n"))
         XCTAssertNil(try PlannerStore(url:url).initialBackupURL)
     }
     func testReplacingDatabaseContentsOnSameInodeInvalidatesMarker() throws {
@@ -365,24 +2356,271 @@ final class StoreTests:XCTestCase {
     }
     func testV1MigrationBacksUpBeforeWritesEvenWhenNativeBackupIsDisabled() throws {
         _ = try store.addTask(input())
-        let originalDatabaseID = try XCTUnwrap(textScalar(at:url,sql:"SELECT value FROM app_metadata WHERE key='database_id'"))
         store = nil
-        try executeSQL(at:url,sql:"PRAGMA user_version=1")
+        try executeSQL(at:url,sql:"""
+        DROP TABLE project_details;
+        DROP TABLE project_note_archive_states;
+        DROP TABLE task_planning_details;
+        DROP TABLE project_stage_controls;
+        DROP TABLE project_note_details;
+        DROP TABLE project_notes;
+        DROP TABLE project_stage_details;
+        DROP TABLE task_dependencies;
+        DROP TABLE task_planning;
+        DROP TABLE project_stages;
+        DROP TABLE project_materials;
+        DROP TABLE projects;
+        DROP TABLE task_hierarchy;
+        DROP TABLE app_metadata;
+        PRAGMA application_id=0;
+        PRAGMA user_version=1;
+        """)
 
         let migrated = try PlannerStore(url:url,backupBeforeNative:false)
         let backupURL = try XCTUnwrap(migrated.initialBackupURL)
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),2)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),10)
         XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),1)
         XCTAssertEqual(try migrated.tasks().count,1)
-        XCTAssertEqual(try textScalar(at:url,sql:"SELECT value FROM app_metadata WHERE key='database_id'"),originalDatabaseID)
+        XCTAssertTrue(isHexDatabaseID(try XCTUnwrap(textScalar(at:url,sql:"SELECT value FROM app_metadata WHERE key='database_id'"))))
         XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_check"),0)
     }
-    func testPythonV0SchemaMigratesToV2WithoutLosingData() throws {
+    func testV2MigrationAddsEmptyHierarchyAfterMandatoryBackup() throws {
+        let id = try store.addTask(input())
+        let databaseID = try XCTUnwrap(textScalar(at:url,sql:"SELECT value FROM app_metadata WHERE key='database_id'"))
+        store = nil
+        try executeSQL(at:url,sql:"DROP TABLE project_details; DROP TABLE project_note_archive_states; DROP TABLE project_note_details; DROP TABLE task_planning_details; DROP TABLE project_stage_controls; DROP TABLE project_notes; DROP TABLE project_stage_details; DROP TABLE task_dependencies; DROP TABLE task_planning; DROP TABLE project_stages; DROP TABLE project_materials; DROP TABLE projects; DROP TABLE task_hierarchy; PRAGMA user_version=2")
+
+        let migrated = try PlannerStore(url:url,backupBeforeNative:false)
+        let backupURL = try XCTUnwrap(migrated.initialBackupURL)
+        XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),2)
+        XCTAssertFalse(try tableNames(at:backupURL).contains("task_hierarchy"))
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),10)
+        XCTAssertTrue(try tableNames(at:url).contains("task_hierarchy"))
+        XCTAssertEqual(try migrated.rootTasks().map(\.id),[id])
+        XCTAssertEqual(try textScalar(at:url,sql:"SELECT value FROM app_metadata WHERE key='database_id'"),databaseID)
+    }
+    func testV3MigrationSeedsStableProjectsAfterMandatoryBackup() throws {
+        _ = try store.addTask(input(project:"Сайт для йоги"))
+        _ = try store.addTask(input(project:"MindFlow"))
+        store = nil
+        try executeSQL(at:url,sql:"""
+        DROP TABLE project_details;
+        DROP TABLE project_note_archive_states;
+        DROP TABLE task_planning_details;
+        DROP TABLE project_stage_controls;
+        DROP TABLE project_note_details;
+        DROP TABLE project_notes;
+        DROP TABLE project_stage_details;
+        DROP TABLE task_dependencies;
+        DROP TABLE task_planning;
+        DROP TABLE project_stages;
+        DROP TABLE project_materials;
+        DROP TABLE projects;
+        PRAGMA user_version=3;
+        """)
+
+        let migrated = try PlannerStore(url:url,backupBeforeNative:false)
+        let backupURL = try XCTUnwrap(migrated.initialBackupURL)
+        XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),3)
+        XCTAssertFalse(try tableNames(at:backupURL).contains("projects"))
+        XCTAssertFalse(try tableNames(at:backupURL).contains("project_materials"))
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),10)
+        XCTAssertEqual(Set(try migrated.projects().map(\.name)),Set(["Сайт для йоги","MindFlow"]))
+        XCTAssertTrue(try migrated.allProjectMaterials().isEmpty)
+    }
+    func testV4MigrationAddsEmptyProjectPlanningAfterMandatoryBackup() throws {
+        let taskID = try store.addTask(input(project:"Существующий проект",due:"2026-09-30"))
+        store = nil
+        try executeSQL(at:url,sql:"""
+        DROP TABLE project_details;
+        DROP TABLE project_note_archive_states;
+        DROP TABLE task_planning_details;
+        DROP TABLE project_stage_controls;
+        DROP TABLE project_note_details;
+        DROP TABLE project_notes;
+        DROP TABLE project_stage_details;
+        DROP TABLE task_dependencies;
+        DROP TABLE task_planning;
+        DROP TABLE project_stages;
+        PRAGMA user_version=4;
+        """)
+
+        let migrated = try PlannerStore(url:url,backupBeforeNative:false)
+        let backupURL = try XCTUnwrap(migrated.initialBackupURL)
+        XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),4)
+        XCTAssertFalse(try tableNames(at:backupURL).contains("project_stages"))
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),10)
+        let projectID = try XCTUnwrap(migrated.project(named:"Существующий проект")?.id)
+        let snapshot = try migrated.projectPlanning(projectID:projectID)
+        XCTAssertTrue(snapshot.stages.isEmpty)
+        XCTAssertEqual(snapshot.tasks.map(\.id),[taskID])
+        XCTAssertEqual(snapshot.task_planning.first?.due_date,"2026-09-30")
+        XCTAssertTrue(snapshot.dependencies.isEmpty)
+    }
+    func testV5MigrationAddsProjectKnowledgeWithoutChangingExistingStages() throws {
+        _ = try store.addTask(input(project:"Существующий проект"))
+        let projectID = try XCTUnwrap(store.project(named:"Существующий проект")?.id)
+        let legacyStage = try store.addProjectStage(name:"Реализация",to:projectID)
+        store = nil
+        try executeSQL(at:url,sql:"""
+        DROP TABLE project_details;
+        DROP TABLE project_note_archive_states;
+        DROP TABLE task_planning_details;
+        DROP TABLE project_stage_controls;
+        DROP TABLE project_note_details;
+        DROP TABLE project_notes;
+        DROP TABLE project_stage_details;
+        PRAGMA user_version=5;
+        """)
+
+        let migrated = try PlannerStore(url:url,backupBeforeNative:false)
+        let backupURL = try XCTUnwrap(migrated.initialBackupURL)
+        XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),5)
+        XCTAssertFalse(try tableNames(at:backupURL).contains("project_stage_details"))
+        XCTAssertFalse(try tableNames(at:backupURL).contains("project_notes"))
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),10)
+        XCTAssertTrue(try tableNames(at:url).contains("project_stage_details"))
+        XCTAssertTrue(try tableNames(at:url).contains("project_notes"))
+        let stage = try XCTUnwrap(migrated.projectStages(projectID:projectID).first)
+        XCTAssertEqual(stage.id,legacyStage.id)
+        XCTAssertEqual(stage.name,"Реализация")
+        XCTAssertEqual(stage.goal,"")
+        XCTAssertEqual(stage.definition_of_done,"")
+        XCTAssertTrue(try migrated.projectNotes(projectID:projectID).isEmpty)
+    }
+    func testV6MigrationAddsProjectControlsWithLegacyAutomaticDefaults() throws {
+        let taskID = try store.addTask(input(project:"Существующий проект",due:"2026-09-30"))
+        let projectID = try XCTUnwrap(store.project(named:"Существующий проект")?.id)
+        let legacyStage = try store.addProjectStage(name:"Реализация",to:projectID)
+        _ = try store.setTaskStage(taskID:taskID,stageID:legacyStage.id)
+        store = nil
+        try executeSQL(at:url,sql:"""
+        DROP TABLE project_details;
+        DROP TABLE project_note_archive_states;
+        DROP TABLE project_note_details;
+        DROP TABLE task_planning_details;
+        DROP TABLE project_stage_controls;
+        PRAGMA user_version=6;
+        """)
+
+        let migrated = try PlannerStore(url:url,backupBeforeNative:false)
+        let backupURL = try XCTUnwrap(migrated.initialBackupURL)
+        XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),6)
+        XCTAssertFalse(try tableNames(at:backupURL).contains("project_stage_controls"))
+        XCTAssertFalse(try tableNames(at:backupURL).contains("task_planning_details"))
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),10)
+        XCTAssertTrue(try tableNames(at:url).contains("project_stage_controls"))
+        XCTAssertTrue(try tableNames(at:url).contains("task_planning_details"))
+
+        let stage = try XCTUnwrap(migrated.projectStages(projectID:projectID).first)
+        XCTAssertEqual(stage.id,legacyStage.id)
+        XCTAssertEqual(stage.state,.automatic)
+        XCTAssertEqual(stage.accent,.automatic)
+        XCTAssertEqual(stage.planned_start_date,"")
+        XCTAssertEqual(stage.planned_end_date,"")
+        XCTAssertEqual(stage.wip_limit,0)
+        XCTAssertEqual(stage.owner,"")
+        let planning = try migrated.taskPlanning(taskID:taskID)
+        XCTAssertEqual(planning.stage_id,legacyStage.id)
+        XCTAssertEqual(planning.due_date,"2026-09-30")
+        XCTAssertEqual(planning.kind,.task)
+        XCTAssertEqual(planning.state,.automatic)
+        XCTAssertEqual(planning.schedule_mode,.automatic)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_stage_controls"),0)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM task_planning_details"),0)
+    }
+    func testV7MigrationAddsProjectNoteDetailsWithLegacyDefaults() throws {
+        _ = try store.addTask(input(project:"Существующий проект"))
+        let projectID = try XCTUnwrap(store.project(named:"Существующий проект")?.id)
+        let legacy = try store.addProjectNote(
+            input:ProjectNoteInput(title:"Старая заметка",body:"Важный контекст"),to:projectID
+        )
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_note_details"),0)
+        store = nil
+        try executeSQL(at:url,sql:"DROP TABLE project_details; DROP TABLE project_note_archive_states; DROP TABLE project_note_details; PRAGMA user_version=7")
+
+        let migrated = try PlannerStore(url:url,backupBeforeNative:false)
+        let backupURL = try XCTUnwrap(migrated.initialBackupURL)
+        XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),7)
+        XCTAssertFalse(try tableNames(at:backupURL).contains("project_note_details"))
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),10)
+        XCTAssertTrue(try tableNames(at:url).contains("project_note_details"))
+        let restored = try XCTUnwrap(migrated.projectNotes(projectID:projectID).first)
+        XCTAssertEqual(restored.id,legacy.id)
+        XCTAssertEqual(restored.title,"Старая заметка")
+        XCTAssertEqual(restored.body,"Важный контекст")
+        XCTAssertEqual(restored.status,.active)
+        XCTAssertEqual(restored.owner,"")
+        XCTAssertEqual(restored.tags,[])
+        XCTAssertEqual(restored.target_date,"")
+    }
+    func testV8MigrationAddsArchiveRestoreStateWithoutChangingLegacyNotes() throws {
+        _ = try store.addTask(input(project:"Существующий проект"))
+        let projectID = try XCTUnwrap(store.project(named:"Существующий проект")?.id)
+        let legacyArchived = try store.addProjectNote(
+            input:ProjectNoteInput(
+                title:"Старая архивная заметка",body:"Контекст",status:.archived
+            ),to:projectID
+        )
+        store = nil
+        try executeSQL(at:url,sql:"DROP TABLE project_details; DROP TABLE project_note_archive_states; PRAGMA user_version=8")
+
+        let migrated = try PlannerStore(url:url,backupBeforeNative:false)
+        let backupURL = try XCTUnwrap(migrated.initialBackupURL)
+        XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),8)
+        XCTAssertFalse(try tableNames(at:backupURL).contains("project_note_archive_states"))
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),10)
+        XCTAssertTrue(try tableNames(at:url).contains("project_note_archive_states"))
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_note_archive_states"),1)
+        XCTAssertEqual(
+            try migrated.setProjectNoteArchived(id:legacyArchived.id,isArchived:false).status,
+            .active,
+            "У старых архивных заметок нет истории, поэтому используется безопасный active."
+        )
+    }
+    func testV9MigrationAddsProjectDetailsWithSafeDefaultsAfterMandatoryBackup() throws {
+        let taskID = try store.addTask(input(project:"Старый проект"))
+        let legacy = try XCTUnwrap(store.project(named:"Старый проект"))
+        _ = try store.addProjectStage(name:"Существующий этап",to:legacy.id)
+        store = nil
+        try executeSQL(at:url,sql:"DROP TABLE project_details; PRAGMA user_version=9")
+
+        let migrated = try PlannerStore(url:url,backupBeforeNative:false)
+        let backupURL = try XCTUnwrap(migrated.initialBackupURL)
+        XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),9)
+        XCTAssertFalse(try tableNames(at:backupURL).contains("project_details"))
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),10)
+        XCTAssertTrue(try tableNames(at:url).contains("project_details"))
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_details"),0)
+
+        let restored = try XCTUnwrap(migrated.project(named:"Старый проект"))
+        XCTAssertEqual(restored.id,legacy.id)
+        XCTAssertEqual(restored.input,ProjectInput(name:"Старый проект"))
+        let planning = try migrated.projectPlanning(projectID:legacy.id)
+        XCTAssertEqual(planning.project,restored)
+        XCTAssertEqual(planning.tasks.map(\.id),[taskID])
+        XCTAssertEqual(planning.stages.map(\.name),["Существующий этап"])
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_check"),0)
+    }
+    func testPythonV0SchemaMigratesToV10WithoutLosingData() throws {
         _ = try store.addTask(input())
         try store.addMessage(role:"user",content:"Из Python")
         store = nil
         try executeSQL(at:url,sql:"""
         DROP INDEX idx_drafts_message_id;
+        DROP TABLE project_details;
+        DROP TABLE project_note_archive_states;
+        DROP TABLE task_planning_details;
+        DROP TABLE project_stage_controls;
+        DROP TABLE project_note_details;
+        DROP TABLE project_notes;
+        DROP TABLE project_stage_details;
+        DROP TABLE task_dependencies;
+        DROP TABLE task_planning;
+        DROP TABLE project_stages;
+        DROP TABLE project_materials;
+        DROP TABLE projects;
+        DROP TABLE task_hierarchy;
         DROP TABLE app_metadata;
         PRAGMA application_id=0;
         PRAGMA user_version=0;
@@ -392,7 +2630,7 @@ final class StoreTests:XCTestCase {
         let backupURL = try XCTUnwrap(migrated.initialBackupURL)
         XCTAssertEqual(try migrated.tasks().count,1)
         XCTAssertEqual(try migrated.messages().first?.content,"Из Python")
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),2)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),10)
         XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA application_id"),0x41504C4E)
         XCTAssertTrue(isHexDatabaseID(try XCTUnwrap(textScalar(at:url,sql:"SELECT value FROM app_metadata WHERE key='database_id'"))))
         XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),0)
@@ -401,7 +2639,7 @@ final class StoreTests:XCTestCase {
     }
     func testMigrationStopsBeforeWritesWhenMandatoryBackupFails() throws {
         store = nil
-        try executeSQL(at:url,sql:"PRAGMA user_version=1")
+        try executeSQL(at:url,sql:"DROP TABLE project_details; DROP TABLE project_note_archive_states; DROP TABLE project_note_details; DROP TABLE task_planning_details; DROP TABLE project_stage_controls; DROP TABLE project_notes; DROP TABLE project_stage_details; DROP TABLE task_dependencies; DROP TABLE task_planning; DROP TABLE project_stages; DROP TABLE project_materials; DROP TABLE projects; DROP TABLE task_hierarchy; DROP TABLE app_metadata; PRAGMA application_id=0; PRAGMA user_version=1")
         let blockedPath = directory.appendingPathComponent("Backups")
         XCTAssertTrue(FileManager.default.createFile(atPath:blockedPath.path,contents:Data("blocked".utf8)))
 
@@ -410,8 +2648,8 @@ final class StoreTests:XCTestCase {
     }
     func testMarkerFailureRollsBackMigrationBeforeCommit() throws {
         store = nil
-        try executeSQL(at:url,sql:"PRAGMA user_version=1")
-        let marker = directory.appendingPathComponent(".native-v03-initialized",isDirectory:true)
+        try executeSQL(at:url,sql:"DROP TABLE project_details; DROP TABLE project_note_archive_states; DROP TABLE project_note_details; DROP TABLE task_planning_details; DROP TABLE project_stage_controls; DROP TABLE project_notes; DROP TABLE project_stage_details; DROP TABLE task_dependencies; DROP TABLE task_planning; DROP TABLE project_stages; DROP TABLE project_materials; DROP TABLE projects; DROP TABLE task_hierarchy; DROP TABLE app_metadata; PRAGMA application_id=0; PRAGMA user_version=1")
+        let marker = directory.appendingPathComponent(".native-v10-initialized",isDirectory:true)
         try FileManager.default.createDirectory(at:marker,withIntermediateDirectories:false)
 
         XCTAssertThrowsError(try PlannerStore(url:url,backupBeforeNative:true))
@@ -425,6 +2663,21 @@ final class StoreTests:XCTestCase {
     func testOrphanDraftIsRejectedBeforeMigrationWithoutWrites() throws {
         store = nil
         try executeSQL(at:url,sql:"""
+        DROP TABLE project_details;
+        DROP TABLE project_note_archive_states;
+        DROP TABLE task_planning_details;
+        DROP TABLE project_stage_controls;
+        DROP TABLE project_note_details;
+        DROP TABLE project_notes;
+        DROP TABLE project_stage_details;
+        DROP TABLE task_dependencies;
+        DROP TABLE task_planning;
+        DROP TABLE project_stages;
+        DROP TABLE project_materials;
+        DROP TABLE projects;
+        DROP TABLE task_hierarchy;
+        DROP TABLE app_metadata;
+        PRAGMA application_id=0;
         PRAGMA user_version=1;
         INSERT INTO drafts(message_id,task_json,status) VALUES(999,'{}','pending');
         """)
@@ -467,8 +2720,8 @@ final class StoreTests:XCTestCase {
         XCTAssertNotNil(repaired.initialBackupURL)
         let identifier = try XCTUnwrap(textScalar(at:url,sql:"SELECT value FROM app_metadata WHERE key='database_id'"))
         XCTAssertTrue(isHexDatabaseID(identifier))
-        let marker = directory.appendingPathComponent(".native-v03-initialized")
-        XCTAssertEqual(try Data(contentsOf:marker),Data("AndreyPlanner native marker v3\ndatabase_id=\(identifier)\n".utf8))
+        let marker = directory.appendingPathComponent(".native-v10-initialized")
+        XCTAssertEqual(try Data(contentsOf:marker),Data("AndreyPlanner native marker v10\ndatabase_id=\(identifier)\n".utf8))
         XCTAssertNil(try PlannerStore(url:url).initialBackupURL)
     }
     func testMalformedDraftIndexIsBackedUpThenRepaired() throws {
@@ -510,6 +2763,19 @@ final class StoreTests:XCTestCase {
         fixtureStore = nil
         try executeSQL(at:fixture,sql:"""
         DROP INDEX idx_drafts_message_id;
+        DROP TABLE project_details;
+        DROP TABLE project_note_archive_states;
+        DROP TABLE task_planning_details;
+        DROP TABLE project_stage_controls;
+        DROP TABLE project_note_details;
+        DROP TABLE project_notes;
+        DROP TABLE project_stage_details;
+        DROP TABLE task_dependencies;
+        DROP TABLE task_planning;
+        DROP TABLE project_stages;
+        DROP TABLE project_materials;
+        DROP TABLE projects;
+        DROP TABLE task_hierarchy;
         DROP TABLE app_metadata;
         PRAGMA application_id=0;
         PRAGMA user_version=1;
@@ -524,7 +2790,7 @@ final class StoreTests:XCTestCase {
         let backup = try XCTUnwrap(migrated.initialBackupURL)
         XCTAssertEqual(try intScalar(at:backup,sql:"PRAGMA user_version"),1)
         XCTAssertEqual(try textScalar(at:backup,sql:"SELECT title FROM tasks LIMIT 1"),sentinel.title)
-        XCTAssertEqual(try intScalar(at:candidate,sql:"PRAGMA user_version"),2)
+            XCTAssertEqual(try intScalar(at:candidate,sql:"PRAGMA user_version"),10)
         XCTAssertEqual(try migrated.tasks().first?.title,sentinel.title)
     }
     func testDatabasePathReplacementBeforeSQLiteOpenIsRejectedWithoutWrites() throws {
@@ -554,7 +2820,7 @@ final class StoreTests:XCTestCase {
         XCTAssertThrowsError(try PlannerStore(url:link,backupBeforeNative:false)) { error in
             XCTAssertTrue(error.localizedDescription.contains("обычный файл"))
         }
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),2)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),10)
     }
     func testExactPartialPlannerSchemaIsCompleted() throws {
         let partial = directory.appendingPathComponent("partial.sqlite3")
@@ -610,11 +2876,11 @@ final class StoreTests:XCTestCase {
 
         XCTAssertThrowsError(try PlannerStore(url:url,backupBeforeNative:false))
         XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_index_list('tasks')"),1)
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),2)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),10)
         XCTAssertFalse(FileManager.default.fileExists(atPath:directory.appendingPathComponent("Backups").path))
     }
     func testMissingDraftForeignKeyIsRejectedForEverySupportedVersion() throws {
-        for version in [Int64(0),1,2] {
+        for version in [Int64(0),1,2,3,4,5,6,7,8] {
             let candidate = try foreignKeyCase(name:"missing-v\(version)",version:version,foreignKey:nil)
             XCTAssertThrowsError(try PlannerStore(url:candidate,backupBeforeNative:false)) { error in
                 XCTAssertTrue(error.localizedDescription.contains("drafts.message_id"))
@@ -629,7 +2895,7 @@ final class StoreTests:XCTestCase {
             "FOREIGN KEY(message_id) REFERENCES messages(created_at)",
             "FOREIGN KEY(message_id) REFERENCES tasks(id)"
         ]
-        for version in [Int64(0),1,2] {
+        for version in [Int64(0),1,2,3,4,5,6,7,8] {
             for (target,definition) in wrongTargets.enumerated() {
                 let candidate = try foreignKeyCase(name:"wrong-v\(version)-\(target)",version:version,foreignKey:definition)
                 XCTAssertThrowsError(try PlannerStore(url:candidate,backupBeforeNative:false)) { error in
@@ -653,12 +2919,12 @@ final class StoreTests:XCTestCase {
             let candidate = try foreignKeyCase(name:"valid-legacy-v\(version)",version:version,foreignKey:expected)
             let migrated = try PlannerStore(url:candidate,backupBeforeNative:false)
             XCTAssertNotNil(migrated.initialBackupURL)
-            XCTAssertEqual(try intScalar(at:candidate,sql:"PRAGMA user_version"),2)
+            XCTAssertEqual(try intScalar(at:candidate,sql:"PRAGMA user_version"),10)
             XCTAssertEqual(try intScalar(at:candidate,sql:"SELECT count(*) FROM pragma_foreign_key_list('drafts')"),1)
             XCTAssertEqual(try intScalar(at:candidate,sql:"SELECT count(*) FROM pragma_foreign_key_check"),0)
         }
     }
-    func testNewDatabaseUsesSchemaVersionTwoAndDraftIndex() throws {
+    func testNewDatabaseUsesSchemaVersionTenWithProjectDetails() throws {
         var handle:OpaquePointer?
         XCTAssertEqual(sqlite3_open(url.path,&handle),SQLITE_OK)
         defer { sqlite3_close(handle) }
@@ -671,7 +2937,241 @@ final class StoreTests:XCTestCase {
         XCTAssertEqual(sqlite3_prepare_v2(handle,"PRAGMA user_version",-1,&version,nil),SQLITE_OK)
         defer { sqlite3_finalize(version) }
         XCTAssertEqual(sqlite3_step(version),SQLITE_ROW)
-        XCTAssertEqual(sqlite3_column_int(version,0),2)
+        XCTAssertEqual(sqlite3_column_int(version,0),10)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('task_hierarchy')"),2)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('project_details')"),1)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('project_materials')"),1)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('project_stages')"),1)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('project_stage_details')"),1)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('project_stage_controls')"),1)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('project_notes')"),2)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('project_note_details')"),1)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('project_note_archive_states')"),1)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('task_planning')"),2)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('task_planning_details')"),1)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('task_dependencies')"),2)
+    }
+    func testProjectMaterialForeignKeyAndDenseOrderAreStrictlyValidated() throws {
+        let gapURL = directory.appendingPathComponent("material-gap.sqlite3")
+        var gapStore:PlannerStore? = try PlannerStore(url:gapURL,backupBeforeNative:false)
+        _ = try gapStore!.addTask(input(project:"Работа"))
+        let projectID = try XCTUnwrap(gapStore!.project(named:"Работа")?.id)
+        _ = try gapStore!.addProjectMaterials([material(identity:"one"),material(identity:"two")],to:projectID)
+        gapStore = nil
+        try executeSQL(at:gapURL,sql:"UPDATE project_materials SET position=2 WHERE position=1")
+        XCTAssertThrowsError(try PlannerStore(url:gapURL,backupBeforeNative:false)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("пропуск"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath:gapURL.deletingLastPathComponent().appendingPathComponent("Backups").path
+        ))
+
+        let foreignKeyURL = directory.appendingPathComponent("material-fk.sqlite3")
+        _ = try PlannerStore(url:foreignKeyURL,backupBeforeNative:false)
+        try executeSQL(at:foreignKeyURL,sql:"""
+        DROP TABLE project_materials;
+        CREATE TABLE project_materials (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_id INTEGER NOT NULL,
+          display_name TEXT NOT NULL,
+          content_type TEXT NOT NULL DEFAULT '',
+          byte_size INTEGER NOT NULL CHECK(byte_size >= 0),
+          bookmark_data BLOB NOT NULL CHECK(typeof(bookmark_data) = 'blob' AND length(bookmark_data) BETWEEN 1 AND 4194304),
+          last_known_path TEXT NOT NULL,
+          file_identity TEXT NOT NULL,
+          position INTEGER NOT NULL CHECK(position >= 0),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(project_id, position),
+          UNIQUE(project_id, file_identity)
+        );
+        """)
+        XCTAssertThrowsError(try PlannerStore(url:foreignKeyURL,backupBeforeNative:false)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("project_materials.project_id"))
+        }
+    }
+    func testNoncanonicalProjectMaterialIsRejectedBeforeBackupOrWrite() throws {
+        _ = try store.addTask(input(project:"Работа"))
+        let projectID = try XCTUnwrap(store.project(named:"Работа")?.id)
+        _ = try store.addProjectMaterials([material(identity:"stable-identity")],to:projectID)
+
+        try executeSQL(
+            at:url,
+            sql:"UPDATE project_materials SET file_identity=file_identity || char(10)"
+        )
+        XCTAssertThrowsError(try store.materials(projectID:projectID)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("каноническими"))
+        }
+
+        store = nil
+        let bytesBeforeOpen = try Data(contentsOf:url)
+        XCTAssertThrowsError(try PlannerStore(url:url,backupBeforeNative:true)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("повреждённые данные"))
+        }
+        XCTAssertEqual(try Data(contentsOf:url),bytesBeforeOpen)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:directory.appendingPathComponent("Backups").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath:directory.appendingPathComponent(".native-v10-initialized").path))
+    }
+    func testCycleInHierarchyIsRejectedBeforeAnyBackupOrWrite() throws {
+        let first = try store.addTask(input())
+        let second = try store.addTask(input())
+        store = nil
+        try executeSQL(at:url,sql:"""
+        INSERT INTO task_hierarchy(child_task_id,parent_task_id,position) VALUES(\(first),\(second),0);
+        INSERT INTO task_hierarchy(child_task_id,parent_task_id,position) VALUES(\(second),\(first),0);
+        """)
+
+        XCTAssertThrowsError(try PlannerStore(url:url,backupBeforeNative:false)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("цикл"))
+        }
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM task_hierarchy"),2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:directory.appendingPathComponent("Backups").path))
+    }
+    func testNestedAndCrossProjectHierarchyAreRejectedOnOpen() throws {
+        let nestedURL = directory.appendingPathComponent("nested.sqlite3")
+        var nested:PlannerStore? = try PlannerStore(url:nestedURL,backupBeforeNative:false)
+        let root = try nested!.addTask(input())
+        let child = try nested!.addTask(input())
+        let grandchild = try nested!.addTask(input())
+        nested = nil
+        try executeSQL(at:nestedURL,sql:"""
+        INSERT INTO task_hierarchy(child_task_id,parent_task_id,position) VALUES(\(child),\(root),0);
+        INSERT INTO task_hierarchy(child_task_id,parent_task_id,position) VALUES(\(grandchild),\(child),0);
+        """)
+        XCTAssertThrowsError(try PlannerStore(url:nestedURL,backupBeforeNative:false)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("глубже одного уровня"))
+        }
+
+        let crossURL = directory.appendingPathComponent("cross-project.sqlite3")
+        var cross:PlannerStore? = try PlannerStore(url:crossURL,backupBeforeNative:false)
+        let first = try cross!.addTask(input(project:"A"))
+        let second = try cross!.addTask(input(project:"B"))
+        cross = nil
+        try executeSQL(at:crossURL,sql:"INSERT INTO task_hierarchy(child_task_id,parent_task_id,position) VALUES(\(second),\(first),0)")
+        XCTAssertThrowsError(try PlannerStore(url:crossURL,backupBeforeNative:false)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("разных проектах"))
+        }
+    }
+    func testHierarchyOverlapDependencyIsBackedUpAndRepairedOnOpen() throws {
+        let parent = try store.addTask(input(project:"A"))
+        let child = try store.addSubtask(input(project:"A"),to:parent)
+        let peerPredecessor = try store.addTask(input(project:"A"))
+        let peer = try store.addTask(input(project:"A"))
+        _ = try store.addTaskDependency(taskID:peer,predecessorID:peerPredecessor)
+        store = nil
+        try executeSQL(at:url,sql:"""
+        INSERT INTO task_dependencies(task_id,predecessor_task_id,created_at)
+        VALUES(\(child),\(parent),'now')
+        """)
+
+        let repaired = try PlannerStore(url:url,backupBeforeNative:false)
+        let backupURL = try XCTUnwrap(repaired.initialBackupURL)
+        XCTAssertEqual(try permissions(backupURL),0o600)
+        XCTAssertEqual(try intScalar(
+            at:backupURL,
+            sql:"SELECT count(*) FROM task_dependencies WHERE task_id=\(child) AND predecessor_task_id=\(parent)"
+        ),1)
+        XCTAssertEqual(try intScalar(at:backupURL,sql:"SELECT count(*) FROM task_dependencies"),2)
+
+        XCTAssertEqual(try intScalar(
+            at:url,
+            sql:"SELECT count(*) FROM task_dependencies WHERE task_id=\(child) AND predecessor_task_id=\(parent)"
+        ),0)
+        XCTAssertEqual(try repaired.dependencies(taskID:peer).map(\.predecessor_task_id),
+                       [peerPredecessor])
+        XCTAssertEqual(Set(try repaired.tasks(includeArchived:true).map(\.id)),
+                       Set([parent,child,peerPredecessor,peer]))
+        XCTAssertEqual(Set(try repaired.rootTasks(includeArchived:true).map(\.id)),
+                       Set([parent,peerPredecessor,peer]))
+        XCTAssertEqual(try repaired.subtasks(of:parent,includeArchived:true).map(\.id),[child])
+        XCTAssertEqual(try intScalar(
+            at:url,
+            sql:"SELECT count(*) FROM task_hierarchy WHERE child_task_id=\(child) AND parent_task_id=\(parent)"
+        ),1)
+
+        let reopened = try PlannerStore(url:url,backupBeforeNative:false)
+        XCTAssertNil(reopened.initialBackupURL)
+        XCTAssertEqual(try reopened.dependencies(taskID:peer).map(\.predecessor_task_id),
+                       [peerPredecessor])
+    }
+    func testReverseHierarchyOverlapDependencyIsBackedUpAndRepairedOnOpen() throws {
+        let candidate = directory.appendingPathComponent("reverse-hierarchy-dependency.sqlite3")
+        var fixture:PlannerStore? = try PlannerStore(url:candidate,backupBeforeNative:false)
+        let parent = try fixture!.addTask(input(project:"A"))
+        let child = try fixture!.addSubtask(input(project:"A"),to:parent)
+        fixture = nil
+        try executeSQL(at:candidate,sql:"""
+        DROP TABLE project_details;
+        DROP TABLE project_note_archive_states;
+        DROP TABLE project_note_details;
+        DROP TABLE task_planning_details;
+        DROP TABLE project_stage_controls;
+        DROP TABLE project_notes;
+        DROP TABLE project_stage_details;
+        INSERT INTO task_dependencies(task_id,predecessor_task_id,created_at)
+        VALUES(\(parent),\(child),'now');
+        PRAGMA user_version=5;
+        """)
+
+        let repaired = try PlannerStore(url:candidate,backupBeforeNative:false)
+        let backupURL = try XCTUnwrap(repaired.initialBackupURL)
+        XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),5)
+        XCTAssertEqual(try intScalar(
+            at:backupURL,
+            sql:"SELECT count(*) FROM task_dependencies WHERE task_id=\(parent) AND predecessor_task_id=\(child)"
+        ),1)
+        XCTAssertEqual(try intScalar(at:candidate,sql:"PRAGMA user_version"),10)
+        XCTAssertEqual(try intScalar(at:candidate,sql:"SELECT count(*) FROM task_dependencies"),0)
+        XCTAssertEqual(Set(try repaired.tasks(includeArchived:true).map(\.id)),Set([parent,child]))
+        XCTAssertEqual(try repaired.rootTasks(includeArchived:true).map(\.id),[parent])
+        XCTAssertEqual(try repaired.subtasks(of:parent,includeArchived:true).map(\.id),[child])
+        XCTAssertNil(try PlannerStore(url:candidate,backupBeforeNative:false).initialBackupURL)
+    }
+    func testCorruptV7PlanningIsRejectedBeforeBackupOrWrite() throws {
+        let gapURL = directory.appendingPathComponent("stage-gap.sqlite3")
+        var gapStore:PlannerStore? = try PlannerStore(url:gapURL,backupBeforeNative:false)
+        _ = try gapStore!.addTask(input(project:"A"))
+        let gapProjectID = try XCTUnwrap(gapStore!.project(named:"A")?.id)
+        _ = try gapStore!.addProjectStage(name:"Один",to:gapProjectID)
+        _ = try gapStore!.addProjectStage(name:"Два",to:gapProjectID)
+        gapStore = nil
+        try executeSQL(at:gapURL,sql:"UPDATE project_stages SET position=3 WHERE position=1")
+        let bytesBeforeGapOpen = try Data(contentsOf:gapURL)
+        XCTAssertThrowsError(try PlannerStore(url:gapURL,backupBeforeNative:true)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("Порядок этапов"))
+        }
+        XCTAssertEqual(try Data(contentsOf:gapURL),bytesBeforeGapOpen)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:directory.appendingPathComponent("Backups").path))
+
+        let crossURL = directory.appendingPathComponent("cross-dependency.sqlite3")
+        var crossStore:PlannerStore? = try PlannerStore(url:crossURL,backupBeforeNative:false)
+        let a = try crossStore!.addTask(input(project:"A"))
+        let b = try crossStore!.addTask(input(project:"B"))
+        crossStore = nil
+        try executeSQL(at:crossURL,sql:"""
+        INSERT INTO task_dependencies(task_id,predecessor_task_id,created_at)
+        VALUES(\(a),\(b),'now')
+        """)
+        XCTAssertThrowsError(try PlannerStore(url:crossURL,backupBeforeNative:true)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("разных проектах"))
+        }
+        XCTAssertEqual(try intScalar(at:crossURL,sql:"SELECT count(*) FROM task_dependencies"),1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:directory.appendingPathComponent("Backups").path))
+
+        let cycleURL = directory.appendingPathComponent("dependency-cycle.sqlite3")
+        var cycleStore:PlannerStore? = try PlannerStore(url:cycleURL,backupBeforeNative:false)
+        let first = try cycleStore!.addTask(input(project:"A"))
+        let second = try cycleStore!.addTask(input(project:"A"))
+        cycleStore = nil
+        try executeSQL(at:cycleURL,sql:"""
+        INSERT INTO task_dependencies(task_id,predecessor_task_id,created_at)
+        VALUES(\(first),\(second),'now'),(\(second),\(first),'now')
+        """)
+        XCTAssertThrowsError(try PlannerStore(url:cycleURL,backupBeforeNative:true)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("цикл"))
+        }
+        XCTAssertEqual(try intScalar(at:cycleURL,sql:"SELECT count(*) FROM task_dependencies"),2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:directory.appendingPathComponent("Backups").path))
     }
     func testSQLInjectionTextRemainsData() throws {
         var t = input(); t.title = "'); DROP TABLE tasks; --"; t.result = "<script>alert(1)</script>"
@@ -703,14 +3203,7 @@ final class StoreTests:XCTestCase {
         return value.uint64Value
     }
     private func executeSQL(at url:URL, sql:String) throws {
-        var handle:OpaquePointer?
-        guard sqlite3_open(url.path,&handle) == SQLITE_OK, let handle else {
-            throw PlannerError.storage("Не удалось создать тестовую SQLite.")
-        }
-        defer { sqlite3_close(handle) }
-        guard sqlite3_exec(handle,sql,nil,nil,nil) == SQLITE_OK else {
-            throw PlannerError.storage(String(cString:sqlite3_errmsg(handle)))
-        }
+        try executeSQLiteSQL(at:url,sql:sql)
     }
     private func foreignKeyCase(name:String,version:Int64,foreignKey:String?,orphan:Bool = false) throws -> URL {
         let caseDirectory = directory.appendingPathComponent(name,isDirectory:true)
@@ -718,10 +3211,18 @@ final class StoreTests:XCTestCase {
         do { _ = try PlannerStore(url:candidate,backupBeforeNative:false) }
         let constraint = foreignKey.map { ", \($0)" } ?? ""
         let orphanSQL = orphan ? "INSERT INTO drafts(message_id,task_json,status) VALUES(999,'{}','pending');" : ""
-        let legacySQL = version < 2 ? """
+        let metadataSQL = version < 2 ? """
         DROP TABLE app_metadata;
         PRAGMA application_id=0;
         """ : "CREATE INDEX idx_drafts_message_id ON drafts(message_id);"
+        let hierarchySQL = version < 3 ? "DROP TABLE task_hierarchy;" : ""
+        let projectsSQL = version < 4 ? "DROP TABLE project_materials; DROP TABLE projects;" : ""
+        let planningSQL = version < 5 ? "DROP TABLE task_dependencies; DROP TABLE task_planning; DROP TABLE project_stages;" : ""
+        let archiveStateSQL = version < 9 ? "DROP TABLE project_note_archive_states;" : ""
+        let noteDetailsSQL = version < 8 ? "DROP TABLE project_note_details;" : ""
+        let knowledgeSQL = version < 6 ? "DROP TABLE project_notes; DROP TABLE project_stage_details;" : ""
+        let controlsSQL = version < 7 ? "DROP TABLE task_planning_details; DROP TABLE project_stage_controls;" : ""
+        let projectDetailsSQL = version < 10 ? "DROP TABLE project_details;" : ""
         try executeSQL(at:candidate,sql:"""
         DROP INDEX IF EXISTS idx_drafts_message_id;
         ALTER TABLE drafts RENAME TO original_drafts;
@@ -733,7 +3234,15 @@ final class StoreTests:XCTestCase {
           SELECT id,message_id,task_json,status,task_id FROM original_drafts;
         DROP TABLE original_drafts;
         \(orphanSQL)
-        \(legacySQL)
+        \(metadataSQL)
+        \(projectDetailsSQL)
+        \(archiveStateSQL)
+        \(noteDetailsSQL)
+        \(controlsSQL)
+        \(knowledgeSQL)
+        \(planningSQL)
+        \(projectsSQL)
+        \(hierarchySQL)
         PRAGMA user_version=\(version);
         """)
         return candidate
@@ -791,6 +3300,12 @@ private final class LockedErrors:@unchecked Sendable {
     private let lock = NSLock(); private var values:[Error] = []
     func add(_ error:Error) { lock.lock(); values.append(error); lock.unlock() }
     var count:Int { lock.lock(); defer { lock.unlock() }; return values.count }
+}
+private final class LockedBox<Value>:@unchecked Sendable {
+    private let lock = NSLock()
+    private var value:Value?
+    func set(_ value:Value) { lock.lock(); self.value = value; lock.unlock() }
+    func get() -> Value? { lock.lock(); defer { lock.unlock() }; return value }
 }
 
 final class ModelTests:XCTestCase {

@@ -15,7 +15,7 @@ import PlannerCore
             HStack {
                 VStack(alignment:.leading,spacing:layout.scaled(6)) {
                     Text("Твоё пространство").plannerFont(size:23,weight:.semibold)
-                    Text("Планировщик Андрея · Native 0.4.2").plannerFont(size:11).foregroundStyle(.secondary)
+                    Text("Планировщик Андрея · Native 0.5.0").plannerFont(size:11).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Готово") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -63,11 +63,11 @@ import PlannerCore
                                 HStack(spacing:layout.scaled(8)) { dataButtons }
                                 VStack(alignment:.leading,spacing:layout.scaled(8)) { dataButtons }
                             }.controlSize(layout.scale >= 1.1 ? .regular : .small)
-                            Text("База, экспорт и копии содержат личные задачи и переписку. Новые файлы экспорта и копий создаются с правами 0600 и не перезаписывают существующий файл. Приложение не шифрует данные; JSON-импорт не реализован.")
+                            Text("База и её копии содержат личные задачи, переписку и защищённые ссылки на материалы проектов. JSON содержит только безопасные метаданные материалов. Ни JSON, ни копия базы не включают сами исходные файлы. Новые файлы экспорта и копий создаются с правами 0600 и не перезаписывают существующий файл. Приложение не шифрует данные; JSON-импорт не реализован.")
                                 .plannerFont(size:11).foregroundStyle(.secondary).lineSpacing(layout.scaled(4))
                         }
                     }
-                    Text("Это локальный планировщик, не круглосуточный агент. Внешние чаты, календари и папки проектов пока не подключены. Автозапуска и фоновой службы нет. Закрытие последнего окна завершает приложение.")
+                    Text("Это локальный планировщик, не круглосуточный агент. Внешние чаты, календари и облачные хранилища пока не подключены. Материалы проектов остаются в выбранных тобой папках и не копируются внутрь приложения. Автозапуска и фоновой службы нет. Закрытие последнего окна завершает приложение.")
                         .plannerFont(size:11).foregroundStyle(.secondary).lineSpacing(layout.scaled(4))
                 }.padding(layout.scaled(22))
             }

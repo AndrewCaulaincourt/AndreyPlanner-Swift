@@ -15,7 +15,7 @@ import PlannerCore
     var body:some View {
         GeometryReader { geometry in
             ScrollView {
-                VStack(alignment:.leading,spacing:layout.scaled(22)) {
+                VStack(alignment:.leading,spacing:layout.pageSectionSpacing) {
                     heading
                     HStack(spacing:layout.scaled(14)) {
                         stat("В работе",value:"\(model.activeTasks.count)",caption:"задач в твоём списке",symbol:"checklist",tint:.blue)
@@ -35,7 +35,7 @@ import PlannerCore
                     }
                     Label("Задачи и переписка хранятся на этом устройстве.",systemImage:"lock")
                         .plannerFont(size:11).foregroundStyle(.secondary).padding(.vertical,layout.scaled(12))
-                }.padding(layout.scaled(28)).frame(maxWidth:layout.scaled(1500)).frame(maxWidth:.infinity)
+                }.plannerPageLayout(layout)
             }
         }
         .onAppear { syncNumericFields() }
@@ -52,17 +52,14 @@ import PlannerCore
         } message: { Text("Удалится только расписание, не задачи.") }
     }
     private var heading:some View {
-        HStack(alignment:.center) {
-            VStack(alignment:.leading,spacing:layout.scaled(10)) {
-                Text(PlannerTheme.dateLabel(model.selectedDate,format:"EEEE, d MMMM").capitalized)
-                    .plannerFont(size:12).foregroundStyle(.secondary)
-                Text("Твой день, Андрей.").plannerFont(size:34,weight:.bold).tracking(layout.scaled(-1))
-                Text("Понятный план. В твоём ритме.").plannerFont(size:12).foregroundStyle(.secondary)
-            }
-            Spacer(minLength:layout.scaled(20))
+        PlannerPageHeader(
+            kicker:PlannerTheme.dateLabel(model.selectedDate,format:"EEEE, d MMMM").capitalized,
+            title:"Твой день, Андрей.",
+            subtitle:"Понятный план. В твоём ритме."
+        ) {
             Button { model.newTask() } label: { Label("Новая задача",systemImage:"plus") }
                 .buttonStyle(PlannerPrimaryStyle()).disabled(!model.dataReady)
-        }.padding(.vertical,layout.scaled(9))
+        }
     }
     private func stat(_ title:String,value:String,caption:String,symbol:String,tint:Color) -> some View {
         PlannerCard {
@@ -187,7 +184,7 @@ import PlannerCore
             }
             var settings = model.planSettings
             settings.day = model.selectedDay; settings.focus = focus; settings.pause = pause
-            _ = try Scheduler.make(tasks:model.tasks,settings:settings)
+            _ = try Scheduler.make(tasks:model.activeTasks,settings:settings)
             model.planSettings = settings
             if model.plan == nil { model.savePlan() } else { confirmReplace = true }
         } catch { model.alert = AppAlert(message:error.localizedDescription) }
@@ -277,7 +274,7 @@ import PlannerCore
     @Environment(\.plannerLayout) private var layout
     let block:PlanBlock
     let task:PlannerTask?
-    private var tint:Color { block.kind == "work" ? PlannerTheme.project(block.project ?? "") : .secondary }
+    private var tint:Color { block.kind == "work" ? model.projectTint(named:block.project ?? "") : .secondary }
     var body:some View {
         HStack(alignment:.top,spacing:layout.scaled(13)) {
             VStack(alignment:.leading,spacing:layout.scaled(6)) {

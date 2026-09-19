@@ -33,7 +33,7 @@ if [[ "$VERSION" =~ Swift[[:space:]]version[[:space:]]([0-9]+)\.([0-9]+) ]]; the
 else
     echo "Не удалось определить версию Swift: $VERSION"; exit 1
 fi
-printf '\n  Планировщик Андрея · SwiftUI 0.4.2\n  %s\n\n' "$VERSION"
+printf '\n  Планировщик Андрея · SwiftUI 0.5.0\n  %s\n\n' "$VERSION"
 echo "1/4  Проверяю Swift-ядро…"
 "$SWIFT" test -j 4
 

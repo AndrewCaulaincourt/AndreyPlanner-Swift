@@ -32,13 +32,17 @@ import PlannerCore
                     launchFailure(error,metrics:metrics)
                 } else if model.isOpeningStore {
                     startupLoading(metrics:metrics)
-                } else if let error = model.startupError {
+                } else if let error = model.startupError,!model.hasRecoveryProtectedDraft {
                     startupFailure(error,metrics:metrics)
                 } else {
                     switch model.page {
                     case .today:TodayView()
                     case .tasks:TasksView()
+                    case .projects:ProjectsView()
                     case .assistant:AssistantView()
+                    }
+                    if let error = model.recoveryError,model.hasRecoveryProtectedDraft {
+                        protectedDraftRecoveryNotice(error,metrics:metrics)
                     }
                 }
                 if let toast = model.toast {
@@ -56,8 +60,12 @@ import PlannerCore
                 ToolbarItem(placement:.navigation) {
                     HStack(spacing:metrics.scaled(12)) {
                         Text("Моё пространство").foregroundStyle(.secondary)
-                        Text("/").foregroundStyle(.tertiary)
-                        Text(model.page.title).fontWeight(.medium)
+                        ForEach(Array(model.projectBreadcrumbs.enumerated()),id:\.offset) { index,title in
+                            Text("/").foregroundStyle(.tertiary)
+                            Text(title).fontWeight(index == model.projectBreadcrumbs.count-1 ? .semibold : .regular)
+                                .foregroundStyle(index == model.projectBreadcrumbs.count-1 ? Color.primary : Color.secondary)
+                                .lineLimit(1)
+                        }
                     }.plannerFont(size:11)
                 }
                 ToolbarItem(placement:.automatic) {
@@ -136,39 +144,25 @@ import PlannerCore
                         .padding(.horizontal,metrics.scaled(13)).padding(.bottom,metrics.scaled(5))
                     ForEach(PlannerPage.allCases) { page in
                         Button {
-                            if page == .tasks { model.showTasks() } else { model.page = page }
+                            if page == .tasks { model.showTasks() }
+                            else if page == .projects { model.showProjects() }
+                            else { model.page = page }
                         } label: {
                             HStack(spacing:metrics.scaled(10)) {
                                 IconTile(symbol:page.symbol,tint:page.tint,size:26)
                                 Text(page.title).plannerFont(size:12,weight:model.page == page ? .semibold : .regular)
                                 Spacer()
-                                if page == .tasks { Text("\(model.activeTasks.count)").plannerFont(size:11).foregroundStyle(.secondary) }
+                                if page == .tasks {
+                                    Text("\(model.activeTasks.count)").plannerFont(size:11).foregroundStyle(.secondary)
+                                } else if page == .projects {
+                                    Text("\(model.projectSummaries.count)").plannerFont(size:11).foregroundStyle(.secondary)
+                                }
                             }.padding(.horizontal,metrics.scaled(10)).padding(.vertical,metrics.scaled(9))
                                 .background(model.page == page ? Color(nsColor:.controlBackgroundColor) : Color.clear,
                                             in:RoundedRectangle(cornerRadius:metrics.scaled(11),style:.continuous))
                                 .contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityAddTraits(model.page == page ? .isSelected : [])
                             .disabled(!model.dataReady)
-                    }
-                    Text("Проекты").plannerFont(size:11,weight:.semibold).foregroundStyle(.secondary)
-                        .padding(.horizontal,metrics.scaled(13)).padding(.top,metrics.scaled(25)).padding(.bottom,metrics.scaled(6))
-                    if model.activeProjects.isEmpty {
-                        Text("Появятся вместе с задачами").plannerFont(size:11).foregroundStyle(.secondary)
-                            .padding(.horizontal,metrics.scaled(13))
-                    }
-                    ForEach(model.activeProjects,id:\.self) { project in
-                        Button {
-                            model.projectFilter = project; model.taskStatus = "todo"; model.search = ""; model.page = .tasks
-                        } label: {
-                            HStack(spacing:metrics.scaled(12)) {
-                                Circle().fill(PlannerTheme.project(project)).frame(width:metrics.scaled(6),height:metrics.scaled(6))
-                                Text(project).lineLimit(1)
-                                Spacer()
-                                Text("\(model.activeTasks.filter{$0.project == project}.count)").foregroundStyle(.tertiary)
-                            }.plannerFont(size:11).foregroundStyle(.secondary)
-                                .padding(.horizontal,metrics.scaled(13)).padding(.vertical,metrics.scaled(9))
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain)
                     }
                 }.padding(.horizontal,metrics.scaled(12))
             }
@@ -220,12 +214,16 @@ import PlannerCore
     }
     private func startupFailure(_ error:String,metrics:PlannerLayoutMetrics) -> some View {
         let canRecover = model.store != nil
+        let isRuntimeRecovery = model.recoveryError != nil
         return VStack(spacing:metrics.scaled(20)) {
             EmptyState(symbol:"externaldrive.badge.exclamationmark",
-                       title:canRecover ? "Не удалось прочитать данные" : "Не удалось открыть данные",text:error)
-            Text(canRecover
-                 ? "База открыта в режиме восстановления. Можно сохранить исходную копию или экспортировать необработанные записи; приложение не заменяет файл пустой базой."
-                 : "Исходная база не заменена пустой. Закрой старую версию и проверь доступ к папке данных.")
+                       title:isRuntimeRecovery ? "Работа с данными остановлена" :
+                        (canRecover ? "Не удалось прочитать данные" : "Не удалось открыть данные"),text:error)
+            Text(isRuntimeRecovery
+                 ? "Последний проверенный снимок сохранён в памяти, но изменения заблокированы до полного повторного открытия базы."
+                 : canRecover
+                    ? "База открыта в режиме восстановления. Можно сохранить исходную копию или экспортировать необработанные записи; приложение не заменяет файл пустой базой."
+                    : "Исходная база не заменена пустой. Закрой старую версию и проверь доступ к папке данных.")
                 .plannerFont(size:12).foregroundStyle(.secondary).multilineTextAlignment(.center)
             HStack(spacing:metrics.scaled(8)) {
                 Button("Открыть папку данных") { model.revealData() }
@@ -233,8 +231,34 @@ import PlannerCore
                     Button("Экспорт JSON…") { model.exportData() }
                     Button("Копия базы…") { model.backupData() }
                 }
-                Button("Повторить") { model.openStore() }.buttonStyle(PlannerPrimaryStyle())
+                Button("Повторить") { model.openStore() }
+                    .buttonStyle(PlannerPrimaryStyle())
+                    .disabled(model.hasRecoveryProtectedDraft)
             }
         }.padding(metrics.scaled(40)).frame(maxWidth:metrics.scaled(600))
+    }
+    private func protectedDraftRecoveryNotice(_ error:String,metrics:PlannerLayoutMetrics) -> some View {
+        HStack(alignment:.top,spacing:metrics.scaled(12)) {
+            Image(systemName:"externaldrive.badge.exclamationmark")
+                .plannerFont(size:18,weight:.medium).foregroundStyle(.orange)
+                .frame(width:metrics.scaled(28),height:metrics.scaled(28))
+                .accessibilityHidden(true)
+            VStack(alignment:.leading,spacing:metrics.scaled(4)) {
+                Text("Данные доступны только для чтения")
+                    .plannerFont(size:12,weight:.semibold)
+                Text("Несохранённый ввод оставлен на экране. Скопируй его или закрой редактор — затем появится безопасное повторное открытие базы.")
+                    .plannerFont(size:10).foregroundStyle(.secondary).lineSpacing(metrics.scaled(2))
+                Text(error)
+                    .plannerFont(size:9).foregroundStyle(.orange).lineLimit(2).textSelection(.enabled)
+            }
+        }
+        .padding(.horizontal,metrics.scaled(17)).padding(.vertical,metrics.scaled(13))
+        .frame(maxWidth:metrics.scaled(680),alignment:.leading)
+        .background(.regularMaterial,in:RoundedRectangle(cornerRadius:metrics.scaled(13),style:.continuous))
+        .overlay(RoundedRectangle(cornerRadius:metrics.scaled(13),style:.continuous)
+            .strokeBorder(Color.orange.opacity(0.22)))
+        .shadow(color:.black.opacity(0.1),radius:metrics.scaled(16),y:metrics.scaled(5))
+        .padding(.horizontal,metrics.scaled(20)).padding(.bottom,metrics.scaled(22))
+        .accessibilityElement(children:.combine)
     }
 }

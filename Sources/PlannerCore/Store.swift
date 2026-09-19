@@ -7,7 +7,12 @@ import Glibc
 #endif
 
 private enum SQLValue {
-    case text(String), int(Int64), null
+    case text(String), int(Int64), blob(Data), null
+}
+
+private struct LegacyHierarchyDependency:Equatable {
+    let taskID:Int64
+    let predecessorID:Int64
 }
 
 private struct SQLiteFileIdentity:Equatable {
@@ -340,6 +345,178 @@ private let plannerTableDDLBody:[String:String] = [
     (
       key TEXT PRIMARY KEY, value TEXT NOT NULL
     )
+    """,
+    "task_hierarchy":"""
+    (
+      child_task_id INTEGER PRIMARY KEY,
+      parent_task_id INTEGER NOT NULL,
+      position INTEGER NOT NULL CHECK(position >= 0),
+      FOREIGN KEY(child_task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+      FOREIGN KEY(parent_task_id) REFERENCES tasks(id) ON DELETE RESTRICT,
+      CHECK(child_task_id <> parent_task_id),
+      UNIQUE(parent_task_id, position)
+    )
+    """,
+    "projects":"""
+    (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+    """,
+    "project_details":"""
+    (
+      project_id INTEGER PRIMARY KEY,
+      goal TEXT NOT NULL DEFAULT '',
+      definition_of_done TEXT NOT NULL DEFAULT '',
+      state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('planned','active','paused','completed')),
+      planned_start_date TEXT NOT NULL DEFAULT '',
+      planned_end_date TEXT NOT NULL DEFAULT '',
+      accent TEXT NOT NULL DEFAULT 'automatic' CHECK(accent IN ('automatic','blue','purple','teal','green','orange','indigo','red')),
+      owner TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+    )
+    """,
+    "project_materials":"""
+    (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL,
+      display_name TEXT NOT NULL,
+      content_type TEXT NOT NULL DEFAULT '',
+      byte_size INTEGER NOT NULL CHECK(byte_size >= 0),
+      bookmark_data BLOB NOT NULL CHECK(typeof(bookmark_data) = 'blob' AND length(bookmark_data) BETWEEN 1 AND 4194304),
+      last_known_path TEXT NOT NULL,
+      file_identity TEXT NOT NULL,
+      position INTEGER NOT NULL CHECK(position >= 0),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+      UNIQUE(project_id, position),
+      UNIQUE(project_id, file_identity)
+    )
+    """,
+    "project_stages":"""
+    (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      position INTEGER NOT NULL CHECK(position >= 0),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+      UNIQUE(project_id, position),
+      UNIQUE(project_id, name)
+    )
+    """,
+    "project_stage_details":"""
+    (
+      stage_id INTEGER PRIMARY KEY,
+      goal TEXT NOT NULL DEFAULT '',
+      definition_of_done TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(stage_id) REFERENCES project_stages(id) ON DELETE CASCADE
+    )
+    """,
+    "project_stage_controls":"""
+    (
+      stage_id INTEGER PRIMARY KEY,
+      state TEXT NOT NULL DEFAULT 'automatic' CHECK(state IN ('automatic','planned','active','paused','completed','skipped')),
+      planned_start_date TEXT NOT NULL DEFAULT '',
+      planned_end_date TEXT NOT NULL DEFAULT '',
+      accent TEXT NOT NULL DEFAULT 'automatic' CHECK(accent IN ('automatic','blue','purple','teal','green','orange','indigo','red')),
+      wip_limit INTEGER NOT NULL DEFAULT 0 CHECK(wip_limit BETWEEN 0 AND 99),
+      owner TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(stage_id) REFERENCES project_stages(id) ON DELETE CASCADE
+    )
+    """,
+    "project_notes":"""
+    (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL,
+      stage_id INTEGER,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK(kind IN ('general','requirement','decision','risk','meeting')),
+      is_pinned INTEGER NOT NULL DEFAULT 0 CHECK(is_pinned IN (0,1)),
+      position INTEGER NOT NULL CHECK(position >= 0),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+      FOREIGN KEY(stage_id) REFERENCES project_stages(id) ON DELETE SET NULL,
+      UNIQUE(project_id, position)
+    )
+    """,
+    "project_note_details":"""
+    (
+      note_id INTEGER PRIMARY KEY,
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('draft','active','resolved','archived')),
+      owner TEXT NOT NULL DEFAULT '',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      target_date TEXT NOT NULL DEFAULT '',
+      risk_impact TEXT NOT NULL DEFAULT 'unspecified' CHECK(risk_impact IN ('unspecified','low','medium','high','critical')),
+      risk_probability TEXT NOT NULL DEFAULT 'unspecified' CHECK(risk_probability IN ('unspecified','low','medium','high','critical')),
+      mitigation TEXT NOT NULL DEFAULT '',
+      decision_rationale TEXT NOT NULL DEFAULT '',
+      decision_date TEXT NOT NULL DEFAULT '',
+      occurred_date TEXT NOT NULL DEFAULT '',
+      participants_json TEXT NOT NULL DEFAULT '[]',
+      action_items_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(note_id) REFERENCES project_notes(id) ON DELETE CASCADE
+    )
+    """,
+    "project_note_archive_states":"""
+    (
+      note_id INTEGER PRIMARY KEY,
+      previous_status TEXT NOT NULL CHECK(previous_status IN ('draft','active','resolved')),
+      archived_at TEXT NOT NULL,
+      FOREIGN KEY(note_id) REFERENCES project_notes(id) ON DELETE CASCADE
+    )
+    """,
+    "task_planning":"""
+    (
+      task_id INTEGER PRIMARY KEY,
+      stage_id INTEGER,
+      start_date TEXT NOT NULL DEFAULT '',
+      manual_block_reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+      FOREIGN KEY(stage_id) REFERENCES project_stages(id) ON DELETE SET NULL
+    )
+    """,
+    "task_planning_details":"""
+    (
+      task_id INTEGER PRIMARY KEY,
+      kind TEXT NOT NULL DEFAULT 'task' CHECK(kind IN ('task','feature','bug','research','technical_debt','documentation','testing')),
+      state TEXT NOT NULL DEFAULT 'automatic' CHECK(state IN ('automatic','backlog','ready','in_progress','review','testing','paused')),
+      assignee TEXT NOT NULL DEFAULT '',
+      story_points INTEGER NOT NULL DEFAULT 0 CHECK(story_points BETWEEN 0 AND 100),
+      labels_json TEXT NOT NULL DEFAULT '[]',
+      description TEXT NOT NULL DEFAULT '',
+      schedule_mode TEXT NOT NULL DEFAULT 'automatic' CHECK(schedule_mode IN ('automatic','task','milestone')),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+    )
+    """,
+    "task_dependencies":"""
+    (
+      task_id INTEGER NOT NULL,
+      predecessor_task_id INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY(task_id, predecessor_task_id),
+      FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+      FOREIGN KEY(predecessor_task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+      CHECK(task_id <> predecessor_task_id)
+    )
     """
 ]
 
@@ -407,10 +584,10 @@ private func canonicalSQLTokens(_ sql:String) throws -> [String] {
 }
 
 private let plannerApplicationID:Int64 = 0x41504C4E // "APLN"
-private let plannerSchemaVersion:Int64 = 2
+private let plannerSchemaVersion:Int64 = 10
 private let plannerMetadataTable = "app_metadata"
 private func nativeMarkerData(databaseID:String) -> Data {
-    Data("AndreyPlanner native marker v3\ndatabase_id=\(databaseID)\n".utf8)
+    Data("AndreyPlanner native marker v10\ndatabase_id=\(databaseID)\n".utf8)
 }
 private enum DatabaseIDState:Equatable {
     case missing, invalid
@@ -463,8 +640,146 @@ private let plannerSchema:[String:[SQLiteColumnSignature]] = [
     "app_metadata":[
         .init(name:"key",type:"TEXT",notNull:false,defaultSQL:nil,primaryKey:1),
         .init(name:"value",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
+    ],
+    "task_hierarchy":[
+        .init(name:"child_task_id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:1),
+        .init(name:"parent_task_id",type:"INTEGER",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"position",type:"INTEGER",notNull:true,defaultSQL:nil,primaryKey:0)
+    ],
+    "projects":[
+        .init(name:"id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:1),
+        .init(name:"name",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"created_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"updated_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
+    ],
+    "project_details":[
+        .init(name:"project_id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:1),
+        .init(name:"goal",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"definition_of_done",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"state",type:"TEXT",notNull:true,defaultSQL:"'active'",primaryKey:0),
+        .init(name:"planned_start_date",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"planned_end_date",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"accent",type:"TEXT",notNull:true,defaultSQL:"'automatic'",primaryKey:0),
+        .init(name:"owner",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"created_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"updated_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
+    ],
+    "project_materials":[
+        .init(name:"id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:1),
+        .init(name:"project_id",type:"INTEGER",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"display_name",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"content_type",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"byte_size",type:"INTEGER",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"bookmark_data",type:"BLOB",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"last_known_path",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"file_identity",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"position",type:"INTEGER",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"created_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"updated_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
+    ],
+    "project_stages":[
+        .init(name:"id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:1),
+        .init(name:"project_id",type:"INTEGER",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"name",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"position",type:"INTEGER",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"created_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"updated_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
+    ],
+    "project_stage_details":[
+        .init(name:"stage_id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:1),
+        .init(name:"goal",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"definition_of_done",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"created_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"updated_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
+    ],
+    "project_stage_controls":[
+        .init(name:"stage_id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:1),
+        .init(name:"state",type:"TEXT",notNull:true,defaultSQL:"'automatic'",primaryKey:0),
+        .init(name:"planned_start_date",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"planned_end_date",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"accent",type:"TEXT",notNull:true,defaultSQL:"'automatic'",primaryKey:0),
+        .init(name:"wip_limit",type:"INTEGER",notNull:true,defaultSQL:"0",primaryKey:0),
+        .init(name:"owner",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"created_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"updated_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
+    ],
+    "project_notes":[
+        .init(name:"id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:1),
+        .init(name:"project_id",type:"INTEGER",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"stage_id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:0),
+        .init(name:"title",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"body",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"kind",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"is_pinned",type:"INTEGER",notNull:true,defaultSQL:"0",primaryKey:0),
+        .init(name:"position",type:"INTEGER",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"created_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"updated_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
+    ],
+    "project_note_details":[
+        .init(name:"note_id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:1),
+        .init(name:"status",type:"TEXT",notNull:true,defaultSQL:"'active'",primaryKey:0),
+        .init(name:"owner",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"tags_json",type:"TEXT",notNull:true,defaultSQL:"'[]'",primaryKey:0),
+        .init(name:"target_date",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"risk_impact",type:"TEXT",notNull:true,defaultSQL:"'unspecified'",primaryKey:0),
+        .init(name:"risk_probability",type:"TEXT",notNull:true,defaultSQL:"'unspecified'",primaryKey:0),
+        .init(name:"mitigation",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"decision_rationale",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"decision_date",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"occurred_date",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"participants_json",type:"TEXT",notNull:true,defaultSQL:"'[]'",primaryKey:0),
+        .init(name:"action_items_json",type:"TEXT",notNull:true,defaultSQL:"'[]'",primaryKey:0),
+        .init(name:"created_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"updated_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
+    ],
+    "project_note_archive_states":[
+        .init(name:"note_id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:1),
+        .init(name:"previous_status",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"archived_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
+    ],
+    "task_planning":[
+        .init(name:"task_id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:1),
+        .init(name:"stage_id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:0),
+        .init(name:"start_date",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"manual_block_reason",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"created_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"updated_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
+    ],
+    "task_planning_details":[
+        .init(name:"task_id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:1),
+        .init(name:"kind",type:"TEXT",notNull:true,defaultSQL:"'task'",primaryKey:0),
+        .init(name:"state",type:"TEXT",notNull:true,defaultSQL:"'automatic'",primaryKey:0),
+        .init(name:"assignee",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"story_points",type:"INTEGER",notNull:true,defaultSQL:"0",primaryKey:0),
+        .init(name:"labels_json",type:"TEXT",notNull:true,defaultSQL:"'[]'",primaryKey:0),
+        .init(name:"description",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
+        .init(name:"schedule_mode",type:"TEXT",notNull:true,defaultSQL:"'automatic'",primaryKey:0),
+        .init(name:"created_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
+        .init(name:"updated_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
+    ],
+    "task_dependencies":[
+        .init(name:"task_id",type:"INTEGER",notNull:true,defaultSQL:nil,primaryKey:1),
+        .init(name:"predecessor_task_id",type:"INTEGER",notNull:true,defaultSQL:nil,primaryKey:2),
+        .init(name:"created_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
     ]
 ]
+
+private let plannerV1Tables:Set<String> = ["tasks","messages","drafts","plans","events"]
+private let plannerV2Tables:Set<String> = plannerV1Tables.union([plannerMetadataTable])
+private let plannerV3Tables:Set<String> = plannerV2Tables.union(["task_hierarchy"])
+private let plannerV4Tables:Set<String> = plannerV3Tables.union(["projects","project_materials"])
+private let plannerV5Tables:Set<String> = plannerV4Tables.union([
+    "project_stages","task_planning","task_dependencies"
+])
+private let plannerV6Tables:Set<String> = plannerV5Tables.union([
+    "project_stage_details","project_notes"
+])
+private let plannerV7Tables:Set<String> = plannerV6Tables.union([
+    "project_stage_controls","task_planning_details"
+])
+private let plannerV8Tables:Set<String> = plannerV7Tables.union(["project_note_details"])
+private let plannerV9Tables:Set<String> = plannerV8Tables.union(["project_note_archive_states"])
+private let plannerV10Tables:Set<String> = plannerV9Tables.union(["project_details"])
 
 private final class SQLiteConnection {
     var handle: OpaquePointer?
@@ -498,6 +813,14 @@ private final class SQLiteConnection {
                 switch value {
                 case .text(let s): code = s.withCString { sqlite3_bind_text(stmt, pos, $0, -1, transient) }
                 case .int(let n): code = sqlite3_bind_int64(stmt, pos, n)
+                case .blob(let data):
+                    if data.isEmpty {
+                        code = sqlite3_bind_zeroblob(stmt,pos,0)
+                    } else {
+                        code = data.withUnsafeBytes {
+                            sqlite3_bind_blob(stmt,pos,$0.baseAddress,Int32($0.count),transient)
+                        }
+                    }
                 case .null: code = sqlite3_bind_null(stmt, pos)
                 }
                 guard code == SQLITE_OK else { throw failure() }
@@ -526,6 +849,11 @@ private final class SQLiteConnection {
                     let count = Int(sqlite3_column_bytes(stmt,i))
                     if let p = sqlite3_column_text(stmt,i) { row[name] = String(decoding: UnsafeBufferPointer(start:p,count:count),as:UTF8.self) }
                     else { row[name] = "" }
+                case SQLITE_BLOB:
+                    let count = Int(sqlite3_column_bytes(stmt,i))
+                    if count == 0 { row[name] = Data() }
+                    else if let pointer = sqlite3_column_blob(stmt,i) { row[name] = Data(bytes:pointer,count:count) }
+                    else { throw PlannerError.storage("Не удалось прочитать двоичные данные из базы.") }
                 default: row[name] = NSNull()
                 }
             }
@@ -538,6 +866,13 @@ private final class SQLiteConnection {
         do { let value = try body(); try exec("COMMIT"); return value }
         catch { try? exec("ROLLBACK"); throw error }
     }
+    func readTransaction<T>(_ body: () throws -> T) throws -> T {
+        // The first SELECT establishes one stable SQLite snapshot. DEFERRED
+        // avoids taking a write reservation for read-only application refreshes.
+        try exec("BEGIN DEFERRED")
+        do { let value = try body(); try exec("COMMIT"); return value }
+        catch { try? exec("ROLLBACK"); throw error }
+    }
     private func tableColumns(_ table:String) throws -> [SQLiteColumnSignature] {
         let sql:String
         switch table {
@@ -547,6 +882,19 @@ private final class SQLiteConnection {
         case "plans": sql = "PRAGMA table_xinfo(plans)"
         case "events": sql = "PRAGMA table_xinfo(events)"
         case "app_metadata": sql = "PRAGMA table_xinfo(app_metadata)"
+        case "task_hierarchy": sql = "PRAGMA table_xinfo(task_hierarchy)"
+        case "projects": sql = "PRAGMA table_xinfo(projects)"
+        case "project_details": sql = "PRAGMA table_xinfo(project_details)"
+        case "project_materials": sql = "PRAGMA table_xinfo(project_materials)"
+        case "project_stages": sql = "PRAGMA table_xinfo(project_stages)"
+        case "project_stage_details": sql = "PRAGMA table_xinfo(project_stage_details)"
+        case "project_stage_controls": sql = "PRAGMA table_xinfo(project_stage_controls)"
+        case "project_notes": sql = "PRAGMA table_xinfo(project_notes)"
+        case "project_note_details": sql = "PRAGMA table_xinfo(project_note_details)"
+        case "project_note_archive_states": sql = "PRAGMA table_xinfo(project_note_archive_states)"
+        case "task_planning": sql = "PRAGMA table_xinfo(task_planning)"
+        case "task_planning_details": sql = "PRAGMA table_xinfo(task_planning_details)"
+        case "task_dependencies": sql = "PRAGMA table_xinfo(task_dependencies)"
         default: throw PlannerError.storage("Файл SQLite не является базой AndreyPlanner: обнаружена посторонняя таблица.")
         }
         return try rows(sql).map { row in
@@ -581,7 +929,9 @@ private final class SQLiteConnection {
             return (name,unique,origin.lowercased(),partial)
         }
         switch table {
-        case "tasks","messages","events":
+        case "tasks","messages","events","task_planning","project_details","project_stage_details",
+             "project_stage_controls","project_note_details","project_note_archive_states",
+             "task_planning_details":
             guard indexes.isEmpty else {
                 throw PlannerError.storage("Таблица \(table) содержит неожиданный индекс. Исходный файл не изменён.")
             }
@@ -592,6 +942,68 @@ private final class SQLiteConnection {
                   try rows("SELECT name FROM pragma_index_info(?) ORDER BY seqno",[.text(fields.name)])
                     .compactMap({ $0["name"] as? String }) == [expectedColumn] else {
                 throw PlannerError.storage("Таблица \(table) содержит несовместимый индекс. Исходный файл не изменён.")
+            }
+        case "task_hierarchy":
+            guard indexes.count == 1, let fields = commonFields(indexes[0]),
+                  fields.unique == 1, fields.origin == "u", fields.partial == 0,
+                  try rows("SELECT name FROM pragma_index_info(?) ORDER BY seqno",[.text(fields.name)])
+                    .compactMap({ $0["name"] as? String }) == ["parent_task_id","position"] else {
+                throw PlannerError.storage("Таблица task_hierarchy содержит несовместимый индекс. Исходный файл не изменён.")
+            }
+        case "projects":
+            guard indexes.count == 1,let fields = commonFields(indexes[0]),
+                  fields.unique == 1,fields.origin == "u",fields.partial == 0,
+                  try rows("SELECT name FROM pragma_index_info(?) ORDER BY seqno",[.text(fields.name)])
+                    .compactMap({ $0["name"] as? String }) == ["name"] else {
+                throw PlannerError.storage("Таблица projects содержит несовместимый индекс. Исходный файл не изменён.")
+            }
+        case "project_materials":
+            guard indexes.count == 2 else {
+                throw PlannerError.storage("Таблица project_materials содержит несовместимые индексы. Исходный файл не изменён.")
+            }
+            let indexedColumns = try indexes.map { row -> [String] in
+                guard let fields = commonFields(row),fields.unique == 1,
+                      fields.origin == "u",fields.partial == 0 else {
+                    throw PlannerError.storage("Таблица project_materials содержит несовместимый индекс. Исходный файл не изменён.")
+                }
+                return try rows("SELECT name FROM pragma_index_info(?) ORDER BY seqno",[.text(fields.name)])
+                    .compactMap { $0["name"] as? String }
+            }
+            guard Set(indexedColumns.map { $0.joined(separator:"\u{1f}") }) ==
+                    Set([["project_id","position"],["project_id","file_identity"]]
+                        .map { $0.joined(separator:"\u{1f}") }) else {
+                throw PlannerError.storage("Таблица project_materials содержит несовместимые индексы. Исходный файл не изменён.")
+            }
+        case "project_stages":
+            guard indexes.count == 2 else {
+                throw PlannerError.storage("Таблица project_stages содержит несовместимые индексы. Исходный файл не изменён.")
+            }
+            let indexedColumns = try indexes.map { row -> [String] in
+                guard let fields = commonFields(row),fields.unique == 1,
+                      fields.origin == "u",fields.partial == 0 else {
+                    throw PlannerError.storage("Таблица project_stages содержит несовместимый индекс. Исходный файл не изменён.")
+                }
+                return try rows("SELECT name FROM pragma_index_info(?) ORDER BY seqno",[.text(fields.name)])
+                    .compactMap { $0["name"] as? String }
+            }
+            guard Set(indexedColumns.map { $0.joined(separator:"\u{1f}") }) ==
+                    Set([["project_id","position"],["project_id","name"]]
+                        .map { $0.joined(separator:"\u{1f}") }) else {
+                throw PlannerError.storage("Таблица project_stages содержит несовместимые индексы. Исходный файл не изменён.")
+            }
+        case "project_notes":
+            guard indexes.count == 1,let fields = commonFields(indexes[0]),
+                  fields.unique == 1,fields.origin == "u",fields.partial == 0,
+                  try rows("SELECT name FROM pragma_index_info(?) ORDER BY seqno",[.text(fields.name)])
+                    .compactMap({ $0["name"] as? String }) == ["project_id","position"] else {
+                throw PlannerError.storage("Таблица project_notes содержит несовместимый индекс. Исходный файл не изменён.")
+            }
+        case "task_dependencies":
+            guard indexes.count == 1,let fields = commonFields(indexes[0]),
+                  fields.unique == 1,fields.origin == "pk",fields.partial == 0,
+                  try rows("SELECT name FROM pragma_index_info(?) ORDER BY seqno",[.text(fields.name)])
+                    .compactMap({ $0["name"] as? String }) == ["task_id","predecessor_task_id"] else {
+                throw PlannerError.storage("Таблица task_dependencies содержит несовместимый индекс. Исходный файл не изменён.")
             }
         case "drafts":
             // The canonical named index was introduced in v2. Missing or malformed
@@ -635,13 +1047,135 @@ private final class SQLiteConnection {
             throw PlannerError.storage("Связь drafts.message_id → messages.id имеет несовместимую структуру. Исходный файл не изменён.")
         }
     }
+    private func validateTaskHierarchyForeignKeyDefinition() throws {
+        let actual = try rows("PRAGMA foreign_key_list(task_hierarchy)").map { row -> SQLiteForeignKeySignature in
+            guard let id = row["id"] as? Int64, let sequence = row["seq"] as? Int64,
+                  let parentTable = row["table"] as? String, let sourceColumn = row["from"] as? String,
+                  let targetColumn = row["to"] as? String, let onUpdate = row["on_update"] as? String,
+                  let onDelete = row["on_delete"] as? String, let match = row["match"] as? String else {
+                throw PlannerError.storage("Не удалось проверить связи иерархии задач. Исходный файл не изменён.")
+            }
+            return SQLiteForeignKeySignature(
+                id:id,sequence:sequence,parentTable:parentTable.lowercased(),
+                sourceColumn:sourceColumn.lowercased(),targetColumn:targetColumn.lowercased(),
+                onUpdate:onUpdate.uppercased(),onDelete:onDelete.uppercased(),match:match.uppercased()
+            )
+        }.sorted { $0.sourceColumn < $1.sourceColumn }
+        let expected = ["child_task_id","parent_task_id"].enumerated().map { index,column in
+            SQLiteForeignKeySignature(
+                id:Int64(index),sequence:0,parentTable:"tasks",sourceColumn:column,targetColumn:"id",
+                onUpdate:"NO ACTION",onDelete:column == "child_task_id" ? "CASCADE" : "RESTRICT",match:"NONE"
+            )
+        }
+        // Constraint ids are assigned by SQLite in declaration-dependent order;
+        // only the observable relation semantics matter here.
+        guard actual.count == expected.count,
+              zip(actual,expected).allSatisfy({ observed,wanted in
+                  observed.sequence == wanted.sequence && observed.parentTable == wanted.parentTable &&
+                  observed.sourceColumn == wanted.sourceColumn && observed.targetColumn == wanted.targetColumn &&
+                  observed.onUpdate == wanted.onUpdate && observed.onDelete == wanted.onDelete &&
+                  observed.match == wanted.match
+              }) else {
+            throw PlannerError.storage("Связи иерархии задач имеют несовместимую структуру. Исходный файл не изменён.")
+        }
+    }
+    private func validateProjectMaterialsForeignKeyDefinition() throws {
+        let actual = try rows("PRAGMA foreign_key_list(project_materials)")
+        guard actual.count == 1,let row = actual.first,
+              row["seq"] as? Int64 == 0,
+              (row["table"] as? String)?.lowercased() == "projects",
+              (row["from"] as? String)?.lowercased() == "project_id",
+              (row["to"] as? String)?.lowercased() == "id",
+              (row["on_update"] as? String)?.uppercased() == "NO ACTION",
+              (row["on_delete"] as? String)?.uppercased() == "CASCADE",
+              (row["match"] as? String)?.uppercased() == "NONE" else {
+            throw PlannerError.storage("Связь project_materials.project_id → projects.id имеет несовместимую структуру. Исходный файл не изменён.")
+        }
+    }
+    private func foreignKeySignatures(for table:String, failureMessage:String) throws -> [SQLiteForeignKeySignature] {
+        try rows("PRAGMA foreign_key_list(\(table))").map { row in
+            guard let id = row["id"] as? Int64,let sequence = row["seq"] as? Int64,
+                  let parentTable = row["table"] as? String,let sourceColumn = row["from"] as? String,
+                  let targetColumn = row["to"] as? String,let onUpdate = row["on_update"] as? String,
+                  let onDelete = row["on_delete"] as? String,let match = row["match"] as? String else {
+                throw PlannerError.storage(failureMessage)
+            }
+            return SQLiteForeignKeySignature(
+                id:id,sequence:sequence,parentTable:parentTable.lowercased(),
+                sourceColumn:sourceColumn.lowercased(),targetColumn:targetColumn.lowercased(),
+                onUpdate:onUpdate.uppercased(),onDelete:onDelete.uppercased(),match:match.uppercased()
+            )
+        }.sorted { ($0.sourceColumn,$0.parentTable) < ($1.sourceColumn,$1.parentTable) }
+    }
+    private func validateProjectPlanningForeignKeyDefinitions(_ table:String) throws {
+        let message = "Связи таблицы \(table) имеют несовместимую структуру. Исходный файл не изменён."
+        let actual = try foreignKeySignatures(for:table,failureMessage:message)
+        let expected:[(String,String,String,String)]
+        switch table {
+        case "project_stages":
+            expected = [("project_id","projects","id","CASCADE")]
+        case "project_details":
+            expected = [("project_id","projects","id","CASCADE")]
+        case "project_stage_details":
+            expected = [("stage_id","project_stages","id","CASCADE")]
+        case "project_stage_controls":
+            expected = [("stage_id","project_stages","id","CASCADE")]
+        case "project_notes":
+            expected = [
+                ("project_id","projects","id","CASCADE"),
+                ("stage_id","project_stages","id","SET NULL")
+            ]
+        case "project_note_details":
+            expected = [("note_id","project_notes","id","CASCADE")]
+        case "project_note_archive_states":
+            expected = [("note_id","project_notes","id","CASCADE")]
+        case "task_planning":
+            expected = [
+                ("stage_id","project_stages","id","SET NULL"),
+                ("task_id","tasks","id","CASCADE")
+            ]
+        case "task_planning_details":
+            expected = [("task_id","tasks","id","CASCADE")]
+        case "task_dependencies":
+            expected = [
+                ("predecessor_task_id","tasks","id","CASCADE"),
+                ("task_id","tasks","id","CASCADE")
+            ]
+        default:
+            throw PlannerError.storage(message)
+        }
+        guard actual.count == expected.count,
+              zip(actual,expected).allSatisfy({ observed,wanted in
+                  observed.sequence == 0 && observed.sourceColumn == wanted.0 &&
+                  observed.parentTable == wanted.1 && observed.targetColumn == wanted.2 &&
+                  observed.onUpdate == "NO ACTION" && observed.onDelete == wanted.3 &&
+                  observed.match == "NONE"
+              }) else {
+            throw PlannerError.storage(message)
+        }
+    }
     func validatePlannerSchema(version:Int64) throws {
         let applicationID = (try rows("PRAGMA application_id").first?["application_id"] as? Int64) ?? 0
         guard applicationID == 0 || applicationID == plannerApplicationID else {
             throw PlannerError.storage("Файл SQLite принадлежит другому приложению. Исходный файл не изменён.")
         }
         let objects = try rows("SELECT type,name,tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
-        let expectedTables = Set(plannerSchema.keys)
+        let expectedTables:Set<String>
+        switch version {
+        case 0: expectedTables = plannerV1Tables
+        case 1: expectedTables = plannerV1Tables
+        case 2: expectedTables = plannerV2Tables
+        case 3: expectedTables = plannerV3Tables
+        case 4: expectedTables = plannerV4Tables
+        case 5: expectedTables = plannerV5Tables
+        case 6: expectedTables = plannerV6Tables
+        case 7: expectedTables = plannerV7Tables
+        case 8: expectedTables = plannerV8Tables
+        case 9: expectedTables = plannerV9Tables
+        case 10: expectedTables = plannerV10Tables
+        default:
+            throw PlannerError.storage("Версия схемы базы не поддерживается. Исходный файл не изменён.")
+        }
         var existingTables = Set<String>()
         for object in objects {
             guard let type = object["type"] as? String, let name = object["name"] as? String,
@@ -667,13 +1201,19 @@ private final class SQLiteConnection {
                 throw PlannerError.storage("Таблица \(table) имеет несовместимую структуру. Исходный файл не изменён.")
             }
             if table == "drafts" { try validateDraftForeignKeyDefinition() }
+            if table == "task_hierarchy" { try validateTaskHierarchyForeignKeyDefinition() }
+            if table == "project_materials" { try validateProjectMaterialsForeignKeyDefinition() }
+            if ["project_details","project_stages","project_stage_details","project_stage_controls","project_notes",
+                "project_note_details","project_note_archive_states",
+                "task_planning","task_planning_details","task_dependencies"].contains(table) {
+                try validateProjectPlanningForeignKeyDefinitions(table)
+            }
             try validateTableDDL(table)
             try validateIndexInventory(for:table)
         }
-        let legacyTables = expectedTables.subtracting([plannerMetadataTable])
         // Version 0 may be an empty file left by sqlite3_open or an interrupted legacy
         // initialization. Only an exact subset of our schema is safe to complete.
-        guard version == 0 || existingTables == expectedTables || existingTables == legacyTables else {
+        guard version == 0 ? existingTables.isSubset(of:expectedTables) : existingTables == expectedTables else {
             throw PlannerError.storage("База AndreyPlanner имеет неполную схему. Исходный файл не изменён.")
         }
     }
@@ -726,6 +1266,717 @@ private final class SQLiteConnection {
             throw PlannerError.storage("В базе обнаружены нарушенные связи\(suffix). Исходный файл не изменён.")
         }
     }
+    func validateTaskHierarchyData(version:Int64) throws {
+        guard version >= 3 else { return }
+        let cycle = try rows("""
+        WITH RECURSIVE ancestors(origin,current) AS (
+          SELECT child_task_id,parent_task_id FROM task_hierarchy
+          UNION
+          SELECT ancestors.origin,h.parent_task_id
+          FROM ancestors JOIN task_hierarchy h ON h.child_task_id=ancestors.current
+        )
+        SELECT 1 AS found FROM ancestors WHERE origin=current LIMIT 1
+        """)
+        guard cycle.isEmpty else {
+            throw PlannerError.storage("В иерархии задач обнаружен цикл. Исходный файл не изменён.")
+        }
+        let nestedParent = try rows("""
+        SELECT 1 AS found
+        FROM task_hierarchy child_link
+        JOIN task_hierarchy parent_link ON parent_link.child_task_id=child_link.parent_task_id
+        LIMIT 1
+        """)
+        guard nestedParent.isEmpty else {
+            throw PlannerError.storage("Иерархия задач глубже одного уровня не поддерживается. Исходный файл не изменён.")
+        }
+        let mismatchedProjects = try rows("""
+        SELECT 1 AS found
+        FROM task_hierarchy h
+        JOIN tasks child ON child.id=h.child_task_id
+        JOIN tasks parent ON parent.id=h.parent_task_id
+        WHERE child.project<>parent.project LIMIT 1
+        """)
+        guard mismatchedProjects.isEmpty else {
+            throw PlannerError.storage("Связанные задачи находятся в разных проектах. Исходный файл не изменён.")
+        }
+        var currentParent:Int64?
+        var expectedPosition:Int64 = 0
+        for row in try rows("SELECT parent_task_id,position FROM task_hierarchy ORDER BY parent_task_id,position,child_task_id") {
+            guard let parent = row["parent_task_id"] as? Int64,
+                  let position = row["position"] as? Int64 else {
+                throw PlannerError.storage("Повреждён порядок подзадач. Исходный файл не изменён.")
+            }
+            if currentParent != parent { currentParent = parent; expectedPosition = 0 }
+            guard position == expectedPosition else {
+                throw PlannerError.storage("Порядок подзадач содержит пропуск. Исходный файл не изменён.")
+            }
+            expectedPosition += 1
+        }
+    }
+    func validateProjectMaterialData(version:Int64) throws {
+        guard version >= 4 else { return }
+        let invalidProject = try rows("""
+        SELECT 1 AS found FROM projects
+        WHERE typeof(name)!='text' OR name='' OR length(name)>60 OR name!=trim(name)
+           OR instr(name,char(0))>0 OR typeof(created_at)!='text' OR typeof(updated_at)!='text'
+        LIMIT 1
+        """)
+        guard invalidProject.isEmpty else {
+            throw PlannerError.storage("В проектах обнаружены повреждённые данные. Исходный файл не изменён.")
+        }
+        // SQLite trim() only removes ASCII spaces. Validate with the same
+        // Unicode-aware canonicalization used by every project write so a
+        // malformed pre-existing value cannot acquire a different in-memory
+        // identity before initialization decides whether a backup/write is due.
+        for row in try rows("SELECT name FROM projects") {
+            guard let rawName = row["name"] as? String else {
+                throw PlannerError.storage("В проектах обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+            do {
+                let canonicalName = try Validation.text(
+                    rawName,name:"Проект",limit:60,required:true
+                )
+                guard canonicalName == rawName else {
+                    throw PlannerError.storage("Имя проекта не является каноническим.")
+                }
+            } catch {
+                throw PlannerError.storage("В проектах обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+        }
+        let missingProject = try rows("""
+        SELECT 1 AS found FROM tasks
+        LEFT JOIN projects ON projects.name=tasks.project
+        WHERE projects.id IS NULL LIMIT 1
+        """)
+        guard missingProject.isEmpty else {
+            throw PlannerError.storage("Для задачи не найдена запись проекта. Исходный файл не изменён.")
+        }
+        let invalid = try rows("""
+        SELECT 1 AS found FROM project_materials
+        WHERE typeof(bookmark_data)!='blob' OR length(bookmark_data) NOT BETWEEN 1 AND 4194304
+           OR typeof(byte_size)!='integer' OR byte_size<0
+           OR typeof(display_name)!='text' OR display_name='' OR length(display_name)>255
+           OR display_name!=trim(display_name) OR instr(display_name,char(0))>0
+           OR typeof(content_type)!='text' OR length(content_type)>255
+           OR content_type!=trim(content_type) OR instr(content_type,char(0))>0
+           OR typeof(last_known_path)!='text' OR last_known_path='' OR length(last_known_path)>4096
+           OR instr(last_known_path,char(0))>0
+           OR typeof(file_identity)!='text' OR file_identity='' OR length(file_identity)>1024
+           OR file_identity!=trim(file_identity) OR instr(file_identity,char(0))>0
+           OR typeof(position)!='integer' OR position<0
+           OR typeof(created_at)!='text' OR typeof(updated_at)!='text'
+        LIMIT 1
+        """)
+        guard invalid.isEmpty else {
+            throw PlannerError.storage("В материалах проекта обнаружены повреждённые данные. Исходный файл не изменён.")
+        }
+        for row in try rows("""
+        SELECT display_name,content_type,byte_size,bookmark_data,last_known_path,file_identity
+        FROM project_materials
+        """) {
+            guard let displayName = row["display_name"] as? String,
+                  let contentType = row["content_type"] as? String,
+                  let byteSize = row["byte_size"] as? Int64,
+                  let bookmark = row["bookmark_data"] as? Data,
+                  let path = row["last_known_path"] as? String,
+                  let identity = row["file_identity"] as? String else {
+                throw PlannerError.storage("В материалах проекта обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+            let rawInput = ProjectMaterialInput(
+                display_name:displayName,content_type:contentType,byte_size:byteSize,
+                bookmark_data:bookmark,last_known_path:path,file_identity:identity
+            )
+            do {
+                guard try rawInput.validated() == rawInput else {
+                    throw PlannerError.storage("Материал проекта не является каноническим.")
+                }
+            } catch {
+                throw PlannerError.storage("В материалах проекта обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+        }
+        var currentProject:Int64?
+        var expectedPosition:Int64 = 0
+        for row in try rows("SELECT project_id,position FROM project_materials ORDER BY project_id,position,id") {
+            guard let projectID = row["project_id"] as? Int64,
+                  let position = row["position"] as? Int64 else {
+                throw PlannerError.storage("Повреждён порядок материалов проекта. Исходный файл не изменён.")
+            }
+            if currentProject != projectID { currentProject = projectID; expectedPosition = 0 }
+            guard position == expectedPosition else {
+                throw PlannerError.storage("Порядок материалов проекта содержит пропуск. Исходный файл не изменён.")
+            }
+            expectedPosition += 1
+        }
+    }
+    func validateProjectDetailsData(version:Int64) throws {
+        guard version >= 10 else { return }
+        let invalid = try rows("""
+        SELECT 1 AS found FROM project_details
+        WHERE typeof(project_id)!='integer'
+           OR typeof(goal)!='text' OR length(goal)>1600 OR goal!=trim(goal) OR instr(goal,char(0))>0
+           OR typeof(definition_of_done)!='text' OR length(definition_of_done)>2000
+           OR definition_of_done!=trim(definition_of_done) OR instr(definition_of_done,char(0))>0
+           OR typeof(state)!='text' OR state NOT IN ('planned','active','paused','completed')
+           OR typeof(planned_start_date)!='text' OR typeof(planned_end_date)!='text'
+           OR typeof(accent)!='text'
+           OR accent NOT IN ('automatic','blue','purple','teal','green','orange','indigo','red')
+           OR typeof(owner)!='text' OR length(owner)>120 OR owner!=trim(owner) OR instr(owner,char(0))>0
+           OR typeof(created_at)!='text' OR typeof(updated_at)!='text'
+        LIMIT 1
+        """)
+        guard invalid.isEmpty else {
+            throw PlannerError.storage("В настройках проектов обнаружены повреждённые данные. Исходный файл не изменён.")
+        }
+        for row in try rows("""
+        SELECT projects.name,details.goal,details.definition_of_done,details.state,
+               details.planned_start_date,details.planned_end_date,details.accent,details.owner
+        FROM project_details details JOIN projects ON projects.id=details.project_id
+        """) {
+            guard let name = row["name"] as? String,let goal = row["goal"] as? String,
+                  let definition = row["definition_of_done"] as? String,
+                  let rawState = row["state"] as? String,let state = ProjectState(rawValue:rawState),
+                  let start = row["planned_start_date"] as? String,
+                  let end = row["planned_end_date"] as? String,
+                  let rawAccent = row["accent"] as? String,let accent = ProjectAccent(rawValue:rawAccent),
+                  let owner = row["owner"] as? String else {
+                throw PlannerError.storage("В настройках проектов обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+            let raw = ProjectInput(
+                name:name,goal:goal,definition_of_done:definition,state:state,
+                planned_start_date:start,planned_end_date:end,accent:accent,owner:owner
+            )
+            do {
+                guard try raw.validated() == raw else {
+                    throw PlannerError.storage("Настройки проекта не являются каноническими.")
+                }
+            } catch {
+                throw PlannerError.storage("В настройках проектов обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+        }
+    }
+    func hierarchyDependencies(version:Int64) throws -> [LegacyHierarchyDependency] {
+        guard version >= 5 else { return [] }
+        return try rows("""
+        WITH RECURSIVE lineage(ancestor_id,descendant_id) AS (
+          SELECT parent_task_id,child_task_id FROM task_hierarchy
+          UNION
+          SELECT lineage.ancestor_id,hierarchy.child_task_id
+          FROM lineage
+          JOIN task_hierarchy hierarchy ON hierarchy.parent_task_id=lineage.descendant_id
+        )
+        SELECT DISTINCT dependency.task_id,dependency.predecessor_task_id
+        FROM task_dependencies dependency
+        JOIN lineage
+          ON (dependency.task_id=lineage.ancestor_id
+              AND dependency.predecessor_task_id=lineage.descendant_id)
+          OR (dependency.predecessor_task_id=lineage.ancestor_id
+              AND dependency.task_id=lineage.descendant_id)
+        ORDER BY dependency.task_id,dependency.predecessor_task_id
+        """).map { row in
+            guard let taskID = row["task_id"] as? Int64,
+                  let predecessorID = row["predecessor_task_id"] as? Int64 else {
+                throw PlannerError.storage("Не удалось прочитать конфликтующую зависимость задач. Исходный файл не изменён.")
+            }
+            return LegacyHierarchyDependency(taskID:taskID,predecessorID:predecessorID)
+        }
+    }
+    private func invalidatePlansForDependencyRepair(taskIDs:Set<Int64>) throws {
+        guard !taskIDs.isEmpty else { return }
+        let projects:Set<String> = Set(try rows("SELECT id,project FROM tasks").compactMap { row in
+            guard let id = row["id"] as? Int64,taskIDs.contains(id) else { return nil }
+            return row["project"] as? String
+        })
+        let decoder = JSONDecoder()
+        var affectedDays:[String] = []
+        for row in try rows("SELECT day,plan_json FROM plans ORDER BY day") {
+            guard let day = row["day"] as? String,let raw = row["plan_json"] as? String,
+                  let plan = try? decoder.decode(DayPlan.self,from:Data(raw.utf8)) else {
+                // Plans are a rebuildable cache. A malformed cache entry must not
+                // prevent a safe repair of the primary task data.
+                if let day = row["day"] as? String { affectedDays.append(day) }
+                continue
+            }
+            let containsTask = plan.blocks.contains {
+                $0.task_id.map(taskIDs.contains) == true
+            } || plan.remaining.contains { taskIDs.contains($0.task_id) }
+            if containsTask || plan.project.isEmpty || projects.contains(plan.project) {
+                affectedDays.append(day)
+            }
+        }
+        for day in affectedDays { try run("DELETE FROM plans WHERE day=?",[.text(day)]) }
+    }
+    func repairHierarchyDependencies(_ dependencies:[LegacyHierarchyDependency]) throws {
+        guard !dependencies.isEmpty else { return }
+        let stamp = PlannerClock.now()
+        for dependency in dependencies {
+            try run("""
+            DELETE FROM task_dependencies WHERE task_id=? AND predecessor_task_id=?
+            """,[.int(dependency.taskID),.int(dependency.predecessorID)])
+            let details = "{\"predecessor_task_id\":\(dependency.predecessorID),\"reason\":\"hierarchy_overlap\"}"
+            try run("INSERT INTO events(task_id,kind,details,created_at) VALUES(?,?,?,?)",[
+                .int(dependency.taskID),.text("dependency_repair"),.text(details),.text(stamp)
+            ])
+        }
+        try invalidatePlansForDependencyRepair(taskIDs:Set(dependencies.map(\.taskID)))
+    }
+    func validateProjectPlanningData(version:Int64,
+                                     allowingHierarchyDependencyRepair:Bool = false) throws {
+        guard version >= 5 else { return }
+        let invalidStage = try rows("""
+        SELECT 1 AS found FROM project_stages
+        WHERE typeof(project_id)!='integer'
+           OR typeof(name)!='text' OR name='' OR length(name)>60
+           OR name!=trim(name) OR instr(name,char(0))>0
+           OR typeof(position)!='integer' OR position<0
+           OR typeof(created_at)!='text' OR typeof(updated_at)!='text'
+        LIMIT 1
+        """)
+        guard invalidStage.isEmpty else {
+            throw PlannerError.storage("В этапах проекта обнаружены повреждённые данные. Исходный файл не изменён.")
+        }
+        var currentProject:Int64?
+        var expectedPosition:Int64 = 0
+        for row in try rows("SELECT project_id,name,position FROM project_stages ORDER BY project_id,position,id") {
+            guard let projectID = row["project_id"] as? Int64,
+                  let rawName = row["name"] as? String,
+                  let position = row["position"] as? Int64 else {
+                throw PlannerError.storage("Повреждён порядок этапов проекта. Исходный файл не изменён.")
+            }
+            do {
+                let canonical = try Validation.text(rawName,name:"Этап",limit:60,required:true)
+                guard canonical == rawName else { throw PlannerError.storage("Неканоническое имя этапа.") }
+            } catch {
+                throw PlannerError.storage("В этапах проекта обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+            if currentProject != projectID { currentProject = projectID; expectedPosition = 0 }
+            guard position == expectedPosition else {
+                throw PlannerError.storage("Порядок этапов проекта содержит пропуск. Исходный файл не изменён.")
+            }
+            expectedPosition += 1
+        }
+
+        let invalidPlanning = try rows("""
+        SELECT 1 AS found FROM task_planning
+        WHERE typeof(task_id)!='integer'
+           OR (stage_id IS NOT NULL AND typeof(stage_id)!='integer')
+           OR typeof(start_date)!='text'
+           OR typeof(manual_block_reason)!='text' OR length(manual_block_reason)>600
+           OR manual_block_reason!=trim(manual_block_reason)
+           OR instr(manual_block_reason,char(0))>0
+           OR typeof(created_at)!='text' OR typeof(updated_at)!='text'
+        LIMIT 1
+        """)
+        guard invalidPlanning.isEmpty else {
+            throw PlannerError.storage("В планировании задач обнаружены повреждённые данные. Исходный файл не изменён.")
+        }
+        let crossProjectStage = try rows("""
+        SELECT 1 AS found
+        FROM task_planning planning
+        JOIN tasks task ON task.id=planning.task_id
+        JOIN project_stages stage ON stage.id=planning.stage_id
+        JOIN projects project ON project.id=stage.project_id
+        WHERE task.project<>project.name LIMIT 1
+        """)
+        guard crossProjectStage.isEmpty else {
+            throw PlannerError.storage("Задача назначена этапу другого проекта. Исходный файл не изменён.")
+        }
+        for row in try rows("SELECT due_date FROM tasks") {
+            guard let due = row["due_date"] as? String else {
+                throw PlannerError.storage("Повреждена дата окончания задачи. Исходный файл не изменён.")
+            }
+            do {
+                guard try Validation.day(due,optional:true) == due else {
+                    throw PlannerError.storage("Неканоническая дата окончания.")
+                }
+            } catch {
+                throw PlannerError.storage("Повреждена дата окончания задачи. Исходный файл не изменён.")
+            }
+        }
+        for row in try rows("""
+        SELECT planning.start_date,planning.manual_block_reason,tasks.due_date
+        FROM task_planning planning JOIN tasks ON tasks.id=planning.task_id
+        """) {
+            guard let start = row["start_date"] as? String,
+                  let due = row["due_date"] as? String,
+                  let reason = row["manual_block_reason"] as? String else {
+                throw PlannerError.storage("Повреждена запись планирования задачи. Исходный файл не изменён.")
+            }
+            do {
+                let canonicalStart = try Validation.day(start,optional:true)
+                let canonicalDue = try Validation.day(due,optional:true)
+                let canonicalReason = try Validation.text(reason,name:"Причина блокировки",limit:600)
+                guard canonicalStart == start,canonicalDue == due,canonicalReason == reason,
+                      start.isEmpty || (!due.isEmpty && start <= due) else {
+                    throw PlannerError.storage("Неканоническая запись планирования.")
+                }
+            } catch {
+                throw PlannerError.storage("В планировании задач обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+        }
+
+        let invalidDependency = try rows("""
+        SELECT 1 AS found FROM task_dependencies
+        WHERE typeof(task_id)!='integer' OR typeof(predecessor_task_id)!='integer'
+           OR task_id=predecessor_task_id OR typeof(created_at)!='text'
+        LIMIT 1
+        """)
+        guard invalidDependency.isEmpty else {
+            throw PlannerError.storage("В зависимостях задач обнаружены повреждённые данные. Исходный файл не изменён.")
+        }
+        let crossProjectDependency = try rows("""
+        SELECT 1 AS found
+        FROM task_dependencies dependency
+        JOIN tasks task ON task.id=dependency.task_id
+        JOIN tasks predecessor ON predecessor.id=dependency.predecessor_task_id
+        WHERE task.project<>predecessor.project LIMIT 1
+        """)
+        guard crossProjectDependency.isEmpty else {
+            throw PlannerError.storage("Зависимые задачи находятся в разных проектах. Исходный файл не изменён.")
+        }
+        let hierarchyDependencies = try hierarchyDependencies(version:version)
+        let cycleSource = allowingHierarchyDependencyRepair ? """
+        SELECT dependency.task_id,dependency.predecessor_task_id
+        FROM task_dependencies dependency
+        WHERE NOT EXISTS (
+          SELECT 1 FROM (
+            WITH RECURSIVE lineage(ancestor_id,descendant_id) AS (
+              SELECT parent_task_id,child_task_id FROM task_hierarchy
+              UNION
+              SELECT lineage.ancestor_id,hierarchy.child_task_id
+              FROM lineage
+              JOIN task_hierarchy hierarchy
+                ON hierarchy.parent_task_id=lineage.descendant_id
+            )
+            SELECT ancestor_id,descendant_id FROM lineage
+          ) lineage
+          WHERE (dependency.task_id=lineage.ancestor_id
+                 AND dependency.predecessor_task_id=lineage.descendant_id)
+             OR (dependency.predecessor_task_id=lineage.ancestor_id
+                 AND dependency.task_id=lineage.descendant_id)
+        )
+        """ : "SELECT task_id,predecessor_task_id FROM task_dependencies"
+        let cycle = try rows("""
+        WITH RECURSIVE valid_dependencies(task_id,predecessor_task_id) AS (
+          \(cycleSource)
+        ),
+        predecessors(origin,current) AS (
+          SELECT task_id,predecessor_task_id FROM valid_dependencies
+          UNION
+          SELECT predecessors.origin,dependency.predecessor_task_id
+          FROM predecessors
+          JOIN valid_dependencies dependency ON dependency.task_id=predecessors.current
+        )
+        SELECT 1 AS found FROM predecessors WHERE origin=current LIMIT 1
+        """)
+        guard cycle.isEmpty else {
+            throw PlannerError.storage("В зависимостях задач обнаружен цикл. Исходный файл не изменён.")
+        }
+        guard allowingHierarchyDependencyRepair || hierarchyDependencies.isEmpty else {
+            throw PlannerError.storage("Зависимость связывает родительскую задачу с её подзадачей. Исходный файл не изменён.")
+        }
+        if version >= 7 { try validateProjectControlsData() }
+    }
+    private func validateProjectControlsData() throws {
+        let invalidControls = try rows("""
+        SELECT 1 AS found FROM project_stage_controls
+        WHERE typeof(stage_id)!='integer'
+           OR typeof(state)!='text'
+           OR state NOT IN ('automatic','planned','active','paused','completed','skipped')
+           OR typeof(planned_start_date)!='text' OR typeof(planned_end_date)!='text'
+           OR typeof(accent)!='text'
+           OR accent NOT IN ('automatic','blue','purple','teal','green','orange','indigo','red')
+           OR typeof(wip_limit)!='integer' OR wip_limit NOT BETWEEN 0 AND 99
+           OR typeof(owner)!='text' OR length(owner)>120
+           OR owner!=trim(owner) OR instr(owner,char(0))>0
+           OR typeof(created_at)!='text' OR typeof(updated_at)!='text'
+        LIMIT 1
+        """)
+        guard invalidControls.isEmpty else {
+            throw PlannerError.storage("В настройках этапов обнаружены повреждённые управляющие поля. Исходный файл не изменён.")
+        }
+        for row in try rows("""
+        SELECT stages.name,COALESCE(details.goal,'') AS goal,
+               COALESCE(details.definition_of_done,'') AS definition_of_done,
+               controls.state,controls.planned_start_date,controls.planned_end_date,
+               controls.accent,controls.wip_limit,controls.owner
+        FROM project_stage_controls controls
+        JOIN project_stages stages ON stages.id=controls.stage_id
+        LEFT JOIN project_stage_details details ON details.stage_id=stages.id
+        """) {
+            guard let name = row["name"] as? String,let goal = row["goal"] as? String,
+                  let definition = row["definition_of_done"] as? String,
+                  let rawState = row["state"] as? String,
+                  let state = ProjectStageState(rawValue:rawState),
+                  let start = row["planned_start_date"] as? String,
+                  let end = row["planned_end_date"] as? String,
+                  let rawAccent = row["accent"] as? String,
+                  let accent = ProjectStageAccent(rawValue:rawAccent),
+                  let wip = row["wip_limit"] as? Int64,
+                  let owner = row["owner"] as? String else {
+                throw PlannerError.storage("В настройках этапов обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+            let raw = ProjectStageInput(
+                name:name,goal:goal,definition_of_done:definition,state:state,
+                planned_start_date:start,planned_end_date:end,accent:accent,wip_limit:Int(wip),
+                owner:owner
+            )
+            do {
+                guard try raw.validated() == raw else {
+                    throw PlannerError.storage("Управляющие поля этапа не являются каноническими.")
+                }
+            } catch {
+                throw PlannerError.storage("В настройках этапов обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+        }
+        let invalidPlanningDetails = try rows("""
+        SELECT 1 AS found FROM task_planning_details
+        WHERE typeof(task_id)!='integer'
+           OR typeof(kind)!='text'
+           OR kind NOT IN ('task','feature','bug','research','technical_debt','documentation','testing')
+           OR typeof(state)!='text'
+           OR state NOT IN ('automatic','backlog','ready','in_progress','review','testing','paused')
+           OR typeof(assignee)!='text' OR length(assignee)>120
+           OR assignee!=trim(assignee) OR instr(assignee,char(0))>0
+           OR typeof(story_points)!='integer' OR story_points NOT BETWEEN 0 AND 100
+           OR typeof(labels_json)!='text' OR length(labels_json)>4096
+           OR typeof(description)!='text' OR length(description)>5000
+           OR description!=trim(description) OR instr(description,char(0))>0
+           OR typeof(schedule_mode)!='text'
+           OR schedule_mode NOT IN ('automatic','task','milestone')
+           OR typeof(created_at)!='text' OR typeof(updated_at)!='text'
+        LIMIT 1
+        """)
+        guard invalidPlanningDetails.isEmpty else {
+            throw PlannerError.storage("В дополнительных настройках задач обнаружены повреждённые данные. Исходный файл не изменён.")
+        }
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+        for row in try rows("""
+        SELECT kind,state,assignee,story_points,labels_json,description,schedule_mode
+        FROM task_planning_details ORDER BY task_id
+        """) {
+            guard let rawKind = row["kind"] as? String,
+                  let kind = ProjectWorkItemKind(rawValue:rawKind),
+                  let rawState = row["state"] as? String,
+                  let state = ProjectWorkflowState(rawValue:rawState),
+                  let assignee = row["assignee"] as? String,
+                  let points = row["story_points"] as? Int64,
+                  let labelsJSON = row["labels_json"] as? String,
+                  let description = row["description"] as? String,
+                  let rawScheduleMode = row["schedule_mode"] as? String,
+                  let scheduleMode = ProjectScheduleMode(rawValue:rawScheduleMode) else {
+                throw PlannerError.storage("В дополнительных настройках задач обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+            do {
+                let labels = try decoder.decode([String].self,from:Data(labelsJSON.utf8))
+                let raw = TaskPlanningDetailsInput(
+                    kind:kind,state:state,assignee:assignee,story_points:Int(points),labels:labels,
+                    description:description,schedule_mode:scheduleMode
+                )
+                guard try raw.validated() == raw,
+                      String(decoding:try encoder.encode(labels),as:UTF8.self) == labelsJSON else {
+                    throw PlannerError.storage("Дополнительные настройки задачи не являются каноническими.")
+                }
+            } catch {
+                throw PlannerError.storage("В дополнительных настройках задач обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+        }
+    }
+    func validateProjectKnowledgeData(version:Int64) throws {
+        guard version >= 6 else { return }
+        let invalidDetails = try rows("""
+        SELECT 1 AS found FROM project_stage_details
+        WHERE typeof(stage_id)!='integer'
+           OR typeof(goal)!='text' OR length(goal)>1200 OR goal!=trim(goal) OR instr(goal,char(0))>0
+           OR typeof(definition_of_done)!='text' OR length(definition_of_done)>2000
+           OR definition_of_done!=trim(definition_of_done) OR instr(definition_of_done,char(0))>0
+           OR typeof(created_at)!='text' OR typeof(updated_at)!='text'
+        LIMIT 1
+        """)
+        guard invalidDetails.isEmpty else {
+            throw PlannerError.storage("В настройках этапов обнаружены повреждённые данные. Исходный файл не изменён.")
+        }
+        for row in try rows("""
+        SELECT stages.name,details.goal,details.definition_of_done
+        FROM project_stage_details details
+        JOIN project_stages stages ON stages.id=details.stage_id
+        """) {
+            guard let name = row["name"] as? String,let goal = row["goal"] as? String,
+                  let definition = row["definition_of_done"] as? String else {
+                throw PlannerError.storage("В настройках этапов обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+            let raw = ProjectStageInput(name:name,goal:goal,definition_of_done:definition)
+            do {
+                guard try raw.validated() == raw else {
+                    throw PlannerError.storage("Настройки этапа не являются каноническими.")
+                }
+            } catch {
+                throw PlannerError.storage("В настройках этапов обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+        }
+
+        let invalidNote = try rows("""
+        SELECT 1 AS found FROM project_notes
+        WHERE typeof(project_id)!='integer'
+           OR (stage_id IS NOT NULL AND typeof(stage_id)!='integer')
+           OR typeof(title)!='text' OR title='' OR length(title)>160
+           OR title!=trim(title) OR instr(title,char(0))>0
+           OR typeof(body)!='text' OR length(body)>20000
+           OR body!=trim(body) OR instr(body,char(0))>0
+           OR typeof(kind)!='text' OR kind NOT IN ('general','requirement','decision','risk','meeting')
+           OR typeof(is_pinned)!='integer' OR is_pinned NOT IN (0,1)
+           OR typeof(position)!='integer' OR position<0
+           OR typeof(created_at)!='text' OR typeof(updated_at)!='text'
+        LIMIT 1
+        """)
+        guard invalidNote.isEmpty else {
+            throw PlannerError.storage("В заметках проекта обнаружены повреждённые данные. Исходный файл не изменён.")
+        }
+        if version >= 8 {
+            let invalidExtendedDetails = try rows("""
+            SELECT 1 AS found FROM project_note_details
+            WHERE typeof(note_id)!='integer'
+               OR typeof(status)!='text' OR status NOT IN ('draft','active','resolved','archived')
+               OR typeof(owner)!='text' OR length(owner)>120 OR owner!=trim(owner) OR instr(owner,char(0))>0
+               OR typeof(tags_json)!='text' OR length(tags_json)>65536
+               OR typeof(target_date)!='text' OR length(target_date)>10 OR instr(target_date,char(0))>0
+               OR typeof(risk_impact)!='text'
+               OR risk_impact NOT IN ('unspecified','low','medium','high','critical')
+               OR typeof(risk_probability)!='text'
+               OR risk_probability NOT IN ('unspecified','low','medium','high','critical')
+               OR typeof(mitigation)!='text' OR length(mitigation)>4000
+               OR mitigation!=trim(mitigation) OR instr(mitigation,char(0))>0
+               OR typeof(decision_rationale)!='text' OR length(decision_rationale)>4000
+               OR decision_rationale!=trim(decision_rationale) OR instr(decision_rationale,char(0))>0
+               OR typeof(decision_date)!='text' OR length(decision_date)>10 OR instr(decision_date,char(0))>0
+               OR typeof(occurred_date)!='text' OR length(occurred_date)>10 OR instr(occurred_date,char(0))>0
+               OR typeof(participants_json)!='text' OR length(participants_json)>65536
+               OR typeof(action_items_json)!='text' OR length(action_items_json)>65536
+               OR typeof(created_at)!='text' OR typeof(updated_at)!='text'
+            LIMIT 1
+            """)
+            guard invalidExtendedDetails.isEmpty else {
+                throw PlannerError.storage("В настройках заметок проекта обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+        }
+        if version >= 9 {
+            let invalidArchiveState = try rows("""
+            SELECT 1 AS found
+            FROM project_note_archive_states archive
+            LEFT JOIN project_note_details details ON details.note_id=archive.note_id
+            WHERE typeof(archive.note_id)!='integer'
+               OR typeof(archive.previous_status)!='text'
+               OR archive.previous_status NOT IN ('draft','active','resolved')
+               OR typeof(archive.archived_at)!='text' OR archive.archived_at=''
+               OR COALESCE(details.status,'active')!='archived'
+            LIMIT 1
+            """)
+            guard invalidArchiveState.isEmpty else {
+                throw PlannerError.storage(
+                    "В истории архива заметок обнаружены повреждённые данные. Исходный файл не изменён."
+                )
+            }
+        }
+        let crossProjectStage = try rows("""
+        SELECT 1 AS found
+        FROM project_notes notes JOIN project_stages stages ON stages.id=notes.stage_id
+        WHERE notes.project_id<>stages.project_id LIMIT 1
+        """)
+        guard crossProjectStage.isEmpty else {
+            throw PlannerError.storage("Заметка связана с этапом другого проекта. Исходный файл не изменён.")
+        }
+        let noteRowsSQL:String
+        if version >= 8 {
+            noteRowsSQL = """
+            SELECT notes.project_id,notes.title,notes.body,notes.kind,notes.stage_id,
+                   notes.is_pinned,notes.position,
+                   COALESCE(details.status,'active') AS note_status,
+                   COALESCE(details.owner,'') AS note_owner,
+                   COALESCE(details.tags_json,'[]') AS note_tags_json,
+                   COALESCE(details.target_date,'') AS note_target_date,
+                   COALESCE(details.risk_impact,'unspecified') AS note_risk_impact,
+                   COALESCE(details.risk_probability,'unspecified') AS note_risk_probability,
+                   COALESCE(details.mitigation,'') AS note_mitigation,
+                   COALESCE(details.decision_rationale,'') AS note_decision_rationale,
+                   COALESCE(details.decision_date,'') AS note_decision_date,
+                   COALESCE(details.occurred_date,'') AS note_occurred_date,
+                   COALESCE(details.participants_json,'[]') AS note_participants_json,
+                   COALESCE(details.action_items_json,'[]') AS note_action_items_json
+            FROM project_notes notes
+            LEFT JOIN project_note_details details ON details.note_id=notes.id
+            ORDER BY notes.project_id,notes.position,notes.id
+            """
+        } else {
+            noteRowsSQL = """
+            SELECT project_id,title,body,kind,stage_id,is_pinned,position,
+                   'active' AS note_status,'' AS note_owner,'[]' AS note_tags_json,
+                   '' AS note_target_date,'unspecified' AS note_risk_impact,
+                   'unspecified' AS note_risk_probability,'' AS note_mitigation,
+                   '' AS note_decision_rationale,'' AS note_decision_date,
+                   '' AS note_occurred_date,'[]' AS note_participants_json,
+                   '[]' AS note_action_items_json
+            FROM project_notes ORDER BY project_id,position,id
+            """
+        }
+        var currentProject:Int64?
+        var expectedPosition:Int64 = 0
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+        for row in try rows(noteRowsSQL) {
+            guard let projectID = row["project_id"] as? Int64,
+                  let title = row["title"] as? String,let body = row["body"] as? String,
+                  let rawKind = row["kind"] as? String,let kind = ProjectNoteKind(rawValue:rawKind),
+                  let pinned = row["is_pinned"] as? Int64,let position = row["position"] as? Int64,
+                  let rawStatus = row["note_status"] as? String,
+                  let status = ProjectNoteStatus(rawValue:rawStatus),
+                  let owner = row["note_owner"] as? String,
+                  let tagsJSON = row["note_tags_json"] as? String,
+                  let targetDate = row["note_target_date"] as? String,
+                  let rawImpact = row["note_risk_impact"] as? String,
+                  let impact = ProjectRiskLevel(rawValue:rawImpact),
+                  let rawProbability = row["note_risk_probability"] as? String,
+                  let probability = ProjectRiskLevel(rawValue:rawProbability),
+                  let mitigation = row["note_mitigation"] as? String,
+                  let rationale = row["note_decision_rationale"] as? String,
+                  let decisionDate = row["note_decision_date"] as? String,
+                  let occurredDate = row["note_occurred_date"] as? String,
+                  let participantsJSON = row["note_participants_json"] as? String,
+                  let actionsJSON = row["note_action_items_json"] as? String else {
+                throw PlannerError.storage("В заметках проекта обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+            let stageID:Int64?
+            if row["stage_id"] is NSNull { stageID = nil }
+            else if let value = row["stage_id"] as? Int64 { stageID = value }
+            else {
+                throw PlannerError.storage("В заметках проекта обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+            do {
+                let tags = try decoder.decode([String].self,from:Data(tagsJSON.utf8))
+                let participants = try decoder.decode([String].self,from:Data(participantsJSON.utf8))
+                let actions = try decoder.decode([String].self,from:Data(actionsJSON.utf8))
+                let raw = ProjectNoteInput(
+                    title:title,body:body,kind:kind,stage_id:stageID,is_pinned:pinned == 1,
+                    status:status,owner:owner,tags:tags,target_date:targetDate,
+                    risk_impact:impact,risk_probability:probability,mitigation:mitigation,
+                    decision_rationale:rationale,decision_date:decisionDate,
+                    occurred_date:occurredDate,participants:participants,action_items:actions
+                )
+                guard try raw.validated() == raw,
+                      String(decoding:try encoder.encode(tags),as:UTF8.self) == tagsJSON,
+                      String(decoding:try encoder.encode(participants),as:UTF8.self) == participantsJSON,
+                      String(decoding:try encoder.encode(actions),as:UTF8.self) == actionsJSON else {
+                    throw PlannerError.storage("Заметка проекта не является канонической.")
+                }
+            } catch {
+                throw PlannerError.storage("В заметках проекта обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+            if currentProject != projectID { currentProject = projectID; expectedPosition = 0 }
+            guard position == expectedPosition else {
+                throw PlannerError.storage("Порядок заметок проекта содержит пропуск. Исходный файл не изменён.")
+            }
+            expectedPosition += 1
+        }
+    }
     private func migrateV0toV1() throws {
         try exec("""
         CREATE TABLE IF NOT EXISTS tasks (
@@ -772,6 +2023,192 @@ private final class SQLiteConnection {
         PRAGMA application_id=1095781454;
         """)
     }
+    private func configureV3() throws {
+        try exec("""
+        CREATE TABLE IF NOT EXISTS task_hierarchy (
+          child_task_id INTEGER PRIMARY KEY,
+          parent_task_id INTEGER NOT NULL,
+          position INTEGER NOT NULL CHECK(position >= 0),
+          FOREIGN KEY(child_task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+          FOREIGN KEY(parent_task_id) REFERENCES tasks(id) ON DELETE RESTRICT,
+          CHECK(child_task_id <> parent_task_id),
+          UNIQUE(parent_task_id, position)
+        );
+        """)
+    }
+    private func configureV4() throws {
+        try exec("""
+        CREATE TABLE IF NOT EXISTS projects (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL UNIQUE,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT OR IGNORE INTO projects(name,created_at,updated_at)
+          SELECT project,MIN(created_at),MAX(updated_at)
+          FROM tasks GROUP BY project ORDER BY project;
+        CREATE TABLE IF NOT EXISTS project_materials (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_id INTEGER NOT NULL,
+          display_name TEXT NOT NULL,
+          content_type TEXT NOT NULL DEFAULT '',
+          byte_size INTEGER NOT NULL CHECK(byte_size >= 0),
+          bookmark_data BLOB NOT NULL CHECK(typeof(bookmark_data) = 'blob' AND length(bookmark_data) BETWEEN 1 AND 4194304),
+          last_known_path TEXT NOT NULL,
+          file_identity TEXT NOT NULL,
+          position INTEGER NOT NULL CHECK(position >= 0),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+          UNIQUE(project_id, position),
+          UNIQUE(project_id, file_identity)
+        );
+        """)
+    }
+    private func configureV5() throws {
+        try exec("""
+        CREATE TABLE IF NOT EXISTS project_stages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_id INTEGER NOT NULL,
+          name TEXT NOT NULL,
+          position INTEGER NOT NULL CHECK(position >= 0),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+          UNIQUE(project_id, position),
+          UNIQUE(project_id, name)
+        );
+        CREATE TABLE IF NOT EXISTS task_planning (
+          task_id INTEGER PRIMARY KEY,
+          stage_id INTEGER,
+          start_date TEXT NOT NULL DEFAULT '',
+          manual_block_reason TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+          FOREIGN KEY(stage_id) REFERENCES project_stages(id) ON DELETE SET NULL
+        );
+        CREATE TABLE IF NOT EXISTS task_dependencies (
+          task_id INTEGER NOT NULL,
+          predecessor_task_id INTEGER NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY(task_id, predecessor_task_id),
+          FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+          FOREIGN KEY(predecessor_task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+          CHECK(task_id <> predecessor_task_id)
+        );
+        """)
+    }
+    private func configureV6() throws {
+        try exec("""
+        CREATE TABLE IF NOT EXISTS project_stage_details (
+          stage_id INTEGER PRIMARY KEY,
+          goal TEXT NOT NULL DEFAULT '',
+          definition_of_done TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(stage_id) REFERENCES project_stages(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS project_notes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_id INTEGER NOT NULL,
+          stage_id INTEGER,
+          title TEXT NOT NULL,
+          body TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK(kind IN ('general','requirement','decision','risk','meeting')),
+          is_pinned INTEGER NOT NULL DEFAULT 0 CHECK(is_pinned IN (0,1)),
+          position INTEGER NOT NULL CHECK(position >= 0),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+          FOREIGN KEY(stage_id) REFERENCES project_stages(id) ON DELETE SET NULL,
+          UNIQUE(project_id, position)
+        );
+        """)
+    }
+    private func configureV7() throws {
+        try exec("""
+        CREATE TABLE IF NOT EXISTS project_stage_controls (
+          stage_id INTEGER PRIMARY KEY,
+          state TEXT NOT NULL DEFAULT 'automatic' CHECK(state IN ('automatic','planned','active','paused','completed','skipped')),
+          planned_start_date TEXT NOT NULL DEFAULT '',
+          planned_end_date TEXT NOT NULL DEFAULT '',
+          accent TEXT NOT NULL DEFAULT 'automatic' CHECK(accent IN ('automatic','blue','purple','teal','green','orange','indigo','red')),
+          wip_limit INTEGER NOT NULL DEFAULT 0 CHECK(wip_limit BETWEEN 0 AND 99),
+          owner TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(stage_id) REFERENCES project_stages(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS task_planning_details (
+          task_id INTEGER PRIMARY KEY,
+          kind TEXT NOT NULL DEFAULT 'task' CHECK(kind IN ('task','feature','bug','research','technical_debt','documentation','testing')),
+          state TEXT NOT NULL DEFAULT 'automatic' CHECK(state IN ('automatic','backlog','ready','in_progress','review','testing','paused')),
+          assignee TEXT NOT NULL DEFAULT '',
+          story_points INTEGER NOT NULL DEFAULT 0 CHECK(story_points BETWEEN 0 AND 100),
+          labels_json TEXT NOT NULL DEFAULT '[]',
+          description TEXT NOT NULL DEFAULT '',
+          schedule_mode TEXT NOT NULL DEFAULT 'automatic' CHECK(schedule_mode IN ('automatic','task','milestone')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+        );
+        """)
+    }
+    private func configureV8() throws {
+        try exec("""
+        CREATE TABLE IF NOT EXISTS project_note_details (
+          note_id INTEGER PRIMARY KEY,
+          status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('draft','active','resolved','archived')),
+          owner TEXT NOT NULL DEFAULT '',
+          tags_json TEXT NOT NULL DEFAULT '[]',
+          target_date TEXT NOT NULL DEFAULT '',
+          risk_impact TEXT NOT NULL DEFAULT 'unspecified' CHECK(risk_impact IN ('unspecified','low','medium','high','critical')),
+          risk_probability TEXT NOT NULL DEFAULT 'unspecified' CHECK(risk_probability IN ('unspecified','low','medium','high','critical')),
+          mitigation TEXT NOT NULL DEFAULT '',
+          decision_rationale TEXT NOT NULL DEFAULT '',
+          decision_date TEXT NOT NULL DEFAULT '',
+          occurred_date TEXT NOT NULL DEFAULT '',
+          participants_json TEXT NOT NULL DEFAULT '[]',
+          action_items_json TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(note_id) REFERENCES project_notes(id) ON DELETE CASCADE
+        );
+        """)
+    }
+    private func configureV9() throws {
+        try exec("""
+        CREATE TABLE IF NOT EXISTS project_note_archive_states (
+          note_id INTEGER PRIMARY KEY,
+          previous_status TEXT NOT NULL CHECK(previous_status IN ('draft','active','resolved')),
+          archived_at TEXT NOT NULL,
+          FOREIGN KEY(note_id) REFERENCES project_notes(id) ON DELETE CASCADE
+        );
+        INSERT OR IGNORE INTO project_note_archive_states(note_id,previous_status,archived_at)
+          SELECT notes.id,CASE WHEN notes.body='' THEN 'draft' ELSE 'active' END,notes.updated_at
+          FROM project_notes notes
+          JOIN project_note_details details ON details.note_id=notes.id
+          WHERE details.status='archived';
+        """)
+    }
+    private func configureV10() throws {
+        try exec("""
+        CREATE TABLE IF NOT EXISTS project_details (
+          project_id INTEGER PRIMARY KEY,
+          goal TEXT NOT NULL DEFAULT '',
+          definition_of_done TEXT NOT NULL DEFAULT '',
+          state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('planned','active','paused','completed')),
+          planned_start_date TEXT NOT NULL DEFAULT '',
+          planned_end_date TEXT NOT NULL DEFAULT '',
+          accent TEXT NOT NULL DEFAULT 'automatic' CHECK(accent IN ('automatic','blue','purple','teal','green','orange','indigo','red')),
+          owner TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        """)
+    }
     func migratePlannerSchema(from initialVersion:Int64, repairDatabaseID:Bool,
                               repairDraftIndex:Bool) throws {
         var version = initialVersion
@@ -786,6 +2223,41 @@ private final class SQLiteConnection {
                                 repairDraftIndex:repairDraftIndex)
                 try exec("PRAGMA user_version=2")
                 version = 2
+                try validatePlannerSchema(version:version)
+            case 2:
+                try configureV2(repairDatabaseID:repairDatabaseID,
+                                repairDraftIndex:repairDraftIndex)
+                try configureV3()
+                try exec("PRAGMA user_version=3")
+                version = 3
+            case 3:
+                try configureV4()
+                try exec("PRAGMA user_version=4")
+                version = 4
+            case 4:
+                try configureV5()
+                try exec("PRAGMA user_version=5")
+                version = 5
+            case 5:
+                try configureV6()
+                try exec("PRAGMA user_version=6")
+                version = 6
+            case 6:
+                try configureV7()
+                try exec("PRAGMA user_version=7")
+                version = 7
+            case 7:
+                try configureV8()
+                try exec("PRAGMA user_version=8")
+                version = 8
+            case 8:
+                try configureV9()
+                try exec("PRAGMA user_version=9")
+                version = 9
+            case 9:
+                try configureV10()
+                try exec("PRAGMA user_version=10")
+                version = 10
             default:
                 throw PlannerError.storage("Неизвестный путь миграции базы. Исходный файл не изменён.")
             }
@@ -793,6 +2265,14 @@ private final class SQLiteConnection {
         if initialVersion == plannerSchemaVersion {
             try configureV2(repairDatabaseID:repairDatabaseID,
                             repairDraftIndex:repairDraftIndex)
+            try configureV3()
+            try configureV4()
+            try configureV5()
+            try configureV6()
+            try configureV7()
+            try configureV8()
+            try configureV9()
+            try configureV10()
         }
         try validatePlannerSchema(version:plannerSchemaVersion)
         try validateDraftMessageIndex()
@@ -800,6 +2280,11 @@ private final class SQLiteConnection {
             throw PlannerError.storage("Не удалось создать корректный идентификатор базы. Исходный файл не изменён.")
         }
         try validateForeignKeys()
+        try validateTaskHierarchyData(version:plannerSchemaVersion)
+        try validateProjectMaterialData(version:plannerSchemaVersion)
+        try validateProjectDetailsData(version:plannerSchemaVersion)
+        try validateProjectPlanningData(version:plannerSchemaVersion)
+        try validateProjectKnowledgeData(version:plannerSchemaVersion)
     }
     func backup(to url: URL) throws {
         let fm = FileManager.default
@@ -841,6 +2326,8 @@ public final class PlannerStore: @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    /// Deterministic concurrency checkpoint used only by @testable tests.
+    var readCheckpointForTesting:(@Sendable (String) -> Void)?
     public static var defaultURL: URL {
         #if os(macOS)
         return FileManager.default.homeDirectoryForCurrentUser
@@ -872,7 +2359,7 @@ public final class PlannerStore: @unchecked Sendable {
 
         var createdBackup:URL?
         var markerNeedsWrite = false
-        let marker = parent.appendingPathComponent(".native-v03-initialized")
+        let marker = parent.appendingPathComponent(".native-v10-initialized")
         try db.transaction {
             try validateSQLiteFileIdentity(fileIdentity,at:url)
             let version = (try db.rows("PRAGMA user_version").first?["user_version"] as? Int64) ?? 0
@@ -892,6 +2379,17 @@ public final class PlannerStore: @unchecked Sendable {
             }
             try db.validatePlannerSchema(version:version)
             try db.validateForeignKeys()
+            try db.validateTaskHierarchyData(version:version)
+            try db.validateProjectMaterialData(version:version)
+            try db.validateProjectDetailsData(version:version)
+            // A legacy build could persist a dependency between a parent and its
+            // own child. All other planning corruption remains a hard failure;
+            // these exact rows are collected for repair only after a backup.
+            try db.validateProjectPlanningData(
+                version:version,allowingHierarchyDependencyRepair:true
+            )
+            let hierarchyDependencies = try db.hierarchyDependencies(version:version)
+            try db.validateProjectKnowledgeData(version:version)
 
             let databaseIDState = try db.databaseIDState()
             let databaseID:String?
@@ -901,7 +2399,7 @@ public final class PlannerStore: @unchecked Sendable {
             let repairDraftIndex = !(try db.draftMessageIndexIsValid())
             let repairApplicationID = (try db.applicationID()) == 0
             let requiresDatabaseWrite = version < plannerSchemaVersion || repairDatabaseID ||
-                repairDraftIndex || repairApplicationID
+                repairDraftIndex || repairApplicationID || !hierarchyDependencies.isEmpty
             let expectedMarker = databaseID.map(nativeMarkerData(databaseID:))
             let markerMatches = expectedMarker.map { (try? Data(contentsOf:marker)) == $0 } ?? false
             markerNeedsWrite = backupBeforeNative && !markerMatches
@@ -923,6 +2421,10 @@ public final class PlannerStore: @unchecked Sendable {
                 createdBackup = backup
             }
             try validateSQLiteFileIdentity(fileIdentity,at:url)
+            // The snapshot above contains the untouched invalid rows. Repair only
+            // the redundant hierarchy/dependency overlap in this same transaction;
+            // tasks, hierarchy and unrelated dependencies remain intact.
+            try db.repairHierarchyDependencies(hierarchyDependencies)
             if requiresDatabaseWrite {
                 try db.migratePlannerSchema(from:version,repairDatabaseID:repairDatabaseID,
                                             repairDraftIndex:repairDraftIndex)
@@ -930,6 +2432,11 @@ public final class PlannerStore: @unchecked Sendable {
                 try db.validatePlannerSchema(version:version)
                 try db.validateDraftMessageIndex()
                 try db.validateForeignKeys()
+                try db.validateTaskHierarchyData(version:version)
+                try db.validateProjectMaterialData(version:version)
+                try db.validateProjectDetailsData(version:version)
+                try db.validateProjectPlanningData(version:version)
+                try db.validateProjectKnowledgeData(version:version)
             }
             try validateSQLiteFileIdentity(fileIdentity,at:url)
             try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:url.path)
@@ -957,26 +2464,1536 @@ public final class PlannerStore: @unchecked Sendable {
     private func validID(_ id:Int64) throws {
         guard id > 0 else { throw PlannerError.invalid("Неверный идентификатор.") }
     }
+    private func decodedProject(_ row:[String:Any]) throws -> PlannerProject {
+        guard let id = row["id"] as? Int64,let name = row["name"] as? String,
+              let goal = row["goal"] as? String,
+              let definition = row["definition_of_done"] as? String,
+              let rawState = row["project_state"] as? String,
+              let state = ProjectState(rawValue:rawState),
+              let plannedStart = row["planned_start_date"] as? String,
+              let plannedEnd = row["planned_end_date"] as? String,
+              let rawAccent = row["project_accent"] as? String,
+              let accent = ProjectAccent(rawValue:rawAccent),
+              let owner = row["project_owner"] as? String,
+              let createdAt = row["created_at"] as? String,let updatedAt = row["updated_at"] as? String else {
+            throw PlannerError.storage("Повреждена запись проекта.")
+        }
+        let raw = ProjectInput(
+            name:name,goal:goal,definition_of_done:definition,state:state,
+            planned_start_date:plannedStart,planned_end_date:plannedEnd,accent:accent,owner:owner
+        )
+        let input:ProjectInput
+        do { input = try raw.validated() }
+        catch { throw PlannerError.storage("Повреждена запись проекта: \(error.localizedDescription)") }
+        guard input == raw else { throw PlannerError.storage("Повреждена запись проекта.") }
+        return PlannerProject(
+            id:id,name:input.name,goal:input.goal,definition_of_done:input.definition_of_done,
+            state:input.state,planned_start_date:input.planned_start_date,
+            planned_end_date:input.planned_end_date,accent:input.accent,owner:input.owner,
+            created_at:createdAt,updated_at:updatedAt
+        )
+    }
+    private func decodedProjectMaterial(_ row:[String:Any]) throws -> ProjectMaterial {
+        guard let id = row["id"] as? Int64,let projectID = row["project_id"] as? Int64,
+              let displayName = row["display_name"] as? String,let contentType = row["content_type"] as? String,
+              let byteSize = row["byte_size"] as? Int64,let bookmark = row["bookmark_data"] as? Data,
+              let path = row["last_known_path"] as? String,let identity = row["file_identity"] as? String,
+              let position = row["position"] as? Int64,let createdAt = row["created_at"] as? String,
+              let updatedAt = row["updated_at"] as? String else {
+            throw PlannerError.storage("Повреждена запись материала проекта.")
+        }
+        let input:ProjectMaterialInput
+        do {
+            input = try ProjectMaterialInput(
+                display_name:displayName,content_type:contentType,byte_size:byteSize,
+                bookmark_data:bookmark,last_known_path:path,file_identity:identity
+            ).validated()
+        } catch {
+            throw PlannerError.storage("Повреждена запись материала проекта: \(error.localizedDescription)")
+        }
+        guard input.display_name == displayName,input.content_type == contentType,
+              input.file_identity == identity else {
+            throw PlannerError.storage("Повреждена запись материала проекта: текстовые поля не являются каноническими.")
+        }
+        guard position >= 0 else { throw PlannerError.storage("Повреждён порядок материалов проекта.") }
+        return ProjectMaterial(id:id,project_id:projectID,input:input,position:position,
+                               created_at:createdAt,updated_at:updatedAt)
+    }
+    private func decodedProjectStage(_ row:[String:Any]) throws -> ProjectStage {
+        guard let id = row["id"] as? Int64,let projectID = row["project_id"] as? Int64,
+              let rawName = row["name"] as? String,let position = row["position"] as? Int64,
+              let createdAt = row["created_at"] as? String,let updatedAt = row["updated_at"] as? String,
+              let rawState = row["control_state"] as? String,
+              let state = ProjectStageState(rawValue:rawState),
+              let plannedStart = row["planned_start_date"] as? String,
+              let plannedEnd = row["planned_end_date"] as? String,
+              let rawAccent = row["accent"] as? String,
+              let accent = ProjectStageAccent(rawValue:rawAccent),
+              let rawWIPLimit = row["wip_limit"] as? Int64,
+              let owner = row["owner"] as? String else {
+            throw PlannerError.storage("Повреждена запись этапа проекта.")
+        }
+        let raw = ProjectStageInput(
+            name:rawName,goal:row["goal"] as? String ?? "",
+            definition_of_done:row["definition_of_done"] as? String ?? "",
+            state:state,planned_start_date:plannedStart,planned_end_date:plannedEnd,
+            accent:accent,wip_limit:Int(rawWIPLimit),owner:owner
+        )
+        let input:ProjectStageInput
+        do { input = try raw.validated() }
+        catch { throw PlannerError.storage("Повреждена запись этапа проекта: \(error.localizedDescription)") }
+        guard input == raw,position >= 0 else {
+            throw PlannerError.storage("Повреждена запись этапа проекта.")
+        }
+        return ProjectStage(id:id,project_id:projectID,name:input.name,position:position,
+                            goal:input.goal,definition_of_done:input.definition_of_done,
+                            state:input.state,planned_start_date:input.planned_start_date,
+                            planned_end_date:input.planned_end_date,accent:input.accent,
+                            wip_limit:input.wip_limit,owner:input.owner,
+                            created_at:createdAt,updated_at:updatedAt)
+    }
+    private func decodedProjectNote(_ row:[String:Any]) throws -> ProjectNote {
+        guard let id = row["id"] as? Int64,let projectID = row["project_id"] as? Int64,
+              let title = row["title"] as? String,let body = row["body"] as? String,
+              let rawKind = row["kind"] as? String,let kind = ProjectNoteKind(rawValue:rawKind),
+              let pinned = row["is_pinned"] as? Int64,let position = row["position"] as? Int64,
+              let createdAt = row["created_at"] as? String,let updatedAt = row["updated_at"] as? String,
+              let rawStatus = row["note_status"] as? String,
+              let status = ProjectNoteStatus(rawValue:rawStatus),
+              let owner = row["note_owner"] as? String,
+              let tagsJSON = row["note_tags_json"] as? String,
+              let targetDate = row["note_target_date"] as? String,
+              let rawImpact = row["note_risk_impact"] as? String,
+              let impact = ProjectRiskLevel(rawValue:rawImpact),
+              let rawProbability = row["note_risk_probability"] as? String,
+              let probability = ProjectRiskLevel(rawValue:rawProbability),
+              let mitigation = row["note_mitigation"] as? String,
+              let rationale = row["note_decision_rationale"] as? String,
+              let decisionDate = row["note_decision_date"] as? String,
+              let occurredDate = row["note_occurred_date"] as? String,
+              let participantsJSON = row["note_participants_json"] as? String,
+              let actionsJSON = row["note_action_items_json"] as? String,
+              pinned == 0 || pinned == 1,position >= 0 else {
+            throw PlannerError.storage("Повреждена запись заметки проекта.")
+        }
+        let stageID:Int64?
+        if row["stage_id"] is NSNull { stageID = nil }
+        else if let value = row["stage_id"] as? Int64 { stageID = value }
+        else { throw PlannerError.storage("Повреждена связь заметки с этапом.") }
+        let input:ProjectNoteInput
+        let raw:ProjectNoteInput
+        do {
+            let tags = try decoder.decode([String].self,from:Data(tagsJSON.utf8))
+            let participants = try decoder.decode([String].self,from:Data(participantsJSON.utf8))
+            let actions = try decoder.decode([String].self,from:Data(actionsJSON.utf8))
+            guard try json(tags) == tagsJSON,try json(participants) == participantsJSON,
+                  try json(actions) == actionsJSON else {
+                throw PlannerError.storage("Списки заметки проекта не являются каноническими.")
+            }
+            raw = ProjectNoteInput(
+                title:title,body:body,kind:kind,stage_id:stageID,is_pinned:pinned == 1,
+                status:status,owner:owner,tags:tags,target_date:targetDate,
+                risk_impact:impact,risk_probability:probability,mitigation:mitigation,
+                decision_rationale:rationale,decision_date:decisionDate,
+                occurred_date:occurredDate,participants:participants,action_items:actions
+            )
+            input = try raw.validated()
+        }
+        catch { throw PlannerError.storage("Повреждена запись заметки проекта: \(error.localizedDescription)") }
+        guard input == raw else { throw PlannerError.storage("Повреждена запись заметки проекта.") }
+        return ProjectNote(id:id,project_id:projectID,input:input,position:position,
+                           created_at:createdAt,updated_at:updatedAt)
+    }
+    private func validatedPlanningValues(startDate:String,dueDate:String,
+                                         manualBlockReason:String) throws -> (String,String,String) {
+        let start = try Validation.day(startDate,optional:true)
+        let due = try Validation.day(dueDate,optional:true)
+        let reason = try Validation.text(
+            manualBlockReason,name:"Причина блокировки",limit:600
+        )
+        guard start.isEmpty || !due.isEmpty else {
+            throw PlannerError.invalid("Для даты начала укажи дату окончания.")
+        }
+        guard start.isEmpty || start <= due else {
+            throw PlannerError.invalid("Дата начала не может быть позже даты окончания.")
+        }
+        return (start,due,reason)
+    }
+    private var projectSelectSQL:String { """
+        SELECT projects.id,projects.name,
+               COALESCE(details.goal,'') AS goal,
+               COALESCE(details.definition_of_done,'') AS definition_of_done,
+               COALESCE(details.state,'active') AS project_state,
+               COALESCE(details.planned_start_date,'') AS planned_start_date,
+               COALESCE(details.planned_end_date,'') AS planned_end_date,
+               COALESCE(details.accent,'automatic') AS project_accent,
+               COALESCE(details.owner,'') AS project_owner,
+               projects.created_at AS created_at,projects.updated_at AS updated_at
+        FROM projects LEFT JOIN project_details details ON details.project_id=projects.id
+        """ }
+    private func projectRow(id:Int64) throws -> [String:Any]? {
+        try db.rows(projectSelectSQL+" WHERE projects.id=?",[.int(id)]).first
+    }
+    private func projectRow(named name:String) throws -> [String:Any]? {
+        try db.rows(projectSelectSQL+" WHERE projects.name=?",[.text(name)]).first
+    }
+    private func caseInsensitiveProjectMatches(_ name:String,
+                                               excluding excludedID:Int64? = nil) throws -> [(id:Int64,name:String)] {
+        try db.rows("SELECT id,name FROM projects ORDER BY id").compactMap { row in
+            guard let id = row["id"] as? Int64,let existing = row["name"] as? String,
+                  id != excludedID,existing.caseInsensitiveCompare(name) == .orderedSame else {
+                return nil
+            }
+            return (id,existing)
+        }
+    }
+    private func ensureProject(named name:String,stamp:String? = nil) throws -> PlannerProject {
+        let name = try Validation.text(name,name:"Проект",limit:60,required:true)
+        if let row = try projectRow(named:name) { return try decodedProject(row) }
+        let matches = try caseInsensitiveProjectMatches(name)
+        if matches.count == 1,let row = try projectRow(id:matches[0].id) {
+            // Task input remains free-form for fast capture. Reuse the sole
+            // case-insensitive match and let the caller persist its canonical
+            // spelling instead of manufacturing a visually duplicate project.
+            return try decodedProject(row)
+        }
+        guard matches.isEmpty else {
+            // Old databases may legitimately contain names which differ only
+            // by case. An exact spelling above is safe; a third spelling is
+            // ambiguous and must not choose one of those legacy projects.
+            throw PlannerError.invalid("Несколько проектов отличаются только регистром. Выбери точное название проекта.")
+        }
+        let stamp = stamp ?? PlannerClock.now()
+        try db.run("INSERT INTO projects(name,created_at,updated_at) VALUES(?,?,?)",
+                   [.text(name),.text(stamp),.text(stamp)])
+        guard let row = try projectRow(id:db.lastID) else {
+            throw PlannerError.storage("Не удалось прочитать созданный проект.")
+        }
+        return try decodedProject(row)
+    }
+    public func projects() throws -> [PlannerProject] {
+        try locked { try db.rows(projectSelectSQL+" ORDER BY projects.name,projects.id").map(decodedProject) }
+    }
+    public func project(named name:String) throws -> PlannerProject? {
+        let name = try Validation.text(name,name:"Проект",limit:60,required:true)
+        return try locked { try projectRow(named:name).map(decodedProject) }
+    }
+    private func projectNameExists(_ name:String,excluding excludedID:Int64? = nil) throws -> Bool {
+        !(try caseInsensitiveProjectMatches(name,excluding:excludedID).isEmpty)
+    }
+    private func writeProjectDetails(projectID:Int64,input:ProjectInput,stamp:String) throws {
+        if input.goal.isEmpty,input.definition_of_done.isEmpty,input.state == .active,
+           input.planned_start_date.isEmpty,input.planned_end_date.isEmpty,
+           input.accent == .automatic,input.owner.isEmpty {
+            try db.run("DELETE FROM project_details WHERE project_id=?",[.int(projectID)])
+        } else {
+            try db.run("""
+            INSERT INTO project_details(
+              project_id,goal,definition_of_done,state,planned_start_date,planned_end_date,
+              accent,owner,created_at,updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(project_id) DO UPDATE SET
+              goal=excluded.goal,definition_of_done=excluded.definition_of_done,
+              state=excluded.state,planned_start_date=excluded.planned_start_date,
+              planned_end_date=excluded.planned_end_date,accent=excluded.accent,
+              owner=excluded.owner,updated_at=excluded.updated_at
+            """,[
+                .int(projectID),.text(input.goal),.text(input.definition_of_done),
+                .text(input.state.rawValue),.text(input.planned_start_date),
+                .text(input.planned_end_date),.text(input.accent.rawValue),.text(input.owner),
+                .text(stamp),.text(stamp)
+            ])
+        }
+    }
+    @discardableResult public func createProject(
+        input proposedInput:ProjectInput,initialStages proposedStages:[ProjectStageInput] = []
+    ) throws -> ProjectPlanning {
+        let input = try proposedInput.validated()
+        guard proposedStages.count <= 50 else {
+            throw PlannerError.invalid("В новом проекте можно создать не более 50 этапов.")
+        }
+        let stages = try proposedStages.map { try $0.validated() }
+        var stageNames:[String] = []
+        for stage in stages {
+            guard !stageNames.contains(where:{ $0.caseInsensitiveCompare(stage.name) == .orderedSame }) else {
+                throw PlannerError.invalid("Названия этапов в шаблоне не должны повторяться.")
+            }
+            stageNames.append(stage.name)
+        }
+        return try locked { try db.transaction {
+            guard !(try projectNameExists(input.name)) else {
+                throw PlannerError.invalid("Проект с таким названием уже существует.")
+            }
+            let stamp = PlannerClock.now()
+            try db.run("INSERT INTO projects(name,created_at,updated_at) VALUES(?,?,?)",[
+                .text(input.name),.text(stamp),.text(stamp)
+            ])
+            let projectID = db.lastID
+            try writeProjectDetails(projectID:projectID,input:input,stamp:stamp)
+            for (position,stage) in stages.enumerated() {
+                try db.run("""
+                INSERT INTO project_stages(project_id,name,position,created_at,updated_at)
+                VALUES(?,?,?,?,?)
+                """,[
+                    .int(projectID),.text(stage.name),.int(Int64(position)),.text(stamp),.text(stamp)
+                ])
+                let stageID = db.lastID
+                try writeProjectStageDetails(stageID:stageID,input:stage,stamp:stamp)
+                try writeProjectStageControls(stageID:stageID,input:stage,stamp:stamp)
+            }
+            return try projectPlanningUnlocked(projectID:projectID)
+        } }
+    }
+    private func updateProjectUnlocked(id:Int64,input:ProjectInput) throws -> ProjectPlanning {
+        guard let row = try projectRow(id:id),let oldName = row["name"] as? String else {
+            throw PlannerError.invalid("Проект не найден.")
+        }
+        let oldProject = try decodedProject(row)
+        guard oldProject.input != input else { return try projectPlanningUnlocked(projectID:id) }
+        if oldName != input.name {
+            guard !(try projectNameExists(input.name,excluding:id)) else {
+                throw PlannerError.invalid("Проект с таким названием уже существует.")
+            }
+        }
+        let taskIDs = Set(try db.rows(
+            "SELECT id FROM tasks WHERE project=? ORDER BY id",[.text(oldName)]
+        ).compactMap { $0["id"] as? Int64 })
+        let stamp = PlannerClock.now()
+        if oldName != input.name {
+            try db.run("UPDATE projects SET name=?,updated_at=? WHERE id=?",[
+                .text(input.name),.text(stamp),.int(id)
+            ])
+            try db.run("UPDATE tasks SET project=?,updated_at=? WHERE project=?",[
+                .text(input.name),.text(stamp),.text(oldName)
+            ])
+        } else {
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",[.text(stamp),.int(id)])
+        }
+        try writeProjectDetails(projectID:id,input:input,stamp:stamp)
+        if oldName != input.name || oldProject.state != input.state {
+            // Preserve plans scoped to unrelated projects. All-project plans,
+            // plans scoped to either spelling, and plans containing one of this
+            // project's tasks embed state which has just become stale.
+            try invalidateProjectPlans(
+                projectNames:Set([oldName,input.name]),taskIDs:taskIDs
+            )
+        }
+        return try projectPlanningUnlocked(projectID:id)
+    }
+    @discardableResult public func updateProject(id:Int64,input proposedInput:ProjectInput) throws -> ProjectPlanning {
+        try validID(id)
+        let input = try proposedInput.validated()
+        return try locked { try db.transaction {
+            try updateProjectUnlocked(id:id,input:input)
+        } }
+    }
+    public func allProjectMaterials() throws -> [ProjectMaterial] {
+        try locked {
+            try db.rows("SELECT * FROM project_materials ORDER BY project_id,position,id")
+                .map(decodedProjectMaterial)
+        }
+    }
+    public func materials(projectID:Int64) throws -> [ProjectMaterial] {
+        try validID(projectID)
+        return try locked {
+            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            return try db.rows(
+                "SELECT * FROM project_materials WHERE project_id=? ORDER BY position,id",[.int(projectID)]
+            ).map(decodedProjectMaterial)
+        }
+    }
+    @discardableResult public func addProjectMaterials(_ inputs:[ProjectMaterialInput],
+                                                        to projectID:Int64) throws -> [ProjectMaterial] {
+        try validID(projectID)
+        guard inputs.count <= 500 else { throw PlannerError.invalid("За один раз можно добавить не более 500 файлов.") }
+        let inputs = try inputs.map { try $0.validated() }
+        return try locked { try db.transaction {
+            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            var nextPosition = (try db.rows(
+                "SELECT COALESCE(MAX(position),-1)+1 AS next_position FROM project_materials WHERE project_id=?",
+                [.int(projectID)]
+            ).first?["next_position"] as? Int64) ?? 0
+            var result:[ProjectMaterial] = []
+            for input in inputs {
+                let stamp = PlannerClock.now()
+                if let existing = try db.rows(
+                    "SELECT id FROM project_materials WHERE project_id=? AND file_identity=?",
+                    [.int(projectID),.text(input.file_identity)]
+                ).first?["id"] as? Int64 {
+                    try db.run("""
+                    UPDATE project_materials
+                    SET display_name=?,content_type=?,byte_size=?,bookmark_data=?,last_known_path=?,updated_at=?
+                    WHERE id=?
+                    """,[.text(input.display_name),.text(input.content_type),.int(input.byte_size),
+                           .blob(input.bookmark_data),.text(input.last_known_path),.text(stamp),.int(existing)])
+                    guard let row = try db.rows("SELECT * FROM project_materials WHERE id=?",[.int(existing)]).first else {
+                        throw PlannerError.storage("Не удалось прочитать обновлённый материал проекта.")
+                    }
+                    result.append(try decodedProjectMaterial(row))
+                } else {
+                    try db.run("""
+                    INSERT INTO project_materials(
+                      project_id,display_name,content_type,byte_size,bookmark_data,last_known_path,
+                      file_identity,position,created_at,updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                    """,[.int(projectID),.text(input.display_name),.text(input.content_type),.int(input.byte_size),
+                           .blob(input.bookmark_data),.text(input.last_known_path),.text(input.file_identity),
+                           .int(nextPosition),.text(stamp),.text(stamp)])
+                    let id = db.lastID
+                    nextPosition += 1
+                    guard let row = try db.rows("SELECT * FROM project_materials WHERE id=?",[.int(id)]).first else {
+                        throw PlannerError.storage("Не удалось прочитать добавленный материал проекта.")
+                    }
+                    result.append(try decodedProjectMaterial(row))
+                }
+            }
+            if !inputs.isEmpty {
+                try db.run("UPDATE projects SET updated_at=? WHERE id=?",
+                           [.text(PlannerClock.now()),.int(projectID)])
+            }
+            return result
+        } }
+    }
+    @discardableResult public func refreshProjectMaterial(id:Int64,input:ProjectMaterialInput) throws -> ProjectMaterial {
+        try validID(id)
+        let input = try input.validated()
+        return try locked { try db.transaction {
+            guard let before = try db.rows("SELECT project_id FROM project_materials WHERE id=?",[.int(id)]).first,
+                  let projectID = before["project_id"] as? Int64 else {
+                throw PlannerError.invalid("Материал проекта не найден.")
+            }
+            let duplicate = try db.rows(
+                "SELECT id FROM project_materials WHERE project_id=? AND file_identity=? AND id<>? LIMIT 1",
+                [.int(projectID),.text(input.file_identity),.int(id)]
+            )
+            guard duplicate.isEmpty else { throw PlannerError.invalid("Этот файл уже добавлен в проект.") }
+            try db.run("""
+            UPDATE project_materials
+            SET display_name=?,content_type=?,byte_size=?,bookmark_data=?,last_known_path=?,file_identity=?,updated_at=?
+            WHERE id=?
+            """,[.text(input.display_name),.text(input.content_type),.int(input.byte_size),
+                   .blob(input.bookmark_data),.text(input.last_known_path),.text(input.file_identity),
+                   .text(PlannerClock.now()),.int(id)])
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",
+                       [.text(PlannerClock.now()),.int(projectID)])
+            guard let row = try db.rows("SELECT * FROM project_materials WHERE id=?",[.int(id)]).first else {
+                throw PlannerError.storage("Не удалось прочитать обновлённый материал проекта.")
+            }
+            return try decodedProjectMaterial(row)
+        } }
+    }
+    public func reorderProjectMaterials(projectID:Int64,orderedIDs:[Int64]) throws {
+        try validID(projectID)
+        guard orderedIDs.allSatisfy({ $0 > 0 }),Set(orderedIDs).count == orderedIDs.count else {
+            throw PlannerError.invalid("Список материалов содержит неверные или повторяющиеся идентификаторы.")
+        }
+        try locked { try db.transaction {
+            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            let current = try db.rows(
+                "SELECT id FROM project_materials WHERE project_id=? ORDER BY position,id",[.int(projectID)]
+            ).compactMap { $0["id"] as? Int64 }
+            guard current.count == orderedIDs.count,Set(current) == Set(orderedIDs) else {
+                throw PlannerError.invalid("Для изменения порядка передай все материалы проекта ровно по одному разу.")
+            }
+            guard current != orderedIDs else { return }
+            let offset = Int64(current.count) + 1
+            try db.run("UPDATE project_materials SET position=position+? WHERE project_id=?",
+                       [.int(offset),.int(projectID)])
+            for (position,id) in orderedIDs.enumerated() {
+                try db.run("UPDATE project_materials SET position=?,updated_at=? WHERE id=? AND project_id=?",
+                           [.int(Int64(position)),.text(PlannerClock.now()),.int(id),.int(projectID)])
+            }
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",
+                       [.text(PlannerClock.now()),.int(projectID)])
+        } }
+    }
+    public func removeProjectMaterial(id:Int64) throws {
+        try validID(id)
+        try locked { try db.transaction {
+            guard let row = try db.rows(
+                "SELECT project_id,position FROM project_materials WHERE id=?",[.int(id)]
+            ).first,let projectID = row["project_id"] as? Int64,
+                  let position = row["position"] as? Int64 else {
+                throw PlannerError.invalid("Материал проекта не найден.")
+            }
+            // This deliberately removes only the relationship metadata. The
+            // user-owned file referenced by the bookmark is never touched.
+            try db.run("DELETE FROM project_materials WHERE id=?",[.int(id)])
+            let following = try db.rows("""
+            SELECT id FROM project_materials WHERE project_id=? AND position>?
+            ORDER BY position,id
+            """,[.int(projectID),.int(position)]).compactMap { $0["id"] as? Int64 }
+            if !following.isEmpty {
+                let offset = Int64(following.count) + 1
+                try db.run("""
+                UPDATE project_materials SET position=position+?
+                WHERE project_id=? AND position>?
+                """,[.int(offset),.int(projectID),.int(position)])
+                let stamp = PlannerClock.now()
+                for (index,materialID) in following.enumerated() {
+                    try db.run("UPDATE project_materials SET position=?,updated_at=? WHERE id=?",
+                               [.int(position + Int64(index)),.text(stamp),.int(materialID)])
+                }
+            }
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",
+                       [.text(PlannerClock.now()),.int(projectID)])
+        } }
+    }
+    @discardableResult public func renameProject(id:Int64,to proposedName:String) throws -> PlannerProject {
+        try validID(id)
+        let name = try Validation.text(proposedName,name:"Проект",limit:60,required:true)
+        return try locked { try db.transaction {
+            guard let row = try projectRow(id:id) else { throw PlannerError.invalid("Проект не найден.") }
+            var input = try decodedProject(row).input
+            input.name = name
+            // Read and write remain under one SQLite write reservation so a
+            // concurrent metadata edit cannot be overwritten by stale input.
+            return try updateProjectUnlocked(id:id,input:input).project
+        } }
+    }
+    private func projectStagesUnlocked(projectID:Int64) throws -> [ProjectStage] {
+        try db.rows("""
+        SELECT stages.*,COALESCE(details.goal,'') AS goal,
+               COALESCE(details.definition_of_done,'') AS definition_of_done,
+               COALESCE(controls.state,'automatic') AS control_state,
+               COALESCE(controls.planned_start_date,'') AS planned_start_date,
+               COALESCE(controls.planned_end_date,'') AS planned_end_date,
+               COALESCE(controls.accent,'automatic') AS accent,
+               COALESCE(controls.wip_limit,0) AS wip_limit,
+               COALESCE(controls.owner,'') AS owner
+        FROM project_stages stages
+        LEFT JOIN project_stage_details details ON details.stage_id=stages.id
+        LEFT JOIN project_stage_controls controls ON controls.stage_id=stages.id
+        WHERE stages.project_id=? ORDER BY stages.position,stages.id
+        """,[.int(projectID)]).map(decodedProjectStage)
+    }
+    public func projectStages(projectID:Int64) throws -> [ProjectStage] {
+        try validID(projectID)
+        return try locked {
+            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            return try projectStagesUnlocked(projectID:projectID)
+        }
+    }
+    private func taskPlanningUnlocked(taskID:Int64) throws -> TaskPlanning {
+        guard let row = try db.rows("""
+        SELECT tasks.id AS task_id,projects.id AS project_id,task_planning.stage_id,
+               COALESCE(task_planning.start_date,'') AS start_date,tasks.due_date,
+               COALESCE(task_planning.manual_block_reason,'') AS manual_block_reason,
+               COALESCE(task_planning_details.kind,'task') AS work_item_kind,
+               COALESCE(task_planning_details.state,'automatic') AS workflow_state,
+               COALESCE(task_planning_details.assignee,'') AS assignee,
+               COALESCE(task_planning_details.story_points,0) AS story_points,
+               COALESCE(task_planning_details.labels_json,'[]') AS labels_json,
+               COALESCE(task_planning_details.description,'') AS work_description,
+               COALESCE(task_planning_details.schedule_mode,'automatic') AS schedule_mode,
+               COALESCE(task_planning.created_at,task_planning_details.created_at,'') AS planning_created_at,
+               CASE
+                 WHEN COALESCE(task_planning.updated_at,'')>=COALESCE(task_planning_details.updated_at,'')
+                 THEN COALESCE(task_planning.updated_at,'')
+                 ELSE COALESCE(task_planning_details.updated_at,'')
+               END AS planning_updated_at
+        FROM tasks
+        JOIN projects ON projects.name=tasks.project
+        LEFT JOIN task_planning ON task_planning.task_id=tasks.id
+        LEFT JOIN task_planning_details ON task_planning_details.task_id=tasks.id
+        WHERE tasks.id=? LIMIT 1
+        """,[.int(taskID)]).first,
+              let decodedTaskID = row["task_id"] as? Int64,
+              let projectID = row["project_id"] as? Int64,
+              let start = row["start_date"] as? String,
+              let due = row["due_date"] as? String,
+              let reason = row["manual_block_reason"] as? String,
+              let rawKind = row["work_item_kind"] as? String,
+              let kind = ProjectWorkItemKind(rawValue:rawKind),
+              let rawState = row["workflow_state"] as? String,
+              let state = ProjectWorkflowState(rawValue:rawState),
+              let assignee = row["assignee"] as? String,
+              let storyPoints = row["story_points"] as? Int64,
+              let labelsJSON = row["labels_json"] as? String,
+              let workDescription = row["work_description"] as? String,
+              let rawScheduleMode = row["schedule_mode"] as? String,
+              let scheduleMode = ProjectScheduleMode(rawValue:rawScheduleMode),
+              let createdAt = row["planning_created_at"] as? String,
+              let updatedAt = row["planning_updated_at"] as? String else {
+            throw PlannerError.invalid("Задача не найдена.")
+        }
+        readCheckpointForTesting?("taskPlanning.base")
+        let stageID:Int64?
+        if row["stage_id"] is NSNull { stageID = nil }
+        else if let value = row["stage_id"] as? Int64 { stageID = value }
+        else { throw PlannerError.storage("Повреждена принадлежность задачи этапу.") }
+        do {
+            let values = try validatedPlanningValues(
+                startDate:start,dueDate:due,manualBlockReason:reason
+            )
+            guard values == (start,due,reason) else {
+                throw PlannerError.storage("Текстовые поля планирования не являются каноническими.")
+            }
+        } catch let error as PlannerError {
+            if case .storage = error { throw error }
+            throw PlannerError.storage("Повреждена запись планирования задачи: \(error.localizedDescription)")
+        } catch {
+            throw PlannerError.storage("Повреждена запись планирования задачи.")
+        }
+        let labels:[String]
+        do {
+            labels = try decoder.decode([String].self,from:Data(labelsJSON.utf8))
+            let details = TaskPlanningDetailsInput(
+                kind:kind,state:state,assignee:assignee,story_points:Int(storyPoints),labels:labels,
+                description:workDescription,schedule_mode:scheduleMode
+            )
+            guard try details.validated() == details,
+                  String(decoding:try encoder.encode(labels),as:UTF8.self) == labelsJSON else {
+                throw PlannerError.storage("Дополнительные настройки задачи не являются каноническими.")
+            }
+        } catch let error as PlannerError {
+            if case .storage = error { throw error }
+            throw PlannerError.storage("Повреждены дополнительные настройки задачи: \(error.localizedDescription)")
+        } catch {
+            throw PlannerError.storage("Повреждены дополнительные настройки задачи.")
+        }
+        let predecessorIDs = try db.rows("""
+        SELECT predecessor_task_id FROM task_dependencies
+        WHERE task_id=? ORDER BY predecessor_task_id
+        """,[.int(taskID)]).map { dependency -> Int64 in
+            guard let id = dependency["predecessor_task_id"] as? Int64 else {
+                throw PlannerError.storage("Повреждена зависимость задачи.")
+            }
+            return id
+        }
+        return TaskPlanning(
+            task_id:decodedTaskID,project_id:projectID,stage_id:stageID,
+            start_date:start,due_date:due,manual_block_reason:reason,
+            predecessor_ids:predecessorIDs,kind:kind,state:state,assignee:assignee,
+            story_points:Int(storyPoints),labels:labels,description:workDescription,
+            schedule_mode:scheduleMode,created_at:createdAt,updated_at:updatedAt
+        )
+    }
+    public func taskPlanning(taskID:Int64) throws -> TaskPlanning {
+        try validID(taskID)
+        return try locked {
+            try db.readTransaction { try taskPlanningUnlocked(taskID:taskID) }
+        }
+    }
+    private func dependencyRowsUnlocked(projectName:String) throws -> [TaskDependency] {
+        try db.rows("""
+        SELECT dependency.task_id,dependency.predecessor_task_id,dependency.created_at
+        FROM task_dependencies dependency
+        JOIN tasks ON tasks.id=dependency.task_id
+        WHERE tasks.project=?
+        ORDER BY dependency.task_id,dependency.predecessor_task_id
+        """,[.text(projectName)]).map { row in
+            guard let taskID = row["task_id"] as? Int64,
+                  let predecessorID = row["predecessor_task_id"] as? Int64,
+                  let createdAt = row["created_at"] as? String else {
+                throw PlannerError.storage("Повреждена зависимость задачи.")
+            }
+            return TaskDependency(task_id:taskID,predecessor_task_id:predecessorID,
+                                  created_at:createdAt)
+        }
+    }
+    private func projectNotesUnlocked(projectID:Int64) throws -> [ProjectNote] {
+        try db.rows("""
+        SELECT notes.*,
+               COALESCE(details.status,'active') AS note_status,
+               COALESCE(details.owner,'') AS note_owner,
+               COALESCE(details.tags_json,'[]') AS note_tags_json,
+               COALESCE(details.target_date,'') AS note_target_date,
+               COALESCE(details.risk_impact,'unspecified') AS note_risk_impact,
+               COALESCE(details.risk_probability,'unspecified') AS note_risk_probability,
+               COALESCE(details.mitigation,'') AS note_mitigation,
+               COALESCE(details.decision_rationale,'') AS note_decision_rationale,
+               COALESCE(details.decision_date,'') AS note_decision_date,
+               COALESCE(details.occurred_date,'') AS note_occurred_date,
+               COALESCE(details.participants_json,'[]') AS note_participants_json,
+               COALESCE(details.action_items_json,'[]') AS note_action_items_json
+        FROM project_notes notes
+        LEFT JOIN project_note_details details ON details.note_id=notes.id
+        WHERE notes.project_id=? ORDER BY notes.position,notes.id
+        """,[.int(projectID)]).map(decodedProjectNote)
+    }
+    public func projectNotes(projectID:Int64) throws -> [ProjectNote] {
+        try validID(projectID)
+        return try locked {
+            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            return try projectNotesUnlocked(projectID:projectID)
+        }
+    }
+    private func projectPlanningUnlocked(projectID:Int64) throws -> ProjectPlanning {
+        guard let projectRow = try projectRow(id:projectID) else {
+            throw PlannerError.invalid("Проект не найден.")
+        }
+        let project = try decodedProject(projectRow)
+        let projectTasks = try decodedTasks().filter { $0.project == project.name }
+        let planning = try projectTasks.map { try taskPlanningUnlocked(taskID:$0.id) }
+        return ProjectPlanning(
+            project:project,stages:try projectStagesUnlocked(projectID:projectID),
+            tasks:projectTasks,task_planning:planning,
+            dependencies:try dependencyRowsUnlocked(projectName:project.name),
+            notes:try projectNotesUnlocked(projectID:projectID)
+        )
+    }
+    public func projectPlanning(projectID:Int64) throws -> ProjectPlanning {
+        try validID(projectID)
+        return try locked { try db.readTransaction { try projectPlanningUnlocked(projectID:projectID) } }
+    }
+    private func allProjectPlanningUnlocked() throws -> [ProjectPlanning] {
+        try db.rows("SELECT id FROM projects ORDER BY name,id").map { row in
+            guard let id = row["id"] as? Int64 else {
+                throw PlannerError.storage("Повреждён идентификатор проекта.")
+            }
+            return try projectPlanningUnlocked(projectID:id)
+        }
+    }
+    public func allProjectPlanning() throws -> [ProjectPlanning] {
+        try locked { try db.readTransaction { try allProjectPlanningUnlocked() } }
+    }
+    private func replaceProjectStages(projectID:Int64,orderedIDs:[Int64],stamp:String) throws {
+        guard !orderedIDs.isEmpty else { return }
+        let offset = Int64(orderedIDs.count) + 1
+        try db.run("UPDATE project_stages SET position=position+? WHERE project_id=?",
+                   [.int(offset),.int(projectID)])
+        for (position,id) in orderedIDs.enumerated() {
+            try db.run("UPDATE project_stages SET position=?,updated_at=? WHERE id=? AND project_id=?",
+                       [.int(Int64(position)),.text(stamp),.int(id),.int(projectID)])
+        }
+    }
+    private func stageNameExists(projectID:Int64,name:String,excluding excludedID:Int64? = nil) throws -> Bool {
+        try projectStagesUnlocked(projectID:projectID).contains { stage in
+            stage.id != excludedID && stage.name.caseInsensitiveCompare(name) == .orderedSame
+        }
+    }
+    private func writeProjectStageDetails(stageID:Int64,input:ProjectStageInput,stamp:String) throws {
+        if input.goal.isEmpty,input.definition_of_done.isEmpty {
+            try db.run("DELETE FROM project_stage_details WHERE stage_id=?",[.int(stageID)])
+        } else {
+            try db.run("""
+            INSERT INTO project_stage_details(stage_id,goal,definition_of_done,created_at,updated_at)
+            VALUES(?,?,?,?,?)
+            ON CONFLICT(stage_id) DO UPDATE SET
+              goal=excluded.goal,definition_of_done=excluded.definition_of_done,
+              updated_at=excluded.updated_at
+            """,[.int(stageID),.text(input.goal),.text(input.definition_of_done),.text(stamp),.text(stamp)])
+        }
+    }
+    private func writeProjectStageControls(stageID:Int64,input:ProjectStageInput,stamp:String) throws {
+        if input.state == .automatic,input.planned_start_date.isEmpty,input.planned_end_date.isEmpty,
+           input.accent == .automatic,input.wip_limit == 0,input.owner.isEmpty {
+            try db.run("DELETE FROM project_stage_controls WHERE stage_id=?",[.int(stageID)])
+        } else {
+            try db.run("""
+            INSERT INTO project_stage_controls(
+              stage_id,state,planned_start_date,planned_end_date,accent,wip_limit,owner,created_at,updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(stage_id) DO UPDATE SET
+              state=excluded.state,planned_start_date=excluded.planned_start_date,
+              planned_end_date=excluded.planned_end_date,accent=excluded.accent,
+              wip_limit=excluded.wip_limit,owner=excluded.owner,updated_at=excluded.updated_at
+            """,[.int(stageID),.text(input.state.rawValue),.text(input.planned_start_date),
+                    .text(input.planned_end_date),.text(input.accent.rawValue),
+                    .int(Int64(input.wip_limit)),.text(input.owner),.text(stamp),.text(stamp)])
+        }
+    }
+    @discardableResult public func createProjectStage(
+        input proposedInput:ProjectStageInput,to projectID:Int64,at requestedPosition:Int? = nil
+    ) throws -> ProjectStage {
+        try validID(projectID)
+        let input = try proposedInput.validated()
+        return try locked { try db.transaction {
+            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            guard try !stageNameExists(projectID:projectID,name:input.name) else {
+                throw PlannerError.invalid("Этап с таким названием уже существует.")
+            }
+            var current = try projectStagesUnlocked(projectID:projectID).map(\.id)
+            let position = requestedPosition ?? current.count
+            guard (0...current.count).contains(position) else {
+                throw PlannerError.invalid("Позиция этапа выходит за границы списка.")
+            }
+            let stamp = PlannerClock.now()
+            try db.run("""
+            INSERT INTO project_stages(project_id,name,position,created_at,updated_at)
+            VALUES(?,?,?,?,?)
+            """,[.int(projectID),.text(input.name),.int(Int64(current.count)),.text(stamp),.text(stamp)])
+            let id = db.lastID
+            try writeProjectStageDetails(stageID:id,input:input,stamp:stamp)
+            try writeProjectStageControls(stageID:id,input:input,stamp:stamp)
+            current.insert(id,at:position)
+            try replaceProjectStages(projectID:projectID,orderedIDs:current,stamp:stamp)
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",[.text(stamp),.int(projectID)])
+            guard let stage = try projectStagesUnlocked(projectID:projectID).first(where:{ $0.id == id }) else {
+                throw PlannerError.storage("Не удалось прочитать созданный этап.")
+            }
+            return stage
+        } }
+    }
+    @discardableResult public func addProjectStage(name proposedName:String,to projectID:Int64,
+                                                    at requestedPosition:Int? = nil) throws -> ProjectStage {
+        try createProjectStage(
+            input:ProjectStageInput(name:proposedName),to:projectID,at:requestedPosition
+        )
+    }
+    @discardableResult public func updateProjectStage(
+        id:Int64,input proposedInput:ProjectStageInput,position requestedPosition:Int? = nil
+    ) throws -> ProjectStage {
+        try validID(id)
+        let input = try proposedInput.validated()
+        return try locked { try db.transaction {
+            guard let originalRow = try db.rows(
+                "SELECT project_id,position FROM project_stages WHERE id=?",[.int(id)]
+            ).first,let projectID = originalRow["project_id"] as? Int64,
+                  let originalPosition = originalRow["position"] as? Int64,
+                  let original = try projectStagesUnlocked(projectID:projectID).first(where:{ $0.id == id }) else {
+                throw PlannerError.invalid("Этап проекта не найден.")
+            }
+            guard try !stageNameExists(projectID:projectID,name:input.name,excluding:id) else {
+                throw PlannerError.invalid("Этап с таким названием уже существует.")
+            }
+            var ordered = try projectStagesUnlocked(projectID:projectID).map(\.id)
+            let targetPosition = requestedPosition ?? Int(originalPosition)
+            guard ordered.indices.contains(targetPosition) else {
+                throw PlannerError.invalid("Позиция этапа выходит за границы списка.")
+            }
+            let moved = targetPosition != Int(originalPosition)
+            guard original.input != input || moved else { return original }
+            let stamp = PlannerClock.now()
+            try db.run("UPDATE project_stages SET name=?,updated_at=? WHERE id=?",
+                       [.text(input.name),.text(stamp),.int(id)])
+            try writeProjectStageDetails(stageID:id,input:input,stamp:stamp)
+            try writeProjectStageControls(stageID:id,input:input,stamp:stamp)
+            if original.state != input.state {
+                let affected = try db.rows(
+                    "SELECT task_id FROM task_planning WHERE stage_id=? ORDER BY task_id",[.int(id)]
+                ).compactMap { $0["task_id"] as? Int64 }
+                try invalidateEligibilityPlans(Set(affected))
+            }
+            if moved {
+                ordered.removeAll { $0 == id }
+                ordered.insert(id,at:targetPosition)
+                try replaceProjectStages(projectID:projectID,orderedIDs:ordered,stamp:stamp)
+            }
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",[.text(stamp),.int(projectID)])
+            guard let updated = try projectStagesUnlocked(projectID:projectID).first(where:{ $0.id == id }) else {
+                throw PlannerError.storage("Не удалось прочитать изменённый этап.")
+            }
+            return updated
+        } }
+    }
+    @discardableResult public func renameProjectStage(id:Int64,to proposedName:String) throws -> ProjectStage {
+        try validID(id)
+        let name = try Validation.text(proposedName,name:"Этап",limit:60,required:true)
+        return try locked { try db.transaction {
+            guard let row = try db.rows("SELECT project_id FROM project_stages WHERE id=?",[.int(id)]).first,
+                  let projectID = row["project_id"] as? Int64,
+                  let original = try projectStagesUnlocked(projectID:projectID).first(where:{ $0.id == id }) else {
+                throw PlannerError.invalid("Этап проекта не найден.")
+            }
+            guard try !stageNameExists(projectID:projectID,name:name,excluding:id) else {
+                throw PlannerError.invalid("Этап с таким названием уже существует.")
+            }
+            guard original.name != name else { return original }
+            let stamp = PlannerClock.now()
+            try db.run("UPDATE project_stages SET name=?,updated_at=? WHERE id=?",
+                       [.text(name),.text(stamp),.int(id)])
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",[.text(stamp),.int(projectID)])
+            guard let updated = try projectStagesUnlocked(projectID:projectID).first(where:{ $0.id == id }) else {
+                throw PlannerError.storage("Не удалось прочитать переименованный этап.")
+            }
+            return updated
+        } }
+    }
+    public func deleteProjectStage(id:Int64) throws {
+        try validID(id)
+        try locked { try db.transaction {
+            guard let row = try db.rows("SELECT project_id FROM project_stages WHERE id=?",[.int(id)]).first,
+                  let projectID = row["project_id"] as? Int64 else {
+                throw PlannerError.invalid("Этап проекта не найден.")
+            }
+            let affectedTaskIDs = try db.rows(
+                "SELECT task_id FROM task_planning WHERE stage_id=? ORDER BY task_id",[.int(id)]
+            ).compactMap { $0["task_id"] as? Int64 }
+            let stamp = PlannerClock.now()
+            try db.run("UPDATE project_notes SET stage_id=NULL,updated_at=? WHERE stage_id=?",
+                       [.text(stamp),.int(id)])
+            try db.run("DELETE FROM project_stages WHERE id=?",[.int(id)])
+            for taskID in affectedTaskIDs {
+                try db.run("UPDATE task_planning SET updated_at=? WHERE task_id=?",
+                           [.text(stamp),.int(taskID)])
+                try db.run("""
+                DELETE FROM task_planning
+                WHERE task_id=? AND stage_id IS NULL AND start_date='' AND manual_block_reason=''
+                """,[.int(taskID)])
+                try db.run("UPDATE tasks SET updated_at=? WHERE id=?",[.text(stamp),.int(taskID)])
+            }
+            let remaining = try projectStagesUnlocked(projectID:projectID).map(\.id)
+            try replaceProjectStages(projectID:projectID,orderedIDs:remaining,stamp:stamp)
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",[.text(stamp),.int(projectID)])
+            try invalidateEligibilityPlans(Set(affectedTaskIDs))
+        } }
+    }
+    public func reorderProjectStages(projectID:Int64,orderedIDs:[Int64]) throws {
+        try validID(projectID)
+        guard orderedIDs.allSatisfy({ $0 > 0 }),Set(orderedIDs).count == orderedIDs.count else {
+            throw PlannerError.invalid("Список этапов содержит неверные или повторяющиеся идентификаторы.")
+        }
+        try locked { try db.transaction {
+            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            let current = try projectStagesUnlocked(projectID:projectID).map(\.id)
+            guard current.count == orderedIDs.count,Set(current) == Set(orderedIDs) else {
+                throw PlannerError.invalid("Для изменения порядка передай все этапы проекта ровно по одному разу.")
+            }
+            guard current != orderedIDs else { return }
+            let stamp = PlannerClock.now()
+            try replaceProjectStages(projectID:projectID,orderedIDs:orderedIDs,stamp:stamp)
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",[.text(stamp),.int(projectID)])
+        } }
+    }
+    private func validatedNoteStage(_ stageID:Int64?,projectID:Int64) throws {
+        guard let stageID else { return }
+        try validID(stageID)
+        guard let row = try db.rows(
+            "SELECT project_id FROM project_stages WHERE id=? LIMIT 1",[.int(stageID)]
+        ).first,let stageProjectID = row["project_id"] as? Int64 else {
+            throw PlannerError.invalid("Этап проекта не найден.")
+        }
+        guard stageProjectID == projectID else {
+            throw PlannerError.invalid("Нельзя связать заметку с этапом другого проекта.")
+        }
+    }
+    private func projectNoteRestoreStatus(noteID:Int64) throws -> ProjectNoteStatus {
+        guard let raw = try db.rows(
+            "SELECT previous_status FROM project_note_archive_states WHERE note_id=? LIMIT 1",
+            [.int(noteID)]
+        ).first?["previous_status"] as? String else { return .active }
+        guard let status = ProjectNoteStatus(rawValue:raw),status != .archived else {
+            throw PlannerError.storage("Повреждена история архива заметки.")
+        }
+        return status
+    }
+    private func synchronizeProjectNoteArchiveState(
+        noteID:Int64,previousStatus:ProjectNoteStatus?,currentStatus:ProjectNoteStatus,stamp:String
+    ) throws {
+        if currentStatus == .archived {
+            let restoreStatus = previousStatus.flatMap { $0 == .archived ? nil : $0 } ?? .active
+            try db.run("""
+            INSERT INTO project_note_archive_states(note_id,previous_status,archived_at)
+            VALUES(?,?,?) ON CONFLICT(note_id) DO NOTHING
+            """,[.int(noteID),.text(restoreStatus.rawValue),.text(stamp)])
+        } else if previousStatus == .archived {
+            try db.run("DELETE FROM project_note_archive_states WHERE note_id=?",[.int(noteID)])
+        }
+    }
+    private func replaceProjectNoteDetails(noteID:Int64,input:ProjectNoteInput,stamp:String) throws {
+        let hasDetails = input.status != .active || !input.owner.isEmpty || !input.tags.isEmpty ||
+            !input.target_date.isEmpty || input.risk_impact != .unspecified ||
+            input.risk_probability != .unspecified || !input.mitigation.isEmpty ||
+            !input.decision_rationale.isEmpty || !input.decision_date.isEmpty ||
+            !input.occurred_date.isEmpty || !input.participants.isEmpty || !input.action_items.isEmpty
+        guard hasDetails else {
+            try db.run("DELETE FROM project_note_details WHERE note_id=?",[.int(noteID)])
+            return
+        }
+        try db.run("""
+        INSERT INTO project_note_details(
+          note_id,status,owner,tags_json,target_date,risk_impact,risk_probability,
+          mitigation,decision_rationale,decision_date,occurred_date,participants_json,
+          action_items_json,created_at,updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(note_id) DO UPDATE SET
+          status=excluded.status,owner=excluded.owner,tags_json=excluded.tags_json,
+          target_date=excluded.target_date,risk_impact=excluded.risk_impact,
+          risk_probability=excluded.risk_probability,mitigation=excluded.mitigation,
+          decision_rationale=excluded.decision_rationale,decision_date=excluded.decision_date,
+          occurred_date=excluded.occurred_date,participants_json=excluded.participants_json,
+          action_items_json=excluded.action_items_json,updated_at=excluded.updated_at
+        """,[
+            .int(noteID),.text(input.status.rawValue),.text(input.owner),.text(try json(input.tags)),
+            .text(input.target_date),.text(input.risk_impact.rawValue),
+            .text(input.risk_probability.rawValue),.text(input.mitigation),
+            .text(input.decision_rationale),.text(input.decision_date),.text(input.occurred_date),
+            .text(try json(input.participants)),.text(try json(input.action_items)),
+            .text(stamp),.text(stamp)
+        ])
+    }
+    private func replaceProjectNotes(projectID:Int64,orderedIDs:[Int64],stamp:String) throws {
+        guard !orderedIDs.isEmpty else { return }
+        let offset = Int64(orderedIDs.count) + 1
+        try db.run("UPDATE project_notes SET position=position+? WHERE project_id=?",
+                   [.int(offset),.int(projectID)])
+        for (position,id) in orderedIDs.enumerated() {
+            try db.run("UPDATE project_notes SET position=?,updated_at=? WHERE id=? AND project_id=?",
+                       [.int(Int64(position)),.text(stamp),.int(id),.int(projectID)])
+        }
+    }
+    @discardableResult public func addProjectNote(
+        input proposedInput:ProjectNoteInput,to projectID:Int64,at requestedPosition:Int? = nil
+    ) throws -> ProjectNote {
+        try validID(projectID)
+        let input = try proposedInput.validated()
+        return try locked { try db.transaction {
+            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            try validatedNoteStage(input.stage_id,projectID:projectID)
+            var ordered = try projectNotesUnlocked(projectID:projectID).map(\.id)
+            let position = requestedPosition ?? ordered.count
+            guard (0...ordered.count).contains(position) else {
+                throw PlannerError.invalid("Позиция заметки выходит за границы списка.")
+            }
+            let stamp = PlannerClock.now()
+            try db.run("""
+            INSERT INTO project_notes(
+              project_id,stage_id,title,body,kind,is_pinned,position,created_at,updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?)
+            """,[.int(projectID),input.stage_id.map(SQLValue.int) ?? .null,.text(input.title),
+                  .text(input.body),.text(input.kind.rawValue),.int(input.is_pinned ? 1 : 0),
+                  .int(Int64(ordered.count)),.text(stamp),.text(stamp)])
+            let id = db.lastID
+            try replaceProjectNoteDetails(noteID:id,input:input,stamp:stamp)
+            try synchronizeProjectNoteArchiveState(
+                noteID:id,
+                previousStatus:input.status == .archived && input.body.isEmpty ? .draft : nil,
+                currentStatus:input.status,stamp:stamp
+            )
+            ordered.insert(id,at:position)
+            try replaceProjectNotes(projectID:projectID,orderedIDs:ordered,stamp:stamp)
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",[.text(stamp),.int(projectID)])
+            guard let note = try projectNotesUnlocked(projectID:projectID).first(where:{ $0.id == id }) else {
+                throw PlannerError.storage("Не удалось прочитать созданную заметку.")
+            }
+            return note
+        } }
+    }
+    @discardableResult public func updateProjectNote(
+        id:Int64,input proposedInput:ProjectNoteInput,position requestedPosition:Int? = nil
+    ) throws -> ProjectNote {
+        try validID(id)
+        let input = try proposedInput.validated()
+        return try locked { try db.transaction {
+            guard let row = try db.rows(
+                "SELECT project_id,position FROM project_notes WHERE id=?",[.int(id)]
+            ).first,let projectID = row["project_id"] as? Int64,
+                  let oldPosition = row["position"] as? Int64,
+                  let original = try projectNotesUnlocked(projectID:projectID).first(where:{ $0.id == id }) else {
+                throw PlannerError.invalid("Заметка проекта не найдена.")
+            }
+            try validatedNoteStage(input.stage_id,projectID:projectID)
+            var ordered = try projectNotesUnlocked(projectID:projectID).map(\.id)
+            let position = requestedPosition ?? Int(oldPosition)
+            guard ordered.indices.contains(position) else {
+                throw PlannerError.invalid("Позиция заметки выходит за границы списка.")
+            }
+            let moved = position != Int(oldPosition)
+            guard original.input != input || moved else { return original }
+            let stamp = PlannerClock.now()
+            try db.run("""
+            UPDATE project_notes
+            SET stage_id=?,title=?,body=?,kind=?,is_pinned=?,updated_at=? WHERE id=?
+            """,[input.stage_id.map(SQLValue.int) ?? .null,.text(input.title),.text(input.body),
+                  .text(input.kind.rawValue),.int(input.is_pinned ? 1 : 0),.text(stamp),.int(id)])
+            try replaceProjectNoteDetails(noteID:id,input:input,stamp:stamp)
+            try synchronizeProjectNoteArchiveState(
+                noteID:id,previousStatus:original.status,currentStatus:input.status,stamp:stamp
+            )
+            if moved {
+                ordered.removeAll { $0 == id }
+                ordered.insert(id,at:position)
+                try replaceProjectNotes(projectID:projectID,orderedIDs:ordered,stamp:stamp)
+            }
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",[.text(stamp),.int(projectID)])
+            guard let updated = try projectNotesUnlocked(projectID:projectID).first(where:{ $0.id == id }) else {
+                throw PlannerError.storage("Не удалось прочитать изменённую заметку.")
+            }
+            return updated
+        } }
+    }
+    @discardableResult public func setProjectNotePinned(id:Int64,isPinned:Bool) throws -> ProjectNote {
+        try validID(id)
+        return try locked { try db.transaction {
+            guard let row = try db.rows("SELECT project_id FROM project_notes WHERE id=?",[.int(id)]).first,
+                  let projectID = row["project_id"] as? Int64,
+                  let original = try projectNotesUnlocked(projectID:projectID).first(where:{ $0.id == id }) else {
+                throw PlannerError.invalid("Заметка проекта не найдена.")
+            }
+            guard original.is_pinned != isPinned else { return original }
+            let stamp = PlannerClock.now()
+            try db.run("UPDATE project_notes SET is_pinned=?,updated_at=? WHERE id=?",
+                       [.int(isPinned ? 1 : 0),.text(stamp),.int(id)])
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",[.text(stamp),.int(projectID)])
+            guard let updated = try projectNotesUnlocked(projectID:projectID).first(where:{ $0.id == id }) else {
+                throw PlannerError.storage("Не удалось прочитать изменённую заметку.")
+            }
+            return updated
+        } }
+    }
+    @discardableResult public func setProjectNoteArchived(id:Int64,isArchived:Bool) throws -> ProjectNote {
+        try validID(id)
+        return try locked { try db.transaction {
+            guard let row = try db.rows(
+                "SELECT project_id FROM project_notes WHERE id=? LIMIT 1",[.int(id)]
+            ).first,let projectID = row["project_id"] as? Int64,
+                  let original = try projectNotesUnlocked(projectID:projectID)
+                    .first(where:{ $0.id == id }) else {
+                throw PlannerError.invalid("Заметка проекта не найдена.")
+            }
+            guard (original.status == .archived) != isArchived else { return original }
+            var input = original.input
+            input.status = isArchived ? .archived : try projectNoteRestoreStatus(noteID:id)
+            input = try input.validated()
+            let stamp = PlannerClock.now()
+            try replaceProjectNoteDetails(noteID:id,input:input,stamp:stamp)
+            try synchronizeProjectNoteArchiveState(
+                noteID:id,previousStatus:original.status,currentStatus:input.status,stamp:stamp
+            )
+            try db.run("UPDATE project_notes SET updated_at=? WHERE id=?",[.text(stamp),.int(id)])
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",[.text(stamp),.int(projectID)])
+            guard let updated = try projectNotesUnlocked(projectID:projectID)
+                .first(where:{ $0.id == id }) else {
+                throw PlannerError.storage("Не удалось прочитать изменённую заметку.")
+            }
+            return updated
+        } }
+    }
+    public func reorderProjectNotes(projectID:Int64,orderedIDs:[Int64]) throws {
+        try validID(projectID)
+        guard orderedIDs.allSatisfy({ $0 > 0 }),Set(orderedIDs).count == orderedIDs.count else {
+            throw PlannerError.invalid("Список заметок содержит неверные или повторяющиеся идентификаторы.")
+        }
+        try locked { try db.transaction {
+            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            let current = try projectNotesUnlocked(projectID:projectID).map(\.id)
+            guard current.count == orderedIDs.count,Set(current) == Set(orderedIDs) else {
+                throw PlannerError.invalid("Для изменения порядка передай все заметки проекта ровно по одному разу.")
+            }
+            guard current != orderedIDs else { return }
+            let stamp = PlannerClock.now()
+            try replaceProjectNotes(projectID:projectID,orderedIDs:orderedIDs,stamp:stamp)
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",[.text(stamp),.int(projectID)])
+        } }
+    }
+    public func deleteProjectNote(id:Int64) throws {
+        try validID(id)
+        try locked { try db.transaction {
+            guard let row = try db.rows(
+                "SELECT project_id,position FROM project_notes WHERE id=?",[.int(id)]
+            ).first,let projectID = row["project_id"] as? Int64,
+                  let position = row["position"] as? Int64 else {
+                throw PlannerError.invalid("Заметка проекта не найдена.")
+            }
+            let stamp = PlannerClock.now()
+            try db.run("DELETE FROM project_notes WHERE id=?",[.int(id)])
+            let following = try db.rows("""
+            SELECT id FROM project_notes WHERE project_id=? AND position>?
+            ORDER BY position,id
+            """,[.int(projectID),.int(position)]).compactMap { $0["id"] as? Int64 }
+            if !following.isEmpty {
+                let offset = Int64(following.count) + 1
+                try db.run("""
+                UPDATE project_notes SET position=position+?
+                WHERE project_id=? AND position>?
+                """,[.int(offset),.int(projectID),.int(position)])
+                for (index,noteID) in following.enumerated() {
+                    try db.run("UPDATE project_notes SET position=?,updated_at=? WHERE id=?",
+                               [.int(position+Int64(index)),.text(stamp),.int(noteID)])
+                }
+            }
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",[.text(stamp),.int(projectID)])
+        } }
+    }
+    public func removeProjectNote(id:Int64) throws { try deleteProjectNote(id:id) }
+
+    private func writeTaskPlanningUnlocked(taskID:Int64,stageID:Int64?,startDate:String,
+                                           dueDate:String,manualBlockReason:String) throws -> TaskPlanning {
+        let (start,due,reason) = try validatedPlanningValues(
+            startDate:startDate,dueDate:dueDate,manualBlockReason:manualBlockReason
+        )
+        let current = try taskPlanningUnlocked(taskID:taskID)
+        if let stageID {
+            guard stageID > 0,
+                  let stage = try db.rows("""
+                  SELECT project_stages.project_id FROM project_stages WHERE id=? LIMIT 1
+                  """,[.int(stageID)]).first,
+                  let stageProjectID = stage["project_id"] as? Int64 else {
+                throw PlannerError.invalid("Этап проекта не найден.")
+            }
+            guard stageProjectID == current.project_id else {
+                throw PlannerError.invalid("Нельзя назначить задачу этапу другого проекта.")
+            }
+        }
+        guard current.stage_id != stageID || current.start_date != start ||
+                current.due_date != due || current.manual_block_reason != reason else {
+            return current
+        }
+        let stamp = PlannerClock.now()
+        if current.due_date != due {
+            try db.run("UPDATE tasks SET due_date=?,updated_at=? WHERE id=?",
+                       [.text(due),.text(stamp),.int(taskID)])
+        } else {
+            try db.run("UPDATE tasks SET updated_at=? WHERE id=?",[.text(stamp),.int(taskID)])
+        }
+        if stageID == nil,start.isEmpty,reason.isEmpty {
+            try db.run("DELETE FROM task_planning WHERE task_id=?",[.int(taskID)])
+        } else {
+            try db.run("""
+            INSERT INTO task_planning(task_id,stage_id,start_date,manual_block_reason,created_at,updated_at)
+            VALUES(?,?,?,?,?,?)
+            ON CONFLICT(task_id) DO UPDATE SET
+              stage_id=excluded.stage_id,start_date=excluded.start_date,
+              manual_block_reason=excluded.manual_block_reason,updated_at=excluded.updated_at
+            """,[.int(taskID),stageID.map(SQLValue.int) ?? .null,.text(start),.text(reason),
+                  .text(stamp),.text(stamp)])
+        }
+        try event(taskID,kind:"planning",details:try json([
+            "stage_id":stageID.map { String($0) } ?? "",
+            "start_date":start,"due_date":due,"manual_block_reason":reason
+        ]))
+        try invalidateEligibilityPlans([taskID])
+        return try taskPlanningUnlocked(taskID:taskID)
+    }
+    private func tasksShareHierarchy(_ firstID:Int64,_ secondID:Int64) throws -> Bool {
+        !(try db.rows("""
+        WITH RECURSIVE
+        first_ancestors(id) AS (
+          SELECT parent_task_id FROM task_hierarchy WHERE child_task_id=?
+          UNION
+          SELECT hierarchy.parent_task_id
+          FROM task_hierarchy hierarchy
+          JOIN first_ancestors ON hierarchy.child_task_id=first_ancestors.id
+        ),
+        first_descendants(id) AS (
+          SELECT child_task_id FROM task_hierarchy WHERE parent_task_id=?
+          UNION
+          SELECT hierarchy.child_task_id
+          FROM task_hierarchy hierarchy
+          JOIN first_descendants ON hierarchy.parent_task_id=first_descendants.id
+        )
+        SELECT 1 AS found
+        WHERE ? IN (SELECT id FROM first_ancestors)
+           OR ? IN (SELECT id FROM first_descendants)
+        LIMIT 1
+        """,[.int(firstID),.int(firstID),.int(secondID),.int(secondID)])).isEmpty
+    }
+    private func replaceDependenciesUnlocked(taskID:Int64,predecessorIDs:[Int64]) throws {
+        guard predecessorIDs.allSatisfy({ $0 > 0 }),Set(predecessorIDs).count == predecessorIDs.count else {
+            throw PlannerError.invalid("Список зависимостей содержит неверные или повторяющиеся задачи.")
+        }
+        guard !predecessorIDs.contains(taskID) else {
+            throw PlannerError.invalid("Задача не может зависеть сама от себя.")
+        }
+        guard let taskProject = try db.rows("SELECT project FROM tasks WHERE id=?",[.int(taskID)])
+            .first?["project"] as? String else {
+            throw PlannerError.invalid("Задача не найдена.")
+        }
+        for predecessorID in predecessorIDs {
+            guard let predecessorProject = try db.rows("SELECT project FROM tasks WHERE id=?",[.int(predecessorID)])
+                .first?["project"] as? String else {
+                throw PlannerError.invalid("Предшествующая задача не найдена.")
+            }
+            guard predecessorProject == taskProject else {
+                throw PlannerError.invalid("Зависимости между разными проектами не поддерживаются.")
+            }
+            guard try !tasksShareHierarchy(taskID,predecessorID) else {
+                throw PlannerError.invalid("Нельзя создавать зависимость между родительской задачей и её подзадачей.")
+            }
+        }
+        let existing = try db.rows("""
+        SELECT predecessor_task_id FROM task_dependencies WHERE task_id=?
+        """,[.int(taskID)]).compactMap { $0["predecessor_task_id"] as? Int64 }
+        let oldSet = Set(existing),newSet = Set(predecessorIDs)
+        guard oldSet != newSet else { return }
+        for id in oldSet.subtracting(newSet) {
+            try db.run("DELETE FROM task_dependencies WHERE task_id=? AND predecessor_task_id=?",
+                       [.int(taskID),.int(id)])
+        }
+        let stamp = PlannerClock.now()
+        for id in newSet.subtracting(oldSet) {
+            try db.run("""
+            INSERT INTO task_dependencies(task_id,predecessor_task_id,created_at) VALUES(?,?,?)
+            """,[.int(taskID),.int(id),.text(stamp)])
+        }
+        let cycle = try db.rows("""
+        WITH RECURSIVE predecessors(origin,current) AS (
+          SELECT task_id,predecessor_task_id FROM task_dependencies
+          UNION
+          SELECT predecessors.origin,dependency.predecessor_task_id
+          FROM predecessors
+          JOIN task_dependencies dependency ON dependency.task_id=predecessors.current
+        )
+        SELECT 1 AS found FROM predecessors WHERE origin=current LIMIT 1
+        """)
+        guard cycle.isEmpty else { throw PlannerError.invalid("Зависимости задач образуют цикл.") }
+        try event(taskID,kind:"dependencies",details:try json(["predecessor_ids":predecessorIDs.sorted()]))
+        try invalidateEligibilityPlans([taskID])
+    }
+    private func writeTaskPlanningDetailsUnlocked(
+        taskID:Int64,input proposedInput:TaskPlanningDetailsInput
+    ) throws {
+        let input = try proposedInput.validated()
+        let current = try taskPlanningUnlocked(taskID:taskID).detailsInput
+        guard current != input else { return }
+        let stamp = PlannerClock.now()
+        let isDefault = input.kind == .task && input.state == .automatic &&
+            input.assignee.isEmpty && input.story_points == 0 && input.labels.isEmpty &&
+            input.description.isEmpty && input.schedule_mode == .automatic
+        if isDefault {
+            try db.run("DELETE FROM task_planning_details WHERE task_id=?",[.int(taskID)])
+        } else {
+            try db.run("""
+            INSERT INTO task_planning_details(
+              task_id,kind,state,assignee,story_points,labels_json,description,schedule_mode,
+              created_at,updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(task_id) DO UPDATE SET
+              kind=excluded.kind,state=excluded.state,assignee=excluded.assignee,
+              story_points=excluded.story_points,labels_json=excluded.labels_json,
+              description=excluded.description,schedule_mode=excluded.schedule_mode,
+              updated_at=excluded.updated_at
+            """,[.int(taskID),.text(input.kind.rawValue),.text(input.state.rawValue),
+                  .text(input.assignee),.int(Int64(input.story_points)),
+                  .text(String(decoding:try encoder.encode(input.labels),as:UTF8.self)),
+                  .text(input.description),.text(input.schedule_mode.rawValue),
+                  .text(stamp),.text(stamp)])
+        }
+        try db.run("UPDATE tasks SET updated_at=? WHERE id=?",[.text(stamp),.int(taskID)])
+        try event(taskID,kind:"planning_details",details:try json(input))
+        try invalidateEligibilityPlans([taskID])
+    }
+    private func writeTaskExecutionSettingsUnlocked(
+        taskID:Int64,remainingMinutes:Int?,priority:Int?
+    ) throws {
+        guard let row = try db.rows(
+            "SELECT minutes,priority FROM tasks WHERE id=? LIMIT 1",[.int(taskID)]
+        ).first,let currentMinutes = row["minutes"] as? Int64,
+              let currentPriority = row["priority"] as? Int64 else {
+            throw PlannerError.invalid("Задача не найдена.")
+        }
+        let minutes = remainingMinutes ?? Int(currentMinutes)
+        let nextPriority = priority ?? Int(currentPriority)
+        try Validation.integer(minutes,name:"Осталось работы",range:5...480)
+        try Validation.integer(nextPriority,name:"Приоритет",range:1...3)
+        guard minutes != Int(currentMinutes) || nextPriority != Int(currentPriority) else { return }
+        let stamp = PlannerClock.now()
+        try db.run(
+            "UPDATE tasks SET minutes=?,priority=?,updated_at=? WHERE id=?",
+            [.int(Int64(minutes)),.int(Int64(nextPriority)),.text(stamp),.int(taskID)]
+        )
+        try event(taskID,kind:"planning_estimate",details:try json([
+            "minutes":minutes,"priority":nextPriority
+        ]))
+        try invalidateEligibilityPlans([taskID])
+    }
+    @discardableResult public func updateTaskPlanning(
+        taskID:Int64,stageID:Int64?,startDate:String,dueDate:String,
+        manualBlockReason:String,predecessorIDs:[Int64],
+        details:TaskPlanningDetailsInput? = nil,remainingMinutes:Int? = nil,
+        priority:Int? = nil
+    ) throws -> ProjectPlanning {
+        try validID(taskID)
+        return try locked { try db.transaction {
+            let planning = try writeTaskPlanningUnlocked(
+                taskID:taskID,stageID:stageID,startDate:startDate,dueDate:dueDate,
+                manualBlockReason:manualBlockReason
+            )
+            try replaceDependenciesUnlocked(taskID:taskID,predecessorIDs:predecessorIDs)
+            if let details {
+                try writeTaskPlanningDetailsUnlocked(taskID:taskID,input:details)
+            }
+            try writeTaskExecutionSettingsUnlocked(
+                taskID:taskID,remainingMinutes:remainingMinutes,priority:priority
+            )
+            return try projectPlanningUnlocked(projectID:planning.project_id)
+        } }
+    }
+    @discardableResult public func setTaskStage(taskID:Int64,stageID:Int64?) throws -> TaskPlanning {
+        try validID(taskID)
+        return try locked { try db.transaction {
+            let current = try taskPlanningUnlocked(taskID:taskID)
+            return try writeTaskPlanningUnlocked(
+                taskID:taskID,stageID:stageID,startDate:current.start_date,dueDate:current.due_date,
+                manualBlockReason:current.manual_block_reason
+            )
+        } }
+    }
+    @discardableResult public func setTaskSchedule(taskID:Int64,startDate:String,
+                                                   dueDate:String) throws -> TaskPlanning {
+        try validID(taskID)
+        return try locked { try db.transaction {
+            let current = try taskPlanningUnlocked(taskID:taskID)
+            return try writeTaskPlanningUnlocked(
+                taskID:taskID,stageID:current.stage_id,startDate:startDate,dueDate:dueDate,
+                manualBlockReason:current.manual_block_reason
+            )
+        } }
+    }
+    @discardableResult public func shiftTaskSchedule(taskID:Int64,byDays days:Int) throws -> TaskPlanning {
+        try validID(taskID)
+        guard (-365000...365000).contains(days) else {
+            throw PlannerError.invalid("Сдвиг расписания выходит за допустимые границы.")
+        }
+        return try locked { try db.transaction {
+            let current = try taskPlanningUnlocked(taskID:taskID)
+            guard !current.due_date.isEmpty else {
+                throw PlannerError.invalid("У задачи нет даты окончания для перемещения.")
+            }
+            func shifted(_ day:String) throws -> String {
+                guard let date = PlannerClock.date(day),
+                      let result = Calendar(identifier:.gregorian).date(byAdding:.day,value:days,to:date) else {
+                    throw PlannerError.invalid("Не удалось сдвинуть дату задачи.")
+                }
+                return try Validation.day(PlannerClock.day(result))
+            }
+            let due = try shifted(current.due_date)
+            let start = current.start_date.isEmpty ? "" : try shifted(current.start_date)
+            return try writeTaskPlanningUnlocked(
+                taskID:taskID,stageID:current.stage_id,startDate:start,dueDate:due,
+                manualBlockReason:current.manual_block_reason
+            )
+        } }
+    }
+    @discardableResult public func setTaskManualBlockReason(taskID:Int64,reason:String) throws -> TaskPlanning {
+        try validID(taskID)
+        return try locked { try db.transaction {
+            let current = try taskPlanningUnlocked(taskID:taskID)
+            return try writeTaskPlanningUnlocked(
+                taskID:taskID,stageID:current.stage_id,startDate:current.start_date,
+                dueDate:current.due_date,manualBlockReason:reason
+            )
+        } }
+    }
+    public func dependencies(taskID:Int64) throws -> [TaskDependency] {
+        try validID(taskID)
+        return try locked { try db.readTransaction {
+            guard let project = try db.rows("SELECT project FROM tasks WHERE id=?",[.int(taskID)])
+                .first?["project"] as? String else { throw PlannerError.invalid("Задача не найдена.") }
+            readCheckpointForTesting?("dependencies.project")
+            return try dependencyRowsUnlocked(projectName:project).filter { $0.task_id == taskID }
+        } }
+    }
+    @discardableResult public func addTaskDependency(taskID:Int64,
+                                                     predecessorID:Int64) throws -> TaskDependency {
+        try validID(taskID); try validID(predecessorID)
+        return try locked { try db.transaction {
+            let current = try taskPlanningUnlocked(taskID:taskID).predecessor_ids
+            guard !current.contains(predecessorID) else {
+                throw PlannerError.invalid("Такая зависимость уже существует.")
+            }
+            try replaceDependenciesUnlocked(taskID:taskID,predecessorIDs:current + [predecessorID])
+            guard let row = try db.rows("""
+            SELECT task_id,predecessor_task_id,created_at FROM task_dependencies
+            WHERE task_id=? AND predecessor_task_id=?
+            """,[.int(taskID),.int(predecessorID)]).first,
+                  let createdAt = row["created_at"] as? String else {
+                throw PlannerError.storage("Не удалось прочитать созданную зависимость.")
+            }
+            return TaskDependency(task_id:taskID,predecessor_task_id:predecessorID,
+                                  created_at:createdAt)
+        } }
+    }
+    public func removeTaskDependency(taskID:Int64,predecessorID:Int64) throws {
+        try validID(taskID); try validID(predecessorID)
+        try locked { try db.transaction {
+            let current = try taskPlanningUnlocked(taskID:taskID).predecessor_ids
+            guard current.contains(predecessorID) else {
+                throw PlannerError.invalid("Зависимость задачи не найдена.")
+            }
+            try replaceDependenciesUnlocked(
+                taskID:taskID,predecessorIDs:current.filter { $0 != predecessorID }
+            )
+        } }
+    }
+    private func clearProjectSpecificPlanningUnlocked(taskIDs:[Int64],stamp:String) throws {
+        for taskID in taskIDs {
+            try db.run("""
+            UPDATE task_planning SET stage_id=NULL,updated_at=? WHERE task_id=?
+            """,[.text(stamp),.int(taskID)])
+            try db.run("""
+            DELETE FROM task_planning
+            WHERE task_id=? AND stage_id IS NULL AND start_date='' AND manual_block_reason=''
+            """,[.int(taskID)])
+            try db.run("""
+            DELETE FROM task_dependencies WHERE task_id=? OR predecessor_task_id=?
+            """,[.int(taskID),.int(taskID)])
+        }
+    }
+    private func taskRows() throws -> [[String:Any]] {
+        try db.rows("""
+        SELECT tasks.*,task_hierarchy.parent_task_id,
+               task_hierarchy.position AS subtask_position
+        FROM tasks
+        LEFT JOIN task_hierarchy ON task_hierarchy.child_task_id=tasks.id
+        ORDER BY CASE tasks.status WHEN 'todo' THEN 0 ELSE 1 END,
+                 tasks.priority,tasks.id DESC
+        """)
+    }
+    private func decodedTasks() throws -> [PlannerTask] {
+        try taskRows().map { try decode(PlannerTask.self,row:$0) }
+    }
+    private func visibleTasks(from tasks:[PlannerTask]) -> [PlannerTask] {
+        let byID = Dictionary(uniqueKeysWithValues:tasks.map { ($0.id,$0) })
+        return tasks.filter { task in
+            guard task.status != "archived" else { return false }
+            guard let parentID = task.parent_task_id else { return true }
+            return byID[parentID]?.status != "archived"
+        }
+    }
     public func tasks(includeArchived:Bool = false) throws -> [PlannerTask] {
         try locked {
-            try db.rows("SELECT * FROM tasks " + (includeArchived ? "" : "WHERE status!='archived' ") +
-                        "ORDER BY CASE status WHEN 'todo' THEN 0 ELSE 1 END, priority, id DESC")
-                .map { try decode(PlannerTask.self,row:$0) }
+            let result = try decodedTasks()
+            return includeArchived ? result : visibleTasks(from:result)
+        }
+    }
+    /// Root tasks are the units counted as projects' top-level work. Children
+    /// remain available through `tasks` and `subtasks` for presentation.
+    public func rootTasks(includeArchived:Bool = false) throws -> [PlannerTask] {
+        try tasks(includeArchived:includeArchived).filter { $0.parent_task_id == nil }
+    }
+    public func task(id:Int64,includeArchived:Bool = false) throws -> PlannerTask? {
+        try validID(id)
+        return try tasks(includeArchived:includeArchived).first { $0.id == id }
+    }
+    /// Returns direct children in their stable persisted order. When archived
+    /// rows are excluded, children of an archived parent are hidden as well.
+    public func subtasks(of parentID:Int64,includeArchived:Bool = false) throws -> [PlannerTask] {
+        try validID(parentID)
+        return try locked {
+            let all = try decodedTasks()
+            guard all.contains(where:{ $0.id == parentID }) else {
+                throw PlannerError.invalid("Родительская задача не найдена.")
+            }
+            let available = includeArchived ? all : visibleTasks(from:all)
+            return available.filter { $0.parent_task_id == parentID }.sorted {
+                ($0.subtask_position ?? .max,$0.id) < ($1.subtask_position ?? .max,$1.id)
+            }
+        }
+    }
+    public func progress(id:Int64) throws -> TaskProgress {
+        let children = try subtasks(of:id)
+        return TaskProgress(completed:children.count(where:{ $0.status == "done" }),total:children.count)
+    }
+    private func messagesUnlocked(limit:Int) throws -> [ChatMessage] {
+        let rows = try db.rows(
+            "SELECT * FROM messages ORDER BY id DESC LIMIT ?",
+            [.int(Int64(max(1,min(limit,10000))))]
+        )
+        return try rows.reversed().map { raw in
+            var row = raw; var drafts: [[String:Any]] = []
+            guard let id = row["id"] as? Int64 else {
+                throw PlannerError.storage("Повреждён идентификатор сообщения.")
+            }
+            for draft in try db.rows("SELECT * FROM drafts WHERE message_id=? ORDER BY id",[.int(id)]) {
+                guard let text = draft["task_json"] as? String else {
+                    throw PlannerError.storage("Повреждён черновик.")
+                }
+                drafts.append([
+                    "id":draft["id"] ?? NSNull(),"status":draft["status"] ?? NSNull(),
+                    "task_id":draft["task_id"] ?? NSNull(),
+                    "task":try JSONSerialization.jsonObject(with:Data(text.utf8))
+                ])
+            }
+            row["drafts"] = drafts
+            return try decode(ChatMessage.self,row:row)
         }
     }
     public func messages(limit:Int = 80) throws -> [ChatMessage] {
         try locked {
-            let rows = try db.rows("SELECT * FROM messages ORDER BY id DESC LIMIT ?",[.int(Int64(max(1,min(limit,10000))))])
-            return try rows.reversed().map { raw in
-                var row = raw; var drafts: [[String:Any]] = []
-                guard let id = row["id"] as? Int64 else { throw PlannerError.storage("Повреждён идентификатор сообщения.") }
-                for d in try db.rows("SELECT * FROM drafts WHERE message_id=? ORDER BY id",[.int(id)]) {
-                    guard let text = d["task_json"] as? String else { throw PlannerError.storage("Повреждён черновик.") }
-                    drafts.append(["id":d["id"] ?? NSNull(),"status":d["status"] ?? NSNull(),
-                                   "task_id":d["task_id"] ?? NSNull(),"task":try JSONSerialization.jsonObject(with:Data(text.utf8))])
-                }
-                row["drafts"] = drafts; return try decode(ChatMessage.self,row:row)
-            }
+            try db.readTransaction { try messagesUnlocked(limit:limit) }
         }
     }
     @discardableResult public func addMessage(role:String, content:String, drafts:[TaskInput] = []) throws -> Int64 {
@@ -994,7 +4011,7 @@ public final class PlannerStore: @unchecked Sendable {
         } }
     }
     @discardableResult public func addTask(_ input:TaskInput, draftID:Int64? = nil) throws -> Int64 {
-        let task = try input.validated()
+        let proposedTask = try input.validated()
         return try locked { try db.transaction {
             if let draftID {
                 try validID(draftID)
@@ -1005,6 +4022,8 @@ public final class PlannerStore: @unchecked Sendable {
                 guard d["status"] as? String == "pending" else { throw PlannerError.invalid("Этот черновик уже отклонён.") }
             }
             let stamp = PlannerClock.now()
+            var task = proposedTask
+            task.project = try ensureProject(named:task.project,stamp:stamp).name
             try db.run("INSERT INTO tasks(title,project,result,minutes,priority,due_date,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
                        [.text(task.title),.text(task.project),.text(task.result),.int(Int64(task.minutes)),.int(Int64(task.priority)),
                         .text(task.due_date),.text(stamp),.text(stamp)])
@@ -1017,11 +4036,233 @@ public final class PlannerStore: @unchecked Sendable {
             return id
         } }
     }
+    private func directChildIDs(of parentID:Int64) throws -> [Int64] {
+        try db.rows("""
+        SELECT child_task_id FROM task_hierarchy
+        WHERE parent_task_id=? ORDER BY position,child_task_id
+        """,[.int(parentID)]).compactMap { $0["child_task_id"] as? Int64 }
+    }
+    private func parentID(of taskID:Int64) throws -> Int64? {
+        try db.rows("SELECT parent_task_id FROM task_hierarchy WHERE child_task_id=?",[.int(taskID)])
+            .first?["parent_task_id"] as? Int64
+    }
+    private func replaceChildren(of parentID:Int64,with orderedIDs:[Int64]) throws {
+        try db.run("DELETE FROM task_hierarchy WHERE parent_task_id=?",[.int(parentID)])
+        for (position,childID) in orderedIDs.enumerated() {
+            try db.run(
+                "INSERT INTO task_hierarchy(child_task_id,parent_task_id,position) VALUES(?,?,?)",
+                [.int(childID),.int(parentID),.int(Int64(position))]
+            )
+        }
+    }
+    private func insertionPosition(_ requested:Int?,count:Int) throws -> Int {
+        let position = requested ?? count
+        guard (0...count).contains(position) else {
+            throw PlannerError.invalid("Позиция подзадачи выходит за границы списка.")
+        }
+        return position
+    }
+    private func reopenDoneParentIfNeeded(_ parentID:Int64) throws {
+        guard let status = try db.rows("SELECT status FROM tasks WHERE id=?",[.int(parentID)])
+            .first?["status"] as? String else {
+            throw PlannerError.invalid("Родительская задача не найдена.")
+        }
+        guard status == "done" else { return }
+        let stamp = PlannerClock.now()
+        try db.run(
+            "UPDATE tasks SET status='todo',updated_at=?,completed_at=NULL WHERE id=?",
+            [.text(stamp),.int(parentID)]
+        )
+        try event(parentID,kind:"status",details:try json(["from":"done","to":"todo","reason":"todo_subtask"]))
+    }
+    private func hierarchyEvent(_ taskID:Int64,from oldParent:Int64?,to newParent:Int64?,position:Int?) throws {
+        let details:[String:Any] = [
+            "from_parent_id":oldParent.map { NSNumber(value:$0) } ?? NSNull(),
+            "to_parent_id":newParent.map { NSNumber(value:$0) } ?? NSNull(),
+            "position":position.map { NSNumber(value:$0) } ?? NSNull()
+        ]
+        let data = try JSONSerialization.data(withJSONObject:details,options:[.sortedKeys])
+        try event(taskID,kind:"hierarchy",details:String(decoding:data,as:UTF8.self))
+    }
+    /// Adds a direct child. Its project is inherited from the root parent.
+    @discardableResult public func addSubtask(_ input:TaskInput,to parentID:Int64,
+                                               at requestedPosition:Int? = nil) throws -> Int64 {
+        try validID(parentID)
+        return try locked { try db.transaction {
+            guard let parent = try db.rows("SELECT project,status FROM tasks WHERE id=?",[.int(parentID)]).first,
+                  let project = parent["project"] as? String,
+                  let parentStatus = parent["status"] as? String else {
+                throw PlannerError.invalid("Родительская задача не найдена.")
+            }
+            guard try self.parentID(of:parentID) == nil else {
+                throw PlannerError.invalid("Подзадача не может содержать собственные подзадачи.")
+            }
+            guard parentStatus != "archived" else {
+                throw PlannerError.invalid("Нельзя добавить подзадачу в архивную задачу.")
+            }
+            var candidate = input
+            candidate.project = project
+            let task = try candidate.validated()
+            var children = try directChildIDs(of:parentID)
+            let position = try insertionPosition(requestedPosition,count:children.count)
+            let stamp = PlannerClock.now()
+            _ = try ensureProject(named:task.project,stamp:stamp)
+            try db.run("INSERT INTO tasks(title,project,result,minutes,priority,due_date,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                       [.text(task.title),.text(task.project),.text(task.result),.int(Int64(task.minutes)),.int(Int64(task.priority)),
+                        .text(task.due_date),.text(stamp),.text(stamp)])
+            let id = db.lastID
+            children.insert(id,at:position)
+            try replaceChildren(of:parentID,with:children)
+            try db.run("UPDATE tasks SET updated_at=? WHERE id=?",[.text(stamp),.int(parentID)])
+            try event(id,kind:"created",details:try json(task))
+            try hierarchyEvent(id,from:nil,to:parentID,position:position)
+            try reopenDoneParentIfNeeded(parentID)
+            // Turning a formerly schedulable task into a container changes plan
+            // membership even when that plan did not reference the new child yet.
+            try invalidatePlans(Set([parentID]))
+            return id
+        } }
+    }
+    /// Reparents or reorders a leaf task. Passing `nil` promotes it to a root.
+    public func moveSubtask(id:Int64,to newParentID:Int64?,at requestedPosition:Int? = nil) throws {
+        try validID(id)
+        if let newParentID { try validID(newParentID) }
+        guard newParentID != id else { throw PlannerError.invalid("Задача не может быть подзадачей самой себя.") }
+        try locked { try db.transaction {
+            guard let taskRow = try db.rows("SELECT project,status FROM tasks WHERE id=?",[.int(id)]).first,
+                  let oldProject = taskRow["project"] as? String,
+                  let taskStatus = taskRow["status"] as? String else {
+                throw PlannerError.invalid("Задача не найдена.")
+            }
+            guard try directChildIDs(of:id).isEmpty else {
+                throw PlannerError.invalid("Задачу с подзадачами нельзя сделать подзадачей другой задачи.")
+            }
+            let oldParentID = try parentID(of:id)
+            var newProject = oldProject
+            if let newParentID {
+                guard let parent = try db.rows("SELECT project,status FROM tasks WHERE id=?",[.int(newParentID)]).first,
+                      let project = parent["project"] as? String,
+                      let status = parent["status"] as? String else {
+                    throw PlannerError.invalid("Новая родительская задача не найдена.")
+                }
+                guard try parentID(of:newParentID) == nil else {
+                    throw PlannerError.invalid("Подзадача не может содержать собственные подзадачи.")
+                }
+                guard status != "archived" else {
+                    throw PlannerError.invalid("Нельзя переместить подзадачу в архивную задачу.")
+                }
+                let dependency = try db.rows("""
+                SELECT 1 AS found FROM task_dependencies
+                WHERE (task_id=? AND predecessor_task_id=?)
+                   OR (task_id=? AND predecessor_task_id=?)
+                LIMIT 1
+                """,[.int(id),.int(newParentID),.int(newParentID),.int(id)])
+                guard dependency.isEmpty else {
+                    throw PlannerError.invalid("Нельзя сделать зависимые задачи родителем и подзадачей.")
+                }
+                newProject = project
+            } else if requestedPosition != nil {
+                throw PlannerError.invalid("Для корневой задачи позиция подзадачи не используется.")
+            }
+            if oldParentID == newParentID, let parentID = newParentID {
+                var reordered = try directChildIDs(of:parentID).filter { $0 != id }
+                let position = try insertionPosition(requestedPosition,count:reordered.count)
+                reordered.insert(id,at:position)
+                try replaceChildren(of:parentID,with:reordered)
+                try db.run("UPDATE tasks SET updated_at=? WHERE id=?",[.text(PlannerClock.now()),.int(parentID)])
+                try hierarchyEvent(id,from:oldParentID,to:newParentID,position:position)
+                return
+            }
+
+            if let oldParentID {
+                let remaining = try directChildIDs(of:oldParentID).filter { $0 != id }
+                try replaceChildren(of:oldParentID,with:remaining)
+            }
+            var finalPosition:Int?
+            if let newParentID {
+                var target = try directChildIDs(of:newParentID).filter { $0 != id }
+                let position = try insertionPosition(requestedPosition,count:target.count)
+                target.insert(id,at:position)
+                try replaceChildren(of:newParentID,with:target)
+                finalPosition = position
+            }
+            let stamp = PlannerClock.now()
+            if newProject != oldProject {
+                try db.run("UPDATE tasks SET project=?,updated_at=? WHERE id=?",[.text(newProject),.text(stamp),.int(id)])
+                try clearProjectSpecificPlanningUnlocked(taskIDs:[id],stamp:stamp)
+            } else {
+                try db.run("UPDATE tasks SET updated_at=? WHERE id=?",[.text(stamp),.int(id)])
+            }
+            for parentID in Set([oldParentID,newParentID].compactMap { $0 }) {
+                try db.run("UPDATE tasks SET updated_at=? WHERE id=?",[.text(stamp),.int(parentID)])
+            }
+            try hierarchyEvent(id,from:oldParentID,to:newParentID,position:finalPosition)
+            if taskStatus == "todo", let newParentID { try reopenDoneParentIfNeeded(newParentID) }
+            try invalidatePlans(Set([id] + [oldParentID,newParentID].compactMap { $0 }))
+        } }
+    }
+    /// Reorders all non-archived children. Archived children remain anchored in
+    /// their saved slots so restoring one also restores its previous position.
+    public func reorderSubtasks(parentID:Int64,orderedIDs:[Int64]) throws {
+        try validID(parentID)
+        guard orderedIDs.allSatisfy({ $0 > 0 }),Set(orderedIDs).count == orderedIDs.count else {
+            throw PlannerError.invalid("Список подзадач содержит неверные или повторяющиеся идентификаторы.")
+        }
+        try locked { try db.transaction {
+            guard !(try db.rows("SELECT 1 AS found FROM tasks WHERE id=?",[.int(parentID)]).isEmpty) else {
+                throw PlannerError.invalid("Родительская задача не найдена.")
+            }
+            let current = try directChildIDs(of:parentID)
+            let activeIDs = try db.rows("""
+            SELECT h.child_task_id FROM task_hierarchy h
+            JOIN tasks ON tasks.id=h.child_task_id
+            WHERE h.parent_task_id=? AND tasks.status!='archived'
+            ORDER BY h.position,h.child_task_id
+            """,[.int(parentID)]).compactMap { $0["child_task_id"] as? Int64 }
+            guard Set(activeIDs) == Set(orderedIDs),activeIDs.count == orderedIDs.count else {
+                throw PlannerError.invalid("Для изменения порядка нужно передать все неархивные подзадачи ровно по одному разу.")
+            }
+            var nextVisible = orderedIDs.makeIterator()
+            let activeSet = Set(activeIDs)
+            let merged = current.map { childID in
+                guard activeSet.contains(childID),let replacement = nextVisible.next() else { return childID }
+                return replacement
+            }
+            guard current != merged else { return }
+            try replaceChildren(of:parentID,with:merged)
+            try db.run("UPDATE tasks SET updated_at=? WHERE id=?",[.text(PlannerClock.now()),.int(parentID)])
+            let details = try json(["ordered_ids":merged])
+            try event(parentID,kind:"subtasks_reordered",details:details)
+        } }
+    }
+    public func deleteTask(id:Int64) throws {
+        try validID(id)
+        try locked { try db.transaction {
+            guard let before = try db.rows("SELECT * FROM tasks WHERE id=?",[.int(id)]).first else {
+                throw PlannerError.invalid("Задача не найдена.")
+            }
+            guard try directChildIDs(of:id).isEmpty else {
+                throw PlannerError.invalid("Сначала удали или вынеси подзадачи из этой задачи.")
+            }
+            let oldParentID = try parentID(of:id)
+            try db.run("DELETE FROM tasks WHERE id=?",[.int(id)])
+            if let oldParentID {
+                let remaining = try directChildIDs(of:oldParentID)
+                try replaceChildren(of:oldParentID,with:remaining)
+                try db.run("UPDATE tasks SET updated_at=? WHERE id=?",[.text(PlannerClock.now()),.int(oldParentID)])
+            }
+            try db.run("UPDATE drafts SET status='discarded',task_id=NULL WHERE task_id=?",[.int(id)])
+            let data = try JSONSerialization.data(withJSONObject:before,options:[.sortedKeys])
+            try event(id,kind:"deleted",details:String(decoding:data,as:UTF8.self))
+            try invalidatePlans(Set([id] + [oldParentID].compactMap { $0 }))
+        } }
+    }
     private func event(_ id:Int64,kind:String,details:String) throws {
         try db.run("INSERT INTO events(task_id,kind,details,created_at) VALUES(?,?,?,?)",
                    [.int(id),.text(kind),.text(details),.text(PlannerClock.now())])
     }
-    private func invalidatePlans(_ taskID:Int64) throws {
+    private func invalidateProjectPlans(projectNames:Set<String>,taskIDs:Set<Int64>) throws {
+        guard !projectNames.isEmpty || !taskIDs.isEmpty else { return }
         var affectedDays:[String] = []
         for row in try db.rows("SELECT day,plan_json FROM plans ORDER BY day") {
             guard let rowDay = row["day"] as? String, let raw = row["plan_json"] as? String else {
@@ -1029,61 +4270,261 @@ public final class PlannerStore: @unchecked Sendable {
             }
             guard let plan = try? decoder.decode(DayPlan.self,from:Data(raw.utf8)) else {
                 // Plans are a rebuildable cache. Remove malformed cache rows in the
-                // same transaction so they cannot block an unrelated task mutation.
+                // same transaction so they cannot block an unrelated mutation.
                 affectedDays.append(rowDay)
                 continue
             }
-            if plan.blocks.contains(where:{$0.task_id == taskID}) || plan.remaining.contains(where:{$0.task_id == taskID}) {
-                affectedDays.append(rowDay)
-            }
+            let containsTask = plan.blocks.contains(where:{ $0.task_id.map(taskIDs.contains) == true }) ||
+                plan.remaining.contains(where:{ taskIDs.contains($0.task_id) })
+            let projectMembershipChanged = !projectNames.isEmpty &&
+                (plan.project.isEmpty || projectNames.contains(plan.project))
+            if containsTask || projectMembershipChanged { affectedDays.append(rowDay) }
         }
         // Always bind the SQLite row key. The embedded plan.day may itself be stale.
         for day in affectedDays { try db.run("DELETE FROM plans WHERE day=?",[.text(day)]) }
     }
-    public func updateTask(id:Int64,input:TaskInput) throws {
+    private func invalidatePlans(_ taskIDs:Set<Int64>,includingProjectPlans:Bool = false) throws {
+        guard !taskIDs.isEmpty else { return }
+        let affectedProjects:Set<String>
+        if includingProjectPlans {
+            affectedProjects = Set(try db.rows("SELECT id,project FROM tasks").compactMap { row in
+                guard let id = row["id"] as? Int64,taskIDs.contains(id) else { return nil }
+                return row["project"] as? String
+            })
+        } else {
+            affectedProjects = []
+        }
+        try invalidateProjectPlans(projectNames:affectedProjects,taskIDs:taskIDs)
+    }
+    private func invalidateEligibilityPlans(_ taskIDs:Set<Int64>) throws {
+        try invalidatePlans(taskIDs,includingProjectPlans:true)
+    }
+    private func invalidatePlans(_ taskID:Int64) throws { try invalidatePlans([taskID]) }
+    private func updateTaskUnlocked(id:Int64,task proposedTask:TaskInput,allowsArchived:Bool) throws {
+        let lookup = allowsArchived
+            ? "SELECT * FROM tasks WHERE id=?"
+            : "SELECT * FROM tasks WHERE id=? AND status!='archived'"
+        guard let before = try db.rows(lookup,[.int(id)]).first else {
+            throw PlannerError.invalid("Задача не найдена.")
+        }
+        guard let previousProject = before["project"] as? String else {
+            throw PlannerError.storage("Повреждён проект задачи.")
+        }
+        let children = try directChildIDs(of:id)
+        let stamp = PlannerClock.now()
+        var task = proposedTask
+        task.project = try ensureProject(named:task.project,stamp:stamp).name
+        if task.project != previousProject, try parentID(of:id) != nil {
+            throw PlannerError.invalid("Проект вложенной задачи определяется её родительской задачей.")
+        }
+        let existingPlanning = try taskPlanningUnlocked(taskID:id)
+        _ = try validatedPlanningValues(
+            startDate:existingPlanning.start_date,dueDate:task.due_date,
+            manualBlockReason:existingPlanning.manual_block_reason
+        )
+        let currentInput = try decode(PlannerTask.self,row:before).input
+        guard currentInput != task else { return }
+        try db.run("UPDATE tasks SET title=?,project=?,result=?,minutes=?,priority=?,due_date=?,updated_at=? WHERE id=?",
+                   [.text(task.title),.text(task.project),.text(task.result),.int(Int64(task.minutes)),.int(Int64(task.priority)),
+                    .text(task.due_date),.text(stamp),.int(id)])
+        if task.project != previousProject {
+            for childID in children {
+                try db.run("UPDATE tasks SET project=?,updated_at=? WHERE id=?",[.text(task.project),.text(stamp),.int(childID)])
+                try event(childID,kind:"project_inherited",details:try json(["from":previousProject,"to":task.project]))
+            }
+            try clearProjectSpecificPlanningUnlocked(taskIDs:[id] + children,stamp:stamp)
+        }
+        try invalidatePlans(Set(children + [id]))
+        let after = try JSONSerialization.jsonObject(with:encoder.encode(task))
+        let details = try JSONSerialization.data(withJSONObject:["before":before,"after":after])
+        try event(id,kind:"edited",details:String(decoding:details,as:UTF8.self))
+    }
+    private func setTaskStatusUnlocked(id:Int64,status:String) throws {
+        guard ["todo","done","archived"].contains(status) else {
+            throw PlannerError.invalid("Неизвестный статус задачи.")
+        }
+        guard let old = try db.rows("SELECT status FROM tasks WHERE id=?",[.int(id)]).first?["status"] as? String else {
+            throw PlannerError.invalid("Задача не найдена.")
+        }
+        if old == status { return }
+        let children = try directChildIDs(of:id)
+        if status == "done",!children.isEmpty {
+            let pending = try db.rows("""
+            SELECT 1 AS found FROM tasks
+            WHERE id IN (SELECT child_task_id FROM task_hierarchy WHERE parent_task_id=?)
+              AND status='todo' LIMIT 1
+            """,[.int(id)])
+            guard pending.isEmpty else {
+                throw PlannerError.invalid("Сначала заверши все активные подзадачи.")
+            }
+        }
+        let stamp = PlannerClock.now()
+        try db.run("UPDATE tasks SET status=?,updated_at=?,completed_at=? WHERE id=?",
+                   [.text(status),.text(stamp),status == "done" ? .text(stamp) : .null,.int(id)])
+        if status == "archived" { try invalidatePlans(Set(children + [id])) }
+        try event(id,kind:"status",details:try json(["from":old,"to":status]))
+        if let parentID = try parentID(of:id) {
+            try db.run("UPDATE tasks SET updated_at=? WHERE id=?",[.text(stamp),.int(parentID)])
+            if status == "todo" { try reopenDoneParentIfNeeded(parentID) }
+        }
+    }
+    private func blockingPredecessorIDsUnlocked(taskID:Int64) throws -> [Int64] {
+        try db.rows("""
+        SELECT dependency.predecessor_task_id
+        FROM task_dependencies dependency
+        JOIN tasks predecessor ON predecessor.id=dependency.predecessor_task_id
+        WHERE dependency.task_id=? AND predecessor.status!='done'
+        ORDER BY dependency.predecessor_task_id
+        """,[.int(taskID)]).compactMap { $0["predecessor_task_id"] as? Int64 }
+    }
+    private func applyTaskStateChangeUnlocked(id:Int64,change:TaskStateChange) throws {
+        let activatesTask:Bool
+        switch change {
+        case .archived:activatesTask = false
+        case .inProgress,.testing,.blocked,.completed:activatesTask = true
+        }
+        if activatesTask,let parentID = try parentID(of:id),
+           let parentStatus = try db.rows("SELECT status FROM tasks WHERE id=?",[.int(parentID)]).first?["status"] as? String,
+           parentStatus == "archived" {
+            throw PlannerError.invalid("Сначала восстанови родительскую задачу из архива.")
+        }
+
+        let blockingIDs = try blockingPredecessorIDsUnlocked(taskID:id)
+        func updatePlanning(reason:String,workflowState:ProjectWorkflowState?) throws {
+            let planning = try taskPlanningUnlocked(taskID:id)
+            _ = try writeTaskPlanningUnlocked(
+                taskID:id,stageID:planning.stage_id,startDate:planning.start_date,
+                dueDate:planning.due_date,manualBlockReason:reason
+            )
+            if let workflowState {
+                var details = try taskPlanningUnlocked(taskID:id).detailsInput
+                details.state = workflowState
+                try writeTaskPlanningDetailsUnlocked(taskID:id,input:details)
+            }
+        }
+
+        switch change {
+        case .inProgress:
+            guard blockingIDs.isEmpty else {
+                throw PlannerError.invalid("Сначала заверши или убери незавершённые зависимости задачи.")
+            }
+            try setTaskStatusUnlocked(id:id,status:"todo")
+            try updatePlanning(reason:"",workflowState:.in_progress)
+        case .testing:
+            guard blockingIDs.isEmpty else {
+                throw PlannerError.invalid("Сначала заверши или убери незавершённые зависимости задачи.")
+            }
+            try setTaskStatusUnlocked(id:id,status:"todo")
+            try updatePlanning(reason:"",workflowState:.testing)
+        case .blocked(let proposedReason):
+            let reason = try Validation.text(proposedReason,name:"Причина блокировки",limit:600)
+            guard !reason.isEmpty || !blockingIDs.isEmpty else {
+                throw PlannerError.invalid("Укажи причину блокировки.")
+            }
+            try setTaskStatusUnlocked(id:id,status:"todo")
+            try updatePlanning(reason:reason,workflowState:nil)
+        case .completed:
+            try setTaskStatusUnlocked(id:id,status:"done")
+            try updatePlanning(reason:"",workflowState:nil)
+        case .archived:
+            try setTaskStatusUnlocked(id:id,status:"archived")
+        }
+    }
+    public func updateTask(id:Int64,input:TaskInput,stateChange:TaskStateChange? = nil) throws {
         try validID(id); let task = try input.validated()
         try locked { try db.transaction {
-            guard let before = try db.rows("SELECT * FROM tasks WHERE id=? AND status!='archived'",[.int(id)]).first else {
-                throw PlannerError.invalid("Задача не найдена.")
-            }
-            try db.run("UPDATE tasks SET title=?,project=?,result=?,minutes=?,priority=?,due_date=?,updated_at=? WHERE id=?",
-                       [.text(task.title),.text(task.project),.text(task.result),.int(Int64(task.minutes)),.int(Int64(task.priority)),
-                        .text(task.due_date),.text(PlannerClock.now()),.int(id)])
-            try invalidatePlans(id)
-            let after = try JSONSerialization.jsonObject(with:encoder.encode(task))
-            let details = try JSONSerialization.data(withJSONObject:["before":before,"after":after])
-            try event(id,kind:"edited",details:String(decoding:details,as:UTF8.self))
+            try updateTaskUnlocked(id:id,task:task,allowsArchived:stateChange != nil)
+            if let stateChange { try applyTaskStateChangeUnlocked(id:id,change:stateChange) }
         } }
     }
     public func setStatus(id:Int64,status:String) throws {
         try validID(id)
-        guard ["todo","done","archived"].contains(status) else { throw PlannerError.invalid("Неизвестный статус задачи.") }
         try locked { try db.transaction {
-            guard let old = try db.rows("SELECT status FROM tasks WHERE id=?",[.int(id)]).first?["status"] as? String else {
-                throw PlannerError.invalid("Задача не найдена.")
-            }
-            if old == status { return }
-            let stamp = PlannerClock.now()
-            try db.run("UPDATE tasks SET status=?,updated_at=?,completed_at=? WHERE id=?",
-                       [.text(status),.text(stamp),status == "done" ? .text(stamp) : .null,.int(id)])
-            if status == "archived" { try invalidatePlans(id) }
-            try event(id,kind:"status",details:try json(["from":old,"to":status]))
+            try setTaskStatusUnlocked(id:id,status:status)
         } }
     }
     public func discardDraft(id:Int64) throws {
         try validID(id)
         try locked { try db.run("UPDATE drafts SET status='discarded' WHERE id=? AND status='pending'",[.int(id)]) }
     }
+    private func planUnlocked(day:String) throws -> DayPlan? {
+        guard let raw = try db.rows(
+            "SELECT plan_json FROM plans WHERE day=?",[.text(day)]
+        ).first?["plan_json"] as? String else { return nil }
+        return try decoder.decode(DayPlan.self,from:Data(raw.utf8))
+    }
     public func plan(day:String) throws -> DayPlan? {
         let day = try Validation.day(day)
-        return try locked {
-            guard let raw = try db.rows("SELECT plan_json FROM plans WHERE day=?",[.text(day)]).first?["plan_json"] as? String else { return nil }
-            return try decoder.decode(DayPlan.self,from:Data(raw.utf8))
+        return try locked { try planUnlocked(day:day) }
+    }
+    public func snapshot(day:String,messageLimit:Int = 80) throws -> PlannerStoreSnapshot {
+        let day = try Validation.day(day)
+        return try locked { try db.readTransaction {
+            let projects = try db.rows(projectSelectSQL+" ORDER BY projects.name,projects.id").map(decodedProject)
+            readCheckpointForTesting?("snapshot.projects")
+            let materials = try db.rows(
+                "SELECT * FROM project_materials ORDER BY project_id,position,id"
+            ).map(decodedProjectMaterial)
+            let allTasks = try decodedTasks()
+            return PlannerStoreSnapshot(
+                projects:projects,
+                project_materials:materials,
+                project_planning:try allProjectPlanningUnlocked(),
+                tasks:allTasks,
+                messages:try messagesUnlocked(limit:messageLimit),
+                day_plan:try planUnlocked(day:day)
+            )
+        } }
+    }
+    private func taskIsEligibleForDayPlan(_ task:PlannerTask,day:String) throws -> Bool {
+        guard let projectRow = try projectRow(named:task.project) else {
+            throw PlannerError.storage("Для задачи не найден проект.")
         }
+        guard try decodedProject(projectRow).state == .active else { return false }
+        let planning = try taskPlanningUnlocked(taskID:task.id)
+        guard planning.manual_block_reason.isEmpty else { return false }
+        guard planning.start_date.isEmpty || planning.start_date <= day else { return false }
+        guard planning.state != .backlog,planning.state != .paused else { return false }
+        guard planning.schedule_mode != .milestone else { return false }
+        let effectiveStageID:Int64?
+        if let stageID = planning.stage_id {
+            effectiveStageID = stageID
+        } else if let parentID = task.parent_task_id {
+            effectiveStageID = try taskPlanningUnlocked(taskID:parentID).stage_id
+        } else {
+            effectiveStageID = nil
+        }
+        if let stageID = effectiveStageID {
+            guard let row = try db.rows("""
+            SELECT COALESCE(controls.state,'automatic') AS state
+            FROM project_stages stages
+            LEFT JOIN project_stage_controls controls ON controls.stage_id=stages.id
+            WHERE stages.id=? LIMIT 1
+            """,[.int(stageID)]).first,
+                  let rawState = row["state"] as? String,
+                  let state = ProjectStageState(rawValue:rawState) else {
+                throw PlannerError.storage("Повреждена связь задачи с этапом проекта.")
+            }
+            guard state == .automatic || state == .active else { return false }
+        }
+        let unfinishedPredecessor = try db.rows("""
+        SELECT 1 AS found
+        FROM task_dependencies dependency
+        JOIN tasks predecessor ON predecessor.id=dependency.predecessor_task_id
+        WHERE dependency.task_id=? AND predecessor.status!='done'
+        LIMIT 1
+        """,[.int(task.id)])
+        return unfinishedPredecessor.isEmpty
     }
     @discardableResult public func savePlan(_ settings:PlanSettings) throws -> DayPlan {
         try locked { try db.transaction {
-            let tasks = try db.rows("SELECT * FROM tasks WHERE status='todo'").map { try decode(PlannerTask.self,row:$0) }
+            let day = try Validation.day(settings.day)
+            let visible = visibleTasks(from:try decodedTasks())
+            let containerIDs = Set(visible.compactMap(\.parent_task_id))
+            let candidates = visible.filter {
+                $0.status == "todo" && !containerIDs.contains($0.id)
+            }
+            let tasks = try candidates.filter { try taskIsEligibleForDayPlan($0,day:day) }
             let plan = try Scheduler.make(tasks:tasks,settings:settings)
             try db.run("INSERT INTO plans(day,plan_json) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET plan_json=excluded.plan_json",
                        [.text(plan.day),.text(try json(plan))])
@@ -1096,11 +4537,26 @@ public final class PlannerStore: @unchecked Sendable {
     }
     public func exportJSON() throws -> Data {
         try locked { try db.transaction {
-            var result:[String:Any] = ["schema_version":1,"exported_at":PlannerClock.now()]
+            // Export format versions are independent from SQLite user_version.
+            // Version 8 adds persisted project settings.
+            // Task end dates remain in tasks.due_date.
+            // Security-scoped bookmarks and local absolute paths are deliberately
+            // available only in the protected SQLite backup.
+            var result:[String:Any] = ["schema_version":8,"exported_at":PlannerClock.now()]
             // Constant names only: no user text enters SQL identifiers.
-            for table in ["tasks","messages","drafts","plans","events"] {
+            for table in [
+                "tasks","task_hierarchy","projects","project_details","project_stages","project_stage_details",
+                "project_stage_controls","project_notes","project_note_details",
+                "task_planning","task_planning_details",
+                "task_dependencies","messages","drafts","plans","events"
+            ] {
                 result[table] = try db.rows("SELECT * FROM \(table)")
             }
+            result["project_materials"] = try db.rows("""
+            SELECT id,project_id,display_name,content_type,byte_size,file_identity,position,
+                   created_at,updated_at
+            FROM project_materials ORDER BY project_id,position,id
+            """)
             return try JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys,.withoutEscapingSlashes])
         } }
     }

@@ -9,8 +9,10 @@ struct PlannerLayoutMetrics:Equatable,Sendable {
     static let maximumScale:CGFloat = 1.24
 
     let expansion:CGFloat
+    let viewport:CGSize
 
     init(viewport:CGSize) {
+        self.viewport = viewport
         let widthProgress = (viewport.width - 960) / 720
         let heightProgress = (viewport.height - 660) / 320
         expansion = max(0,min(1,min(widthProgress,heightProgress)))
@@ -21,6 +23,10 @@ struct PlannerLayoutMetrics:Equatable,Sendable {
     var sidebarIdeal:CGFloat { 225 + expansion * 75 }
     var sidebarMaximum:CGFloat { 280 + expansion * 80 }
     var controlSize:ControlSize { scale >= 1.15 ? .large : .regular }
+    var pageHorizontalInset:CGFloat { scaled(28) }
+    var pageVerticalInset:CGFloat { scaled(18) }
+    var pageSectionSpacing:CGFloat { scaled(18) }
+    var pageContentMaximum:CGFloat { scaled(1500) }
 
     func scaled(_ value:CGFloat) -> CGFloat {
         (value * scale * 2).rounded() / 2
@@ -53,10 +59,29 @@ extension View {
     func plannerFont(size:CGFloat,weight:Font.Weight = .regular,design:Font.Design = .default) -> some View {
         modifier(PlannerFontModifier(size:size,weight:weight,design:design))
     }
+
+    func plannerPageLayout(_ layout:PlannerLayoutMetrics) -> some View {
+        padding(.horizontal,layout.pageHorizontalInset)
+            .padding(.vertical,layout.pageVerticalInset)
+            .frame(maxWidth:layout.pageContentMaximum)
+            .frame(maxWidth:.infinity)
+    }
 }
 
 enum PlannerTheme {
     static let blue = Color(red:0.025,green:0.45,blue:0.97)
+    static func project(_ project:PlannerProject) -> Color {
+        switch project.accent {
+        case .automatic:return self.project(project.name)
+        case .blue:return .blue
+        case .purple:return .purple
+        case .teal:return .teal
+        case .green:return .green
+        case .orange:return .orange
+        case .indigo:return .indigo
+        case .red:return .red
+        }
+    }
     static func project(_ name:String) -> Color {
         let colors:[Color] = [.blue,.pink,.orange,.purple,.teal,.green]
         if name == "Личное" { return .green }; if name == "Учёба" { return .orange }
@@ -95,6 +120,49 @@ struct PlannerCard<Content:View>:View {
             .shadow(color:.black.opacity(scheme == .dark ? 0 : 0.025),radius:layout.scaled(10),x:0,y:layout.scaled(4))
     }
 }
+
+struct PlannerPageHeader<Trailing:View>:View {
+    @Environment(\.plannerLayout) private var layout
+    let kicker:String
+    let title:String
+    let subtitle:String
+    let trailing:Trailing
+
+    init(kicker:String,title:String,subtitle:String,@ViewBuilder trailing:()->Trailing) {
+        self.kicker = kicker
+        self.title = title
+        self.subtitle = subtitle
+        self.trailing = trailing()
+    }
+
+    var body:some View {
+        ViewThatFits(in:.horizontal) {
+            HStack(alignment:.center,spacing:layout.pageSectionSpacing) {
+                copy
+                Spacer(minLength:layout.pageSectionSpacing)
+                trailing
+            }
+            VStack(alignment:.leading,spacing:layout.scaled(14)) {
+                copy
+                trailing
+            }
+        }
+    }
+
+    private var copy:some View {
+        VStack(alignment:.leading,spacing:layout.scaled(9)) {
+            Text(kicker.uppercased())
+                .plannerFont(size:10,weight:.semibold).tracking(layout.scaled(0.7))
+                .foregroundStyle(.secondary).lineLimit(1)
+            Text(title)
+                .plannerFont(size:34,weight:.semibold).tracking(-layout.scaled(1))
+                .lineLimit(2).accessibilityAddTraits(.isHeader)
+            Text(subtitle)
+                .plannerFont(size:12).foregroundStyle(.secondary)
+                .fixedSize(horizontal:false,vertical:true)
+        }
+    }
+}
 struct IconTile:View {
     @Environment(\.plannerLayout) private var layout
     var symbol:String; var tint:Color = .blue; var size:CGFloat = 28
@@ -110,13 +178,43 @@ struct PlannerPrimaryStyle:ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.plannerLayout) private var layout
     func makeBody(configuration:Configuration) -> some View {
-        configuration.label.font(.system(size:layout.scaled(13),weight:.semibold))
-            .padding(.horizontal,layout.scaled(17)).padding(.vertical,layout.scaled(12))
+        configuration.label.plannerActionButtonLayout(layout)
             .foregroundStyle(isEnabled ? Color.white : Color.secondary)
             .background(isEnabled ? PlannerTheme.blue.opacity(configuration.isPressed ? 0.75 : 1) : Color.secondary.opacity(0.16),
                         in:RoundedRectangle(cornerRadius:layout.scaled(11),style:.continuous))
             .overlay(RoundedRectangle(cornerRadius:layout.scaled(11),style:.continuous)
                 .strokeBorder(Color.primary.opacity(isEnabled ? 0 : 0.08)))
+    }
+}
+
+struct PlannerSecondaryStyle:ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.plannerLayout) private var layout
+
+    func makeBody(configuration:Configuration) -> some View {
+        configuration.label.plannerActionButtonLayout(layout)
+            .foregroundStyle(isEnabled ? Color.primary : Color.secondary)
+            .background(backgroundColor(isPressed:configuration.isPressed),
+                        in:RoundedRectangle(cornerRadius:layout.scaled(11),style:.continuous))
+            .overlay(RoundedRectangle(cornerRadius:layout.scaled(11),style:.continuous)
+                .strokeBorder(Color.primary.opacity(isEnabled ? (colorScheme == .dark ? 0.20 : 0.13) : 0.08)))
+    }
+
+    private func backgroundColor(isPressed:Bool) -> Color {
+        guard isEnabled else { return Color.secondary.opacity(0.09) }
+        if colorScheme == .dark {
+            return Color.white.opacity(isPressed ? 0.11 : 0.055)
+        }
+        return Color.white.opacity(isPressed ? 0.72 : 1)
+    }
+}
+
+private extension View {
+    func plannerActionButtonLayout(_ layout:PlannerLayoutMetrics) -> some View {
+        font(.system(size:layout.scaled(13),weight:.semibold))
+            .padding(.horizontal,layout.scaled(17))
+            .padding(.vertical,layout.scaled(12))
     }
 }
 struct MetadataBadge:View {

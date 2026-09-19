@@ -8,51 +8,53 @@ import PlannerCore
     @Environment(\.plannerLayout) private var layout
     var body:some View {
         VStack(alignment:.leading,spacing:0) {
-            HStack {
-                VStack(alignment:.leading,spacing:layout.scaled(9)) {
-                    Text("Подумаем вместе").plannerFont(size:11).foregroundStyle(.secondary)
-                    Text("Личный помощник").plannerFont(size:32,weight:.bold).tracking(layout.scaled(-0.8))
-                    Text("От мыслей — к понятным шагам.").plannerFont(size:12).foregroundStyle(.secondary)
-                }
-                Spacer()
+            PlannerPageHeader(
+                kicker:"Подумаем вместе",
+                title:"Личный помощник",
+                subtitle:"От мыслей — к понятным шагам."
+            ) {
                 Label("Qwen3 · 4B",systemImage:"sparkles").plannerFont(size:11,weight:.medium).foregroundStyle(.purple)
                     .padding(.horizontal,layout.scaled(12)).padding(.vertical,layout.scaled(9)).background(Color.purple.opacity(0.08),in:Capsule())
-            }.padding(.bottom,layout.scaled(20))
-            Label("Модель предлагает, ты решаешь. Черновики становятся задачами только после подтверждения.",systemImage:"checkmark.shield")
-                .plannerFont(size:11).foregroundStyle(.secondary).lineSpacing(layout.scaled(3))
-                .padding(layout.scaled(13)).frame(maxWidth:.infinity,alignment:.leading)
-                .background(Color.primary.opacity(0.03),in:RoundedRectangle(cornerRadius:layout.scaled(11))).padding(.bottom,layout.scaled(12))
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment:.leading,spacing:layout.scaled(22)) {
-                        if model.messages.isEmpty {
-                            EmptyState(symbol:"sparkles",title:"С чего начнём?",text:"Расскажи о цели и времени, которым располагаешь. Помощник предложит шаги — без автоматического добавления.")
-                            ViewThatFits(in:.horizontal) {
-                                HStack(spacing:layout.scaled(10)) { starters }
-                                VStack(spacing:layout.scaled(10)) { starters }
-                            }.frame(maxWidth:.infinity).padding(.bottom,layout.scaled(25))
-                        }
-                        ForEach(model.messages) { message in ChatMessageView(message:message) }
-                        if model.isChatBusy {
-                            HStack(spacing:layout.scaled(12)) {
-                                ProgressView().controlSize(layout.scale >= 1.15 ? .large : .regular)
-                                VStack(alignment:.leading,spacing:layout.scaled(4)) {
-                                    Text("Готовит предложение…").plannerFont(size:12,weight:.medium)
-                                    Text("Задачи пока не добавлены.").plannerFont(size:10).foregroundStyle(.secondary)
-                                }
-                            }.padding(layout.scaled(14))
-                        }
-                        Color.clear.frame(height:1).id("chat-bottom")
-                    }.padding(.vertical,layout.scaled(12)).padding(.horizontal,layout.scaled(2))
-                }
-                .onChange(of:model.messages.count) { _ in proxy.scrollTo("chat-bottom",anchor:.bottom) }
-                .onChange(of:model.isChatBusy) { _ in proxy.scrollTo("chat-bottom",anchor:.bottom) }
-                .onAppear { proxy.scrollTo("chat-bottom",anchor:.bottom) }
             }
-            composer.padding(.top,layout.scaled(12))
-            Text("Помощник видит последние 6 сообщений и до 30 активных задач. Чаты ChatGPT, папки и календари не подключены.")
-                .plannerFont(size:10).foregroundStyle(.tertiary).lineSpacing(layout.scaled(3)).padding(.top,layout.scaled(10))
-        }.padding(layout.scaled(28)).frame(maxWidth:layout.scaled(1160)).frame(maxWidth:.infinity)
+            .padding(.bottom,layout.pageSectionSpacing)
+            VStack(alignment:.leading,spacing:0) {
+                Label("Модель предлагает, ты решаешь. Черновики становятся задачами только после подтверждения.",systemImage:"checkmark.shield")
+                    .plannerFont(size:11).foregroundStyle(.secondary).lineSpacing(layout.scaled(3))
+                    .padding(layout.scaled(13)).frame(maxWidth:.infinity,alignment:.leading)
+                    .background(Color.primary.opacity(0.03),in:RoundedRectangle(cornerRadius:layout.scaled(11))).padding(.bottom,layout.scaled(12))
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment:.leading,spacing:layout.scaled(22)) {
+                            if model.messages.isEmpty {
+                                EmptyState(symbol:"sparkles",title:"С чего начнём?",text:"Расскажи о цели и времени, которым располагаешь. Помощник предложит шаги — без автоматического добавления.")
+                                ViewThatFits(in:.horizontal) {
+                                    HStack(spacing:layout.scaled(10)) { starters }
+                                    VStack(spacing:layout.scaled(10)) { starters }
+                                }.frame(maxWidth:.infinity).padding(.bottom,layout.scaled(25))
+                            }
+                            ForEach(model.messages) { message in ChatMessageView(message:message) }
+                            if model.isChatBusy {
+                                HStack(spacing:layout.scaled(12)) {
+                                    ProgressView().controlSize(layout.scale >= 1.15 ? .large : .regular)
+                                    VStack(alignment:.leading,spacing:layout.scaled(4)) {
+                                        Text("Готовит предложение…").plannerFont(size:12,weight:.medium)
+                                        Text("Задачи пока не добавлены.").plannerFont(size:10).foregroundStyle(.secondary)
+                                    }
+                                }.padding(layout.scaled(14))
+                            }
+                            Color.clear.frame(height:1).id("chat-bottom")
+                        }.padding(.vertical,layout.scaled(12)).padding(.horizontal,layout.scaled(2))
+                    }
+                    .onChange(of:model.messages.count) { _ in proxy.scrollTo("chat-bottom",anchor:.bottom) }
+                    .onChange(of:model.isChatBusy) { _ in proxy.scrollTo("chat-bottom",anchor:.bottom) }
+                    .onAppear { proxy.scrollTo("chat-bottom",anchor:.bottom) }
+                }
+                composer.padding(.top,layout.scaled(12))
+                Text("Помощник видит последние 6 сообщений и до 30 активных задач. Чаты ChatGPT, папки и календари не подключены.")
+                    .plannerFont(size:10).foregroundStyle(.tertiary).lineSpacing(layout.scaled(3)).padding(.top,layout.scaled(10))
+            }
+            .frame(maxWidth:layout.scaled(1160),maxHeight:.infinity,alignment:.leading)
+        }.plannerPageLayout(layout)
     }
     @ViewBuilder private var starters:some View {
         starter("Задачи по MindFlow",text:"Предложи две задачи для проверки звука в MindFlow. Есть 60 минут: по 30 минут на каждую. Без выдуманных сроков.")

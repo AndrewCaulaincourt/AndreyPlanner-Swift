@@ -289,7 +289,9 @@ private final class PlannerWindowDelegateProxy:NSObject,NSWindowDelegate {
                     .disabled(!model.dataReady || model.editor != nil || model.showSettings)
                 Button("Задачи") { model.showTasks() }.keyboardShortcut("2",modifiers:.command)
                     .disabled(!model.dataReady || model.editor != nil || model.showSettings)
-                Button("Помощник") { model.page = .assistant }.keyboardShortcut("3",modifiers:.command)
+                Button("Проекты") { model.showProjects() }.keyboardShortcut("3",modifiers:.command)
+                    .disabled(!model.dataReady || model.editor != nil || model.showSettings)
+                Button("Помощник") { model.page = .assistant }.keyboardShortcut("4",modifiers:.command)
                     .disabled(!model.dataReady || model.editor != nil || model.showSettings)
                 Divider()
                 Button("Найти задачу") { model.showTaskSearch() }
