@@ -1,0 +1,74 @@
+name: macOS CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Swift, Xcode and visual regressions
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      CLANG_MODULE_CACHE_PATH: ${{ runner.temp }}/clang-module-cache
+      SWIFTPM_MODULECACHE_OVERRIDE: ${{ runner.temp }}/swiftpm-module-cache
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Record toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version
+
+      - name: Validate shared Xcode project and scheme
+        run: |
+          set -euo pipefail
+          plutil -lint AndreyPlanner.xcodeproj/project.pbxproj
+          xcodebuild -list -project AndreyPlanner.xcodeproj
+
+      - name: Run complete SwiftPM suite with warnings as errors
+        run: |
+          set -euo pipefail
+          swift test \
+            --scratch-path "${RUNNER_TEMP}/swift-test" \
+            -Xswiftc -warnings-as-errors
+
+      - name: Run hosted Xcode visual regression tests
+        run: |
+          set -euo pipefail
+          xcodebuild test \
+            -project AndreyPlanner.xcodeproj \
+            -scheme AndreyPlanner \
+            -configuration Debug \
+            -destination 'platform=macOS' \
+            -derivedDataPath "${RUNNER_TEMP}/xcode-derived" \
+            -resultBundlePath "${RUNNER_TEMP}/AndreyPlannerTests.xcresult" \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+
+      - name: Verify strict release build
+        run: |
+          set -euo pipefail
+          swift build \
+            --scratch-path "${RUNNER_TEMP}/swift-release" \
+            -c release \
+            --product AndreyPlannerApp \
+            -Xswiftc -warnings-as-errors
+
+      - name: Upload Xcode diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AndreyPlannerTests-xcresult
+          path: ${{ runner.temp }}/AndreyPlannerTests.xcresult
+          if-no-files-found: ignore
+          retention-days: 7

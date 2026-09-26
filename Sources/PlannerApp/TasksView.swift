@@ -6,9 +6,12 @@ import PlannerCore
 @MainActor struct TasksView:View {
     @EnvironmentObject private var model:AppModel
     @Environment(\.plannerLayout) private var layout
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @FocusState private var searchFocused:Bool
     @State private var archiveCandidate:PlannerTask?
     var body:some View {
+        let presentation = model.taskListPresentation
+        let statusCounts = presentation.statusCounts
         ScrollView {
             VStack(alignment:.leading,spacing:layout.pageSectionSpacing) {
                 PlannerPageHeader(
@@ -21,17 +24,18 @@ import PlannerCore
                 }
                 ViewThatFits(in:.horizontal) {
                     HStack(spacing:layout.scaled(14)) {
-                        statusPicker.frame(width:layout.scaled(330))
+                        statusPicker(counts:statusCounts)
                         Spacer(minLength:0)
                         projectPicker.frame(width:layout.scaled(190))
                     }
                     VStack(alignment:.leading,spacing:layout.scaled(10)) {
-                        statusPicker.frame(maxWidth:.infinity)
+                        statusPicker(counts:statusCounts)
                         projectPicker.frame(maxWidth:.infinity)
                     }
                 }
                 HStack(spacing:layout.scaled(9)) {
                     Image(systemName:"magnifyingglass").plannerFont(size:13).foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                     TextField("Название, результат или проект",text:$model.search)
                         .plannerFont(size:13).textFieldStyle(.plain).focused($searchFocused).accessibilityLabel("Поиск задач")
                     if !model.search.isEmpty {
@@ -51,25 +55,32 @@ import PlannerCore
                     .accessibilityElement(children:.combine)
                     .accessibilityLabel("Обновляю список задач")
                 }
-                if model.filteredTasks.isEmpty {
+                if presentation.rows.isEmpty {
                     PlannerCard {
                         if !model.search.isEmpty || !model.projectFilter.isEmpty {
                             EmptyState(symbol:"magnifyingglass",title:"Ничего не найдено",text:"Измени запрос или выбери все проекты.")
-                            Button("Сбросить фильтры") { model.search = ""; model.projectFilter = "" }.frame(maxWidth:.infinity)
+                            Button("Сбросить фильтры") { model.resetTaskFilters() }.frame(maxWidth:.infinity)
                         } else {
-                            EmptyState(symbol:model.taskStatus == "done" ? "checkmark.circle" : model.taskStatus == "archived" ? "archivebox" : "checklist",
-                                       title:model.taskStatus == "done" ? "Здесь появятся результаты" : model.taskStatus == "archived" ? "Архив пуст" : "Начнём с одного шага",
-                                       text:model.taskStatus == "done" ? "Выполненные задачи сохраняются здесь. Прогресс не теряется." : model.taskStatus == "archived" ? "Убранные задачи останутся доступны здесь, и их можно будет восстановить." : "Добавь задачу вручную или обсуди её с помощником.")
+                            EmptyState(
+                                symbol:emptyStatusState.symbol,
+                                title:emptyStatusState.title,
+                                text:emptyStatusState.text
+                            )
                         }
                     }
                 } else {
                     LazyVStack(spacing:layout.scaled(12)) {
-                        ForEach(model.filteredTasks) { task in
-                            TaskRowView(task:task,onArchive:{archiveCandidate = task})
+                        ForEach(presentation.rows) { row in
+                            TaskRowView(
+                                task:row.task,executionStatus:row.executionStatus,
+                                subtaskProgress:row.subtaskProgress,
+                                matchingSubtask:row.matchingSubtask,
+                                onArchive:{ archiveCandidate = row.task }
+                            )
                         }
                     }
                 }
-                Text(model.taskStatus == "archived" ? "Архивные задачи можно вернуть в работу. Запись и её история сохраняются." : "Выполненные задачи можно вернуть в работу. «В архив» перемещает запись в архивные задачи.")
+                Text(selectedStatusHint)
                     .plannerFont(size:11).foregroundStyle(.secondary).padding(.vertical,layout.scaled(10))
             }.plannerPageLayout(layout)
         }
@@ -87,16 +98,113 @@ import PlannerCore
             }
         }
     }
-    private var statusPicker:some View {
-        Picker("Статус",selection:$model.taskStatus) {
-            Text("В работе").tag("todo"); Text("Выполнено").tag("done"); Text("Архив").tag("archived")
-        }.pickerStyle(.segmented).plannerFont(size:12)
+    @ViewBuilder private func statusPicker(counts:[TaskExecutionStatus:Int]) -> some View {
+        ViewThatFits(in:.horizontal) {
+            HStack(spacing:layout.scaled(6)) {
+                ForEach(TaskExecutionStatus.allCases) { status in
+                    statusButton(status,count:counts[status,default:0])
+                }
+            }
+            .fixedSize(horizontal:true,vertical:false)
+            statusMenu(counts:counts)
+        }
+    }
+    private func statusButton(_ status:TaskExecutionStatus,count:Int) -> some View {
+        let selected = model.taskStatus == status
+        let tint = status.projectDisplayColor
+        return Button { model.selectTaskStatus(status) } label: {
+            HStack(spacing:layout.scaled(6)) {
+                Image(systemName:status.symbol).plannerFont(size:11,weight:.semibold)
+                if selected && differentiateWithoutColor {
+                    Image(systemName:"checkmark")
+                        .plannerFont(size:9,weight:.bold)
+                        .accessibilityHidden(true)
+                }
+                Text(status.title).plannerFont(size:10,weight:selected ? .semibold : .medium).lineLimit(1)
+                Text("\(count)")
+                    .plannerFont(size:9,weight:.semibold).monospacedDigit()
+                    .padding(.horizontal,layout.scaled(5)).frame(minHeight:layout.scaled(18))
+                    .background((selected ? tint : Color.secondary).opacity(0.11),in:Capsule())
+            }
+            .foregroundStyle(selected ? tint : Color.secondary)
+            .padding(.horizontal,layout.scaled(10)).frame(minHeight:layout.scaled(38))
+            .background(selected ? tint.opacity(0.1) : Color.primary.opacity(0.035),
+                        in:RoundedRectangle(cornerRadius:layout.scaled(9),style:.continuous))
+            .overlay(RoundedRectangle(cornerRadius:layout.scaled(9),style:.continuous)
+                .strokeBorder(selected ? tint.opacity(0.45) : Color.primary.opacity(0.07),
+                              lineWidth:selected ? layout.scaled(1.5) : layout.scaled(1)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(status.title), задач: \(count)")
+        .accessibilityValue(selected ? "Выбрано" : "Не выбрано")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help("Показать задачи со статусом «\(status.title)»")
+    }
+    private func statusMenu(counts:[TaskExecutionStatus:Int]) -> some View {
+        let selected = model.taskStatus
+        let tint = selected.projectDisplayColor
+        return Menu {
+            ForEach(TaskExecutionStatus.allCases) { status in
+                Button { model.selectTaskStatus(status) } label: {
+                    Label(
+                        "\(status.title) · \(counts[status,default:0])",
+                        systemImage:status == selected ? "checkmark" : status.symbol
+                    )
+                }
+                .accessibilityLabel(
+                    status == selected
+                        ? "\(status.title), задач: \(counts[status,default:0]), выбрано"
+                        : "\(status.title), задач: \(counts[status,default:0])"
+                )
+            }
+        } label: {
+            HStack(spacing:layout.scaled(8)) {
+                Image(systemName:selected.symbol).plannerFont(size:12,weight:.semibold).foregroundStyle(tint)
+                Text(selected.title).plannerFont(size:11,weight:.semibold)
+                Spacer(minLength:layout.scaled(8))
+                Text("\(counts[selected,default:0])")
+                    .plannerFont(size:10,weight:.semibold).monospacedDigit().foregroundStyle(.secondary)
+                Image(systemName:"chevron.up.chevron.down")
+                    .plannerFont(size:8,weight:.semibold).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal,layout.scaled(12)).frame(minWidth:layout.scaled(210),minHeight:layout.scaled(40))
+            .background(tint.opacity(0.08),in:RoundedRectangle(cornerRadius:layout.scaled(9),style:.continuous))
+            .overlay(RoundedRectangle(cornerRadius:layout.scaled(9),style:.continuous)
+                .strokeBorder(tint.opacity(0.35)))
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).buttonStyle(.plain)
+        .accessibilityLabel("Статус задач")
+        .accessibilityValue("\(selected.title), задач: \(counts[selected,default:0])")
     }
     private var projectPicker:some View {
         Picker("Проект",selection:$model.projectFilter) {
             Text("Все проекты").tag("")
-            ForEach(model.projects,id:\.self) { Text($0).tag($0) }
+            ForEach(model.taskProjectFilters,id:\.self) { Text($0).tag($0) }
         }.labelsHidden().plannerFont(size:12)
+    }
+    private var emptyStatusState:(symbol:String,title:String,text:String) {
+        switch model.taskStatus {
+        case .inProgress:
+            return ("circle.dotted","Нет выполняемых задач","Добавь следующий конкретный шаг или переведи существующую задачу в работу.")
+        case .testing:
+            return ("checkmark.seal","Нет задач на тестировании","Задачи с готовым результатом появятся здесь после перевода в тест.")
+        case .blocked:
+            return ("lock.open","Нет заблокированных задач","Сейчас ничто не остановлено причиной или незавершённой зависимостью.")
+        case .completed:
+            return ("checkmark.circle","Здесь появятся результаты","Выполненные задачи сохраняются здесь. Прогресс не теряется.")
+        case .archived:
+            return ("archivebox","Архив пуст","Убранные задачи останутся доступны здесь, и их можно будет восстановить.")
+        }
+    }
+    private var selectedStatusHint:String {
+        switch model.taskStatus {
+        case .inProgress:return "Здесь собраны задачи, которые можно продолжать сейчас. Статус меняется через «Изменить»."
+        case .testing:return "В тесте находятся задачи с результатом, который нужно проверить перед завершением."
+        case .blocked:return "Блокировка возникает из указанной причины или незавершённой зависимости. Открой задачу, чтобы увидеть и изменить причину."
+        case .completed:return "Выполненные задачи можно вернуть в работу. «В архив» перемещает запись в архивные задачи."
+        case .archived:return "Архивные задачи можно восстановить. Запись, история, блокировки и рабочее состояние сохраняются."
+        }
     }
 }
 
@@ -104,6 +212,9 @@ import PlannerCore
     @EnvironmentObject private var model:AppModel
     @Environment(\.plannerLayout) private var layout
     var task:PlannerTask
+    var executionStatus:TaskExecutionStatus
+    var subtaskProgress:TaskProgress
+    var matchingSubtask:PlannerTask?
     var onArchive:()->Void
     private var isArchived:Bool { task.status == "archived" }
     var body:some View {
@@ -117,7 +228,13 @@ import PlannerCore
                         .foregroundStyle(isArchived ? PlannerTheme.blue : task.status == "done" ? Color.green : Color.secondary.opacity(0.5))
                         .frame(width:layout.scaled(40),height:layout.scaled(40))
                 }.buttonStyle(.plain).padding(.top,layout.scaled(2))
-                    .accessibilityLabel(isArchived ? "Восстановить задачу и вернуть в работу" : task.status == "done" ? "Вернуть задачу в работу" : "Отметить задачу выполненной")
+                    .accessibilityLabel(
+                        isArchived
+                            ? "Восстановить задачу «\(task.title)» из архива"
+                            : task.status == "done"
+                                ? "Вернуть задачу «\(task.title)» в работу"
+                                : "Отметить задачу «\(task.title)» выполненной"
+                    )
                 VStack(alignment:.leading,spacing:layout.scaled(10)) {
                     Button { model.showTaskDetails(task) } label: {
                         Text(task.title).plannerFont(size:14,weight:.semibold).strikethrough(task.status == "done")
@@ -127,9 +244,9 @@ import PlannerCore
                         Text(task.result).plannerFont(size:12).foregroundStyle(.secondary)
                             .lineSpacing(layout.scaled(3)).lineLimit(3).textSelection(.enabled)
                     }
-                    TaskBadgesView(input:task.input)
-                    if model.subtaskProgress(of:task).total > 0 {
-                        SubtaskProgressSummaryView(progress:model.subtaskProgress(of:task))
+                    TaskBadgesView(input:task.input,status:executionStatus)
+                    if subtaskProgress.total > 0 {
+                        SubtaskProgressSummaryView(progress:subtaskProgress)
                     }
                     if let match = matchingSubtask {
                         Label("Найдено в подзадаче: \(match.title)",systemImage:"arrow.turn.down.right")
@@ -141,7 +258,7 @@ import PlannerCore
                         Button("Открыть карточку") { model.showTaskDetails(task) }
                         Button("Изменить") { model.edit(task) }
                         Divider()
-                        Button("Восстановить и вернуть в работу") { model.restore(task) }
+                        Button("Восстановить из архива") { model.restore(task) }
                     } else {
                         Button("Открыть карточку") { model.showTaskDetails(task) }
                         Button("Изменить") { model.edit(task) }
@@ -159,17 +276,12 @@ import PlannerCore
         }
         .disabled(!model.dataReady || model.isTaskFamilyMutationPending(task))
     }
-    private var matchingSubtask:PlannerTask? {
-        guard !model.search.isEmpty else { return nil }
-        return model.subtasks(of:task,includeArchived:model.taskStatus == "archived").first {
-            [$0.title,$0.result].contains { $0.localizedCaseInsensitiveContains(model.search) }
-        }
-    }
 }
 struct TaskBadgesView:View {
     @EnvironmentObject private var model:AppModel
     @Environment(\.plannerLayout) private var layout
     var input:TaskInput
+    var status:TaskExecutionStatus? = nil
     var body:some View {
         ViewThatFits(in:.horizontal) {
             HStack(spacing:layout.scaled(6)) { badges }
@@ -177,6 +289,12 @@ struct TaskBadgesView:View {
         }
     }
     @ViewBuilder private var badges:some View {
+        if let status {
+            MetadataBadge(
+                text:status.title,color:status.projectDisplayColor,
+                accessibilityText:"Статус: \(status.title.lowercased())"
+            )
+        }
         MetadataBadge(text:input.project,color:model.projectTint(named:input.project),accessibilityText:"Проект: \(input.project)")
         MetadataBadge(text:PlannerTheme.duration(input.minutes),accessibilityText:"Осталось работы: \(PlannerTheme.duration(input.minutes))")
         MetadataBadge(text:priorityText,color:input.priority == 1 ? .orange : .secondary,accessibilityText:"Приоритет: \(priorityText.lowercased())")
@@ -214,6 +332,7 @@ struct SubtaskProgressSummaryView:View {
     @EnvironmentObject private var model:AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.plannerLayout) private var layout
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     let item:TaskEditorItem
     @State private var input:TaskInput
     @State private var minutes:String
@@ -434,10 +553,11 @@ struct SubtaskProgressSummaryView:View {
         let unavailableReason = statusUnavailableReason(status)
         return Button { executionStatus = status } label: {
             VStack(spacing:layout.scaled(5)) {
-                Image(systemName:status.symbol).plannerFont(size:14,weight:.semibold)
+                Image(systemName:selected && differentiateWithoutColor ? "checkmark.circle.fill" : status.symbol)
+                    .plannerFont(size:14,weight:.semibold)
                 Text(status.title)
                     .plannerFont(size:9,weight:selected ? .semibold : .medium)
-                    .lineLimit(2).multilineTextAlignment(.center).minimumScaleFactor(0.85)
+                    .lineLimit(2).multilineTextAlignment(.center)
             }
             .foregroundStyle(selected ? statusTint(status) : Color.secondary)
             .frame(maxWidth:.infinity,minHeight:layout.scaled(58))
@@ -482,7 +602,7 @@ struct SubtaskProgressSummaryView:View {
                 Image(systemName:"chevron.up.chevron.down")
                     .plannerFont(size:9,weight:.semibold).foregroundStyle(.secondary)
             }
-            .padding(.horizontal,layout.scaled(12)).frame(height:layout.scaled(44))
+            .padding(.horizontal,layout.scaled(12)).frame(minHeight:layout.scaled(44))
             .background(statusTint(executionStatus).opacity(0.08),
                         in:RoundedRectangle(cornerRadius:layout.scaled(9),style:.continuous))
             .overlay(RoundedRectangle(cornerRadius:layout.scaled(9),style:.continuous)
@@ -577,7 +697,7 @@ struct SubtaskProgressSummaryView:View {
                     .focused($focusedField,equals:field)
                     .accessibilityLabel(title)
             }
-            .frame(height:layout.scaled(105))
+            .frame(minHeight:layout.scaled(105))
             .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:layout.scaled(9),style:.continuous))
             .overlay(RoundedRectangle(cornerRadius:layout.scaled(9),style:.continuous)
                 .strokeBorder(focusedField == field ? PlannerTheme.blue.opacity(0.65) : Color.primary.opacity(0.08),
@@ -597,7 +717,7 @@ struct SubtaskProgressSummaryView:View {
                     Text(input.project).plannerFont(size:13,weight:.medium)
                     Spacer()
                 }
-                .padding(.horizontal,layout.scaled(10)).frame(height:layout.scaled(32))
+                .padding(.horizontal,layout.scaled(10)).frame(minHeight:layout.scaled(32))
                 .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:layout.scaled(7)))
                 .overlay(RoundedRectangle(cornerRadius:layout.scaled(7)).strokeBorder(Color.primary.opacity(0.08)))
                 Text("Проект наследуется от родительской задачи.")
@@ -621,7 +741,7 @@ struct SubtaskProgressSummaryView:View {
                                 Image(systemName:"chevron.down")
                             }
                             .plannerFont(size:10,weight:.medium)
-                            .padding(.horizontal,layout.scaled(10)).frame(height:layout.scaled(32))
+                            .padding(.horizontal,layout.scaled(10)).frame(minHeight:layout.scaled(32))
                             .background(Color.primary.opacity(0.05),in:RoundedRectangle(cornerRadius:layout.scaled(7)))
                         }
                         .menuIndicator(.hidden).buttonStyle(.plain).fixedSize()
@@ -721,7 +841,10 @@ struct SubtaskProgressSummaryView:View {
                 .background(selected ? PlannerTheme.blue : Color.primary.opacity(0.05),
                             in:RoundedRectangle(cornerRadius:layout.scaled(7),style:.continuous))
         }
-        .buttonStyle(.plain).accessibilityLabel("Установить длительность \(PlannerTheme.duration(value))")
+        .buttonStyle(.plain)
+        .accessibilityLabel("Установить длительность \(PlannerTheme.duration(value))")
+        .accessibilityValue(selected ? "Выбрано" : "Не выбрано")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func deadlineChoice(_ title:String,daysFromToday:Int) -> some View {
@@ -739,6 +862,9 @@ struct SubtaskProgressSummaryView:View {
                             in:RoundedRectangle(cornerRadius:layout.scaled(7),style:.continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("Установить срок: \(title)")
+        .accessibilityValue(selected ? "Выбрано" : "Не выбрано")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var editorSaveTitle:String {

@@ -152,12 +152,17 @@ public struct PlannerProject: Codable, Identifiable, Equatable, Sendable {
     public var planned_end_date: String
     public var accent: ProjectAccent
     public var owner: String
+    /// The lifecycle archive transition is independent from the editable
+    /// project state so restoring a project returns it to exactly the state it
+    /// had before archival.
+    public var archived_at: String?
     public var created_at: String
     public var updated_at: String
     public init(id: Int64, name: String, goal: String = "", definition_of_done: String = "",
                 state: ProjectState = .active, planned_start_date: String = "",
                 planned_end_date: String = "", accent: ProjectAccent = .automatic,
-                owner: String = "", created_at: String = "", updated_at: String = "") {
+                owner: String = "", archived_at: String? = nil,
+                created_at: String = "", updated_at: String = "") {
         self.id = id
         self.name = name
         self.goal = goal
@@ -167,9 +172,11 @@ public struct PlannerProject: Codable, Identifiable, Equatable, Sendable {
         self.planned_end_date = planned_end_date
         self.accent = accent
         self.owner = owner
+        self.archived_at = archived_at
         self.created_at = created_at
         self.updated_at = updated_at
     }
+    public var isArchived: Bool { archived_at != nil }
     public var input: ProjectInput {
         ProjectInput(
             name:name,goal:goal,definition_of_done:definition_of_done,state:state,
@@ -180,7 +187,7 @@ public struct PlannerProject: Codable, Identifiable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id,name,goal,definition_of_done,state,planned_start_date,planned_end_date
-        case accent,owner,created_at,updated_at
+        case accent,owner,archived_at,created_at,updated_at
     }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy:CodingKeys.self)
@@ -193,6 +200,7 @@ public struct PlannerProject: Codable, Identifiable, Equatable, Sendable {
         planned_end_date = try values.decodeIfPresent(String.self,forKey:.planned_end_date) ?? ""
         accent = try values.decodeIfPresent(ProjectAccent.self,forKey:.accent) ?? .automatic
         owner = try values.decodeIfPresent(String.self,forKey:.owner) ?? ""
+        archived_at = try values.decodeIfPresent(String.self,forKey:.archived_at)
         created_at = try values.decodeIfPresent(String.self,forKey:.created_at) ?? ""
         updated_at = try values.decodeIfPresent(String.self,forKey:.updated_at) ?? ""
     }
@@ -628,6 +636,11 @@ public enum TaskStateChange: Equatable, Sendable {
     case blocked(reason: String)
     case completed
     case archived
+    /// Returns an archived task to the active set without rewriting its
+    /// persisted workflow state or blocker. Those planning values are kept
+    /// while a task is archived and determine whether the restored task is
+    /// shown as in progress, testing or blocked.
+    case restored
 }
 
 public func taskExecutionStatus(taskStatus: String, workflowState: ProjectWorkflowState,

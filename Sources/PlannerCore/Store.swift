@@ -1,4 +1,6 @@
 import Foundation
+import CoreFoundation
+import CryptoKit
 import CSQLite
 #if canImport(Darwin)
 import Darwin
@@ -20,6 +22,24 @@ private struct SQLiteFileIdentity:Equatable {
     let inode:UInt64
 }
 
+private struct RegularFileMetadata:Equatable {
+    let identity:SQLiteFileIdentity
+    let size:Int64
+    let linkCount:UInt64
+    let modifiedSeconds:Int64
+    let modifiedNanoseconds:Int64
+    let changedSeconds:Int64
+    let changedNanoseconds:Int64
+}
+
+private struct RegularFileCopy {
+    let metadata:RegularFileMetadata
+    let sha256:String
+
+    var identity:SQLiteFileIdentity { metadata.identity }
+    var size:Int64 { metadata.size }
+}
+
 private func regularFileIdentity(of descriptor:Int32) throws -> SQLiteFileIdentity {
     var information = stat()
     #if canImport(Darwin)
@@ -35,6 +55,58 @@ private func regularFileIdentity(of descriptor:Int32) throws -> SQLiteFileIdenti
         throw PlannerError.storage("Открытый путь не является обычным файлом.")
     }
     return SQLiteFileIdentity(device:UInt64(information.st_dev),inode:UInt64(information.st_ino))
+}
+
+private func regularFileMetadata(of descriptor:Int32) throws -> RegularFileMetadata {
+    var information = stat()
+    #if canImport(Darwin)
+    let result = Darwin.fstat(descriptor,&information)
+    #elseif canImport(Glibc)
+    let result = Glibc.fstat(descriptor,&information)
+    #endif
+    guard result == 0 else {
+        throw PlannerError.storage("Не удалось проверить открытый файл: \(String(cString:strerror(errno))).")
+    }
+    let kind = mode_t(information.st_mode) & mode_t(S_IFMT)
+    guard kind == mode_t(S_IFREG) else {
+        throw PlannerError.storage("Открытый путь не является обычным файлом.")
+    }
+    #if canImport(Darwin)
+    let modifiedSeconds = Int64(information.st_mtimespec.tv_sec)
+    let modifiedNanoseconds = Int64(information.st_mtimespec.tv_nsec)
+    let changedSeconds = Int64(information.st_ctimespec.tv_sec)
+    let changedNanoseconds = Int64(information.st_ctimespec.tv_nsec)
+    #elseif canImport(Glibc)
+    let modifiedSeconds = Int64(information.st_mtim.tv_sec)
+    let modifiedNanoseconds = Int64(information.st_mtim.tv_nsec)
+    let changedSeconds = Int64(information.st_ctim.tv_sec)
+    let changedNanoseconds = Int64(information.st_ctim.tv_nsec)
+    #endif
+    return RegularFileMetadata(
+        identity:SQLiteFileIdentity(device:UInt64(information.st_dev),inode:UInt64(information.st_ino)),
+        size:Int64(information.st_size),linkCount:UInt64(information.st_nlink),
+        modifiedSeconds:modifiedSeconds,modifiedNanoseconds:modifiedNanoseconds,
+        changedSeconds:changedSeconds,changedNanoseconds:changedNanoseconds
+    )
+}
+
+private func pathMetadata(at url:URL) throws -> (mode:mode_t,links:UInt64) {
+    var information = stat()
+    var result:Int32 = -1
+    var callError:Int32 = 0
+    url.withUnsafeFileSystemRepresentation { path in
+        guard let path else { callError = EINVAL; return }
+        #if canImport(Darwin)
+        result = Darwin.lstat(path,&information)
+        #elseif canImport(Glibc)
+        result = Glibc.lstat(path,&information)
+        #endif
+        if result != 0 { callError = errno }
+    }
+    guard result == 0 else {
+        throw PlannerError.storage("Не удалось проверить путь: \(String(cString:strerror(callError))).")
+    }
+    return (mode_t(information.st_mode) & mode_t(S_IFMT),UInt64(information.st_nlink))
 }
 
 private func sqliteFileIdentity(at url:URL) throws -> SQLiteFileIdentity {
@@ -102,6 +174,51 @@ private enum SecureDestination {
         guard result == 0 else {
             throw fileError("Не удалось надёжно записать каталог",code:errno)
         }
+    }
+    static func ensurePrivateDirectory(at url:URL) throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath:url.path) {
+            try fm.createDirectory(at:url,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+            try syncDirectory(at:url.deletingLastPathComponent())
+        }
+        let metadata = try pathMetadata(at:url)
+        guard metadata.mode == mode_t(S_IFDIR) else {
+            throw PlannerError.storage("Каталог резервных копий заменён ссылкой или специальным объектом.")
+        }
+        try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:url.path)
+    }
+    static func isOwnedRegularFile(at url:URL) -> Bool {
+        guard let metadata = try? pathMetadata(at:url) else { return false }
+        return metadata.mode == mode_t(S_IFREG) && metadata.links == 1
+    }
+    static func regularMetadataIfPresent(at url:URL) throws -> RegularFileMetadata? {
+        var descriptor:Int32 = -1
+        var openError:Int32 = 0
+        url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { openError = EINVAL; return }
+            #if canImport(Darwin)
+            descriptor = Darwin.open(path,O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+            #elseif canImport(Glibc)
+            descriptor = Glibc.open(path,O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+            #endif
+            if descriptor < 0 { openError = errno }
+        }
+        if descriptor < 0,openError == ENOENT { return nil }
+        guard descriptor >= 0 else {
+            throw fileError("Не удалось безопасно открыть служебный файл SQLite",code:openError)
+        }
+        defer {
+            #if canImport(Darwin)
+            _ = Darwin.close(descriptor)
+            #elseif canImport(Glibc)
+            _ = Glibc.close(descriptor)
+            #endif
+        }
+        let metadata = try regularFileMetadata(of:descriptor)
+        guard metadata.linkCount == 1 else {
+            throw PlannerError.storage("Служебный файл SQLite имеет дополнительные жёсткие ссылки.")
+        }
+        return metadata
     }
     static func reserveSQLiteFileIfMissing(at url:URL) throws -> Bool {
         var descriptor:Int32 = -1
@@ -217,7 +334,9 @@ private enum SecureDestination {
         keepFile = true
         return result
     }
-    static func copyContents(of sourceURL:URL, to destination:Int32) throws {
+    @discardableResult static func copyContents(
+        of sourceURL:URL,to destination:Int32
+    ) throws -> RegularFileCopy {
         var source:Int32 = -1
         var openError:Int32 = 0
         sourceURL.withUnsafeFileSystemRepresentation { path in
@@ -237,9 +356,13 @@ private enum SecureDestination {
             _ = Glibc.close(source)
             #endif
         }
-        _ = try regularFileIdentity(of:source)
+        let initialMetadata = try regularFileMetadata(of:source)
+        guard initialMetadata.linkCount == 1 else {
+            throw PlannerError.storage("Исходный файл имеет дополнительные жёсткие ссылки. Операция безопасно остановлена.")
+        }
         var buffer = [UInt8](repeating:0,count:64 * 1024)
         let capacity = buffer.count
+        var hasher = SHA256()
         while true {
             let count:Int
             #if canImport(Darwin)
@@ -252,6 +375,7 @@ private enum SecureDestination {
                 throw fileError("Не удалось прочитать временную копию",code:errno)
             }
             if count == 0 { break }
+            hasher.update(data:Data(buffer[0..<count]))
             var offset = 0
             while offset < count {
                 let written:Int
@@ -272,6 +396,52 @@ private enum SecureDestination {
                 offset += written
             }
         }
+        guard try regularFileMetadata(of:source) == initialMetadata else {
+            throw PlannerError.storage("Исходный файл изменился во время чтения. Операция безопасно остановлена.")
+        }
+        return RegularFileCopy(
+            metadata:initialMetadata,
+            sha256:hasher.finalize().map { String(format:"%02x",$0) }.joined()
+        )
+    }
+    static func replaceRawContents(of targetURL:URL,expectedIdentity:SQLiteFileIdentity,
+                                   with sourceURL:URL) throws {
+        var target:Int32 = -1
+        var openError:Int32 = 0
+        targetURL.withUnsafeFileSystemRepresentation { path in
+            guard let path else { openError = EINVAL; return }
+            #if canImport(Darwin)
+            target = Darwin.open(path,O_WRONLY | O_CLOEXEC | O_NOFOLLOW)
+            #elseif canImport(Glibc)
+            target = Glibc.open(path,O_WRONLY | O_CLOEXEC | O_NOFOLLOW)
+            #endif
+            if target < 0 { openError = errno }
+        }
+        guard target >= 0 else { throw fileError("Не удалось открыть рабочую базу для восстановления",code:openError) }
+        defer {
+            #if canImport(Darwin)
+            _ = Darwin.close(target)
+            #elseif canImport(Glibc)
+            _ = Glibc.close(target)
+            #endif
+        }
+        let metadata = try regularFileMetadata(of:target)
+        guard metadata.identity == expectedIdentity,metadata.linkCount == 1 else {
+            throw PlannerError.storage("Файл рабочей базы был заменён или имеет дополнительные ссылки.")
+        }
+        #if canImport(Darwin)
+        guard Darwin.ftruncate(target,0) == 0 else { throw fileError("Не удалось очистить рабочую базу",code:errno) }
+        #elseif canImport(Glibc)
+        guard Glibc.ftruncate(target,0) == 0 else { throw fileError("Не удалось очистить рабочую базу",code:errno) }
+        #endif
+        try copyContents(of:sourceURL,to:target)
+        #if canImport(Darwin)
+        guard Darwin.fsync(target) == 0 else { throw fileError("Не удалось надёжно записать рабочую базу",code:errno) }
+        #elseif canImport(Glibc)
+        guard Glibc.fsync(target) == 0 else { throw fileError("Не удалось надёжно записать рабочую базу",code:errno) }
+        #endif
+        try validateSQLiteFileIdentity(expectedIdentity,at:targetURL)
+        try syncDirectory(at:targetURL.deletingLastPathComponent())
     }
     static func write(_ data:Data, to url:URL) throws {
         try withExclusiveFile(at:url) { descriptor in
@@ -377,6 +547,13 @@ private let plannerTableDDLBody:[String:String] = [
       owner TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
+      FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+    )
+    """,
+    "project_archive_states":"""
+    (
+      project_id INTEGER PRIMARY KEY,
+      archived_at TEXT NOT NULL,
       FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
     )
     """,
@@ -584,10 +761,42 @@ private func canonicalSQLTokens(_ sql:String) throws -> [String] {
 }
 
 private let plannerApplicationID:Int64 = 0x41504C4E // "APLN"
-private let plannerSchemaVersion:Int64 = 10
+private let plannerSchemaVersion:Int64 = 11
 private let plannerMetadataTable = "app_metadata"
+private let plannerJSONFormatVersion = 10
+private let plannerJSONFormatName = "andreyplanner.full-export"
+private let plannerJSONImportOrder = [
+    "projects","project_details","project_archive_states","tasks","project_stages","project_stage_details",
+    "project_stage_controls","task_hierarchy","project_notes","project_note_details",
+    "project_note_archive_states","task_planning","task_planning_details",
+    "task_dependencies","messages","drafts","plans","events"
+]
+private let plannerJSONV8Tables = Set(plannerJSONImportOrder.filter {
+    $0 != "project_note_archive_states" && $0 != "project_archive_states"
+})
+private let plannerJSONV9Tables = Set(plannerJSONImportOrder.filter { $0 != "project_archive_states" })
+private let plannerJSONV10Tables = Set(plannerJSONImportOrder)
+
+private struct ParsedPlannerJSON {
+    let version:Int
+    let tables:[String:[[String:Any]]]
+    let omittedMaterials:Int
+    let warnings:[String]
+}
+
+private func strictJSONInteger(_ value:Any,field:String) throws -> Int64 {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) == CFNumberGetTypeID(),!CFNumberIsFloatType(number) else {
+        throw PlannerError.storage("Поле \(field) должно быть целым числом.")
+    }
+    let result = number.int64Value
+    guard number.stringValue == String(result) else {
+        throw PlannerError.storage("Поле \(field) выходит за допустимый диапазон целого числа.")
+    }
+    return result
+}
 private func nativeMarkerData(databaseID:String) -> Data {
-    Data("AndreyPlanner native marker v10\ndatabase_id=\(databaseID)\n".utf8)
+    Data("AndreyPlanner native marker v11\ndatabase_id=\(databaseID)\n".utf8)
 }
 private enum DatabaseIDState:Equatable {
     case missing, invalid
@@ -663,6 +872,10 @@ private let plannerSchema:[String:[SQLiteColumnSignature]] = [
         .init(name:"owner",type:"TEXT",notNull:true,defaultSQL:"''",primaryKey:0),
         .init(name:"created_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0),
         .init(name:"updated_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
+    ],
+    "project_archive_states":[
+        .init(name:"project_id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:1),
+        .init(name:"archived_at",type:"TEXT",notNull:true,defaultSQL:nil,primaryKey:0)
     ],
     "project_materials":[
         .init(name:"id",type:"INTEGER",notNull:false,defaultSQL:nil,primaryKey:1),
@@ -780,6 +993,7 @@ private let plannerV7Tables:Set<String> = plannerV6Tables.union([
 private let plannerV8Tables:Set<String> = plannerV7Tables.union(["project_note_details"])
 private let plannerV9Tables:Set<String> = plannerV8Tables.union(["project_note_archive_states"])
 private let plannerV10Tables:Set<String> = plannerV9Tables.union(["project_details"])
+private let plannerV11Tables:Set<String> = plannerV10Tables.union(["project_archive_states"])
 
 private final class SQLiteConnection {
     var handle: OpaquePointer?
@@ -797,6 +1011,9 @@ private final class SQLiteConnection {
     }
     deinit { if let handle { sqlite3_close(handle) } }
     var lastID: Int64 { sqlite3_last_insert_rowid(handle) }
+    func setBusyTimeout(milliseconds:Int32) {
+        sqlite3_busy_timeout(handle,milliseconds)
+    }
     private func failure() -> PlannerError {
         .storage("Не удалось сохранить или прочитать базу: \(String(cString: sqlite3_errmsg(handle))).")
     }
@@ -873,6 +1090,80 @@ private final class SQLiteConnection {
         do { let value = try body(); try exec("COMMIT"); return value }
         catch { try? exec("ROLLBACK"); throw error }
     }
+    /// Checks only SQLite's physical/B-tree consistency. Recovery emergency
+    /// snapshots deliberately use this narrower check: their job is to preserve
+    /// the exact pre-recovery database even when application-level rows are what
+    /// the user is trying to repair.
+    func validatePhysicalIntegrity() throws {
+        let result = try rows("PRAGMA integrity_check")
+        guard result.count == 1,result.first?["integrity_check"] as? String == "ok" else {
+            throw PlannerError.storage("SQLite обнаружила физическое повреждение базы.")
+        }
+    }
+    private func recoveryLockingMode(_ sql:String) throws -> String {
+        guard let value = try rows(sql).first?["locking_mode"] as? String else {
+            throw PlannerError.storage("SQLite не подтвердила режим блокировки восстановления.")
+        }
+        return value.lowercased()
+    }
+    private func leaveRecoveryWriterExclusion() throws {
+        // A schema read makes SQLite materialize the retained EXCLUSIVE lock
+        // before changing modes.  The second read then releases the retained
+        // lock in rollback-journal mode; in WAL mode it also verifies that the
+        // connection really returned to NORMAL instead of remaining sticky.
+        _ = try rows("PRAGMA schema_version")
+        guard try recoveryLockingMode("PRAGMA locking_mode=NORMAL") == "normal" else {
+            throw PlannerError.storage("SQLite не освободила исключительную блокировку восстановления.")
+        }
+        _ = try rows("PRAGMA schema_version")
+    }
+    /// Holds SQLite's cross-process writer exclusion for the complete recovery
+    /// critical section.  Merely probing BEGIN/ROLLBACK is insufficient: a
+    /// different process could otherwise begin a write between the emergency
+    /// backup and destination replacement.  EXCLUSIVE locking mode deliberately
+    /// retains the lock after the probe transaction, while allowing the online
+    /// backup API to run on this same connection.
+    func withRecoveryWriterExclusion<T>(
+        connectionWillClose:Bool = false,_ body:() throws -> T
+    ) throws -> T {
+        sqlite3_busy_timeout(handle,0)
+        guard try recoveryLockingMode("PRAGMA locking_mode=EXCLUSIVE") == "exclusive" else {
+            sqlite3_busy_timeout(handle,10_000)
+            throw PlannerError.storage("SQLite не включила безопасный режим восстановления.")
+        }
+        guard sqlite3_exec(handle,"BEGIN EXCLUSIVE",nil,nil,nil) == SQLITE_OK else {
+            sqlite3_busy_timeout(handle,10_000)
+            try? leaveRecoveryWriterExclusion()
+            throw PlannerError.storage(
+                "Другой процесс сейчас записывает SQLite; восстановление безопасно остановлено."
+            )
+        }
+        guard sqlite3_exec(handle,"ROLLBACK",nil,nil,nil) == SQLITE_OK else {
+            sqlite3_busy_timeout(handle,10_000)
+            try? leaveRecoveryWriterExclusion()
+            throw PlannerError.storage(
+                "Не удалось удержать блокировку SQLite; восстановление безопасно остановлено."
+            )
+        }
+        sqlite3_busy_timeout(handle,10_000)
+        do {
+            let value = try body()
+            if !connectionWillClose { try leaveRecoveryWriterExclusion() }
+            return value
+        } catch {
+            let operationError = error
+            if connectionWillClose { throw operationError }
+            do {
+                try leaveRecoveryWriterExclusion()
+            } catch {
+                throw PlannerError.storage(
+                    "Операция восстановления завершилась ошибкой, а блокировку SQLite не удалось освободить: " +
+                    "\(operationError.localizedDescription) Ошибка блокировки: \(error.localizedDescription)"
+                )
+            }
+            throw operationError
+        }
+    }
     private func tableColumns(_ table:String) throws -> [SQLiteColumnSignature] {
         let sql:String
         switch table {
@@ -885,6 +1176,7 @@ private final class SQLiteConnection {
         case "task_hierarchy": sql = "PRAGMA table_xinfo(task_hierarchy)"
         case "projects": sql = "PRAGMA table_xinfo(projects)"
         case "project_details": sql = "PRAGMA table_xinfo(project_details)"
+        case "project_archive_states": sql = "PRAGMA table_xinfo(project_archive_states)"
         case "project_materials": sql = "PRAGMA table_xinfo(project_materials)"
         case "project_stages": sql = "PRAGMA table_xinfo(project_stages)"
         case "project_stage_details": sql = "PRAGMA table_xinfo(project_stage_details)"
@@ -929,7 +1221,7 @@ private final class SQLiteConnection {
             return (name,unique,origin.lowercased(),partial)
         }
         switch table {
-        case "tasks","messages","events","task_planning","project_details","project_stage_details",
+        case "tasks","messages","events","task_planning","project_details","project_archive_states","project_stage_details",
              "project_stage_controls","project_note_details","project_note_archive_states",
              "task_planning_details":
             guard indexes.isEmpty else {
@@ -1116,6 +1408,8 @@ private final class SQLiteConnection {
             expected = [("project_id","projects","id","CASCADE")]
         case "project_details":
             expected = [("project_id","projects","id","CASCADE")]
+        case "project_archive_states":
+            expected = [("project_id","projects","id","CASCADE")]
         case "project_stage_details":
             expected = [("stage_id","project_stages","id","CASCADE")]
         case "project_stage_controls":
@@ -1173,6 +1467,7 @@ private final class SQLiteConnection {
         case 8: expectedTables = plannerV8Tables
         case 9: expectedTables = plannerV9Tables
         case 10: expectedTables = plannerV10Tables
+        case 11: expectedTables = plannerV11Tables
         default:
             throw PlannerError.storage("Версия схемы базы не поддерживается. Исходный файл не изменён.")
         }
@@ -1203,7 +1498,7 @@ private final class SQLiteConnection {
             if table == "drafts" { try validateDraftForeignKeyDefinition() }
             if table == "task_hierarchy" { try validateTaskHierarchyForeignKeyDefinition() }
             if table == "project_materials" { try validateProjectMaterialsForeignKeyDefinition() }
-            if ["project_details","project_stages","project_stage_details","project_stage_controls","project_notes",
+            if ["project_details","project_archive_states","project_stages","project_stage_details","project_stage_controls","project_notes",
                 "project_note_details","project_note_archive_states",
                 "task_planning","task_planning_details","task_dependencies"].contains(table) {
                 try validateProjectPlanningForeignKeyDefinitions(table)
@@ -1451,6 +1746,25 @@ private final class SQLiteConnection {
                 }
             } catch {
                 throw PlannerError.storage("В настройках проектов обнаружены повреждённые данные. Исходный файл не изменён.")
+            }
+        }
+    }
+    func validateProjectArchiveData(version:Int64) throws {
+        guard version >= 11 else { return }
+        let invalid = try rows("""
+        SELECT project_id,archived_at FROM project_archive_states
+        WHERE typeof(project_id)!='integer' OR project_id<=0
+           OR typeof(archived_at)!='text' OR length(archived_at)>64
+           OR instr(archived_at,char(0))>0
+        LIMIT 1
+        """)
+        guard invalid.isEmpty else {
+            throw PlannerError.storage("В архиве проектов обнаружены повреждённые данные. Исходный файл не изменён.")
+        }
+        for row in try rows("SELECT archived_at FROM project_archive_states ORDER BY project_id") {
+            guard let archivedAt = row["archived_at"] as? String,
+                  PlannerClock.timestampDate(archivedAt) != nil else {
+                throw PlannerError.storage("В архиве проектов обнаружена некорректная дата. Исходный файл не изменён.")
             }
         }
     }
@@ -1868,6 +2182,7 @@ private final class SQLiteConnection {
                OR typeof(archive.previous_status)!='text'
                OR archive.previous_status NOT IN ('draft','active','resolved')
                OR typeof(archive.archived_at)!='text' OR archive.archived_at=''
+               OR length(archive.archived_at)>64 OR instr(archive.archived_at,char(0))>0
                OR COALESCE(details.status,'active')!='archived'
             LIMIT 1
             """)
@@ -1875,6 +2190,28 @@ private final class SQLiteConnection {
                 throw PlannerError.storage(
                     "В истории архива заметок обнаружены повреждённые данные. Исходный файл не изменён."
                 )
+            }
+            let missingArchiveState = try rows("""
+            SELECT 1 AS found
+            FROM project_note_details details
+            LEFT JOIN project_note_archive_states archive ON archive.note_id=details.note_id
+            WHERE details.status='archived' AND archive.note_id IS NULL
+            LIMIT 1
+            """)
+            guard missingArchiveState.isEmpty else {
+                throw PlannerError.storage(
+                    "У архивной заметки отсутствует история восстановления. Исходный файл не изменён."
+                )
+            }
+            for row in try rows(
+                "SELECT archived_at FROM project_note_archive_states ORDER BY note_id"
+            ) {
+                guard let archivedAt = row["archived_at"] as? String,
+                      PlannerClock.timestampDate(archivedAt) != nil else {
+                    throw PlannerError.storage(
+                        "В истории архива заметок обнаружена некорректная дата. Исходный файл не изменён."
+                    )
+                }
             }
         }
         let crossProjectStage = try rows("""
@@ -2209,6 +2546,15 @@ private final class SQLiteConnection {
         );
         """)
     }
+    private func configureV11() throws {
+        try exec("""
+        CREATE TABLE IF NOT EXISTS project_archive_states (
+          project_id INTEGER PRIMARY KEY,
+          archived_at TEXT NOT NULL,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        """)
+    }
     func migratePlannerSchema(from initialVersion:Int64, repairDatabaseID:Bool,
                               repairDraftIndex:Bool) throws {
         var version = initialVersion
@@ -2258,6 +2604,10 @@ private final class SQLiteConnection {
                 try configureV10()
                 try exec("PRAGMA user_version=10")
                 version = 10
+            case 10:
+                try configureV11()
+                try exec("PRAGMA user_version=11")
+                version = 11
             default:
                 throw PlannerError.storage("Неизвестный путь миграции базы. Исходный файл не изменён.")
             }
@@ -2273,6 +2623,7 @@ private final class SQLiteConnection {
             try configureV8()
             try configureV9()
             try configureV10()
+            try configureV11()
         }
         try validatePlannerSchema(version:plannerSchemaVersion)
         try validateDraftMessageIndex()
@@ -2283,6 +2634,7 @@ private final class SQLiteConnection {
         try validateTaskHierarchyData(version:plannerSchemaVersion)
         try validateProjectMaterialData(version:plannerSchemaVersion)
         try validateProjectDetailsData(version:plannerSchemaVersion)
+        try validateProjectArchiveData(version:plannerSchemaVersion)
         try validateProjectPlanningData(version:plannerSchemaVersion)
         try validateProjectKnowledgeData(version:plannerSchemaVersion)
     }
@@ -2312,8 +2664,30 @@ private final class SQLiteConnection {
         // Publish only through the already-open O_EXCL descriptor. No SQLite
         // connection reopens the user-selected path, so a rename race cannot make
         // the backup overwrite a different inode.
-        try SecureDestination.withExclusiveFile(at:url) { descriptor in
+        _ = try SecureDestination.withExclusiveFile(at:url) { descriptor in
             try SecureDestination.copyContents(of:temporaryURL,to:descriptor)
+        }
+    }
+    /// Replaces this connection's main database through SQLite's online backup
+    /// transaction.  Callers must serialize every operation using this handle.
+    func replaceContents(from source:SQLiteConnection) throws {
+        guard source !== self else { throw PlannerError.invalid("Нельзя восстановить базу из неё самой.") }
+        guard let backup = sqlite3_backup_init(handle,"main",source.handle,"main") else { throw failure() }
+        var code:Int32 = SQLITE_OK
+        let deadline = Date().addingTimeInterval(30)
+        repeat {
+            code = sqlite3_backup_step(backup,256)
+            if code == SQLITE_BUSY || code == SQLITE_LOCKED { Thread.sleep(forTimeInterval:0.05) }
+        } while (code == SQLITE_OK || code == SQLITE_BUSY || code == SQLITE_LOCKED) && Date() < deadline
+        let finish = sqlite3_backup_finish(backup)
+        guard code == SQLITE_DONE && finish == SQLITE_OK else {
+            throw PlannerError.storage("Не удалось атомарно восстановить базу SQLite.")
+        }
+        // The backup API commits its destination transaction before returning
+        // SQLITE_DONE.  Sync the SQLite file while the validated handle remains
+        // open so a reported success is durable.
+        guard sqlite3_db_cacheflush(handle) == SQLITE_OK else {
+            throw PlannerError.storage("Восстановленная база не была надёжно записана на диск.")
         }
     }
 }
@@ -2323,11 +2697,14 @@ public final class PlannerStore: @unchecked Sendable {
     public let url: URL
     public private(set) var initialBackupURL: URL?
     private let db: SQLiteConnection
+    private let fileIdentity:SQLiteFileIdentity
     private let lock = NSRecursiveLock()
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
     /// Deterministic concurrency checkpoint used only by @testable tests.
     var readCheckpointForTesting:(@Sendable (String) -> Void)?
+    /// Deterministic failure checkpoint used only by @testable recovery tests.
+    var recoveryCheckpointForTesting:(@Sendable (String) throws -> Void)?
     public static var defaultURL: URL {
         #if os(macOS)
         return FileManager.default.homeDirectoryForCurrentUser
@@ -2347,7 +2724,7 @@ public final class PlannerStore: @unchecked Sendable {
         let fm = FileManager.default, parent = url.deletingLastPathComponent()
         try fm.createDirectory(at: parent,withIntermediateDirectories: true,attributes: [.posixPermissions:0o700])
         let createdByThisInitializer = try SecureDestination.reserveSQLiteFileIfMissing(at:url)
-        let fileIdentity = try sqliteFileIdentity(at:url)
+        fileIdentity = try sqliteFileIdentity(at:url)
         try afterFileReservationForTesting?()
         try validateSQLiteFileIdentity(fileIdentity,at:url)
         db = try SQLiteConnection(url:url,create:false)
@@ -2359,7 +2736,7 @@ public final class PlannerStore: @unchecked Sendable {
 
         var createdBackup:URL?
         var markerNeedsWrite = false
-        let marker = parent.appendingPathComponent(".native-v10-initialized")
+        let marker = parent.appendingPathComponent(".native-v11-initialized")
         try db.transaction {
             try validateSQLiteFileIdentity(fileIdentity,at:url)
             let version = (try db.rows("PRAGMA user_version").first?["user_version"] as? Int64) ?? 0
@@ -2382,6 +2759,7 @@ public final class PlannerStore: @unchecked Sendable {
             try db.validateTaskHierarchyData(version:version)
             try db.validateProjectMaterialData(version:version)
             try db.validateProjectDetailsData(version:version)
+            try db.validateProjectArchiveData(version:version)
             // A legacy build could persist a dependency between a parent and its
             // own child. All other planning corruption remains a hard failure;
             // these exact rows are collected for repair only after a backup.
@@ -2435,6 +2813,7 @@ public final class PlannerStore: @unchecked Sendable {
                 try db.validateTaskHierarchyData(version:version)
                 try db.validateProjectMaterialData(version:version)
                 try db.validateProjectDetailsData(version:version)
+                try db.validateProjectArchiveData(version:version)
                 try db.validateProjectPlanningData(version:version)
                 try db.validateProjectKnowledgeData(version:version)
             }
@@ -2457,6 +2836,147 @@ public final class PlannerStore: @unchecked Sendable {
     private func locked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock(); defer { lock.unlock() }; return try body()
     }
+    private func recoveryCount(_ table:String) throws -> Int {
+        let allowed:Set<String> = [
+            "projects","tasks","project_notes","project_materials","messages"
+        ]
+        precondition(allowed.contains(table))
+        guard let count = try db.rows("SELECT COUNT(*) AS count FROM \(table)").first?["count"] as? Int64,
+              count >= 0,count <= Int64(Int.max) else {
+            throw PlannerError.storage("Не удалось подсчитать данные восстанавливаемой базы.")
+        }
+        return Int(count)
+    }
+    private func validateRecoveryCandidateUnlocked() throws -> DatabaseSummary {
+        let integrity = try db.rows("PRAGMA integrity_check")
+        guard integrity.count == 1,integrity.first?["integrity_check"] as? String == "ok" else {
+            throw PlannerError.storage("SQLite обнаружила повреждение восстанавливаемой базы.")
+        }
+        let version = (try db.rows("PRAGMA user_version").first?["user_version"] as? Int64) ?? -1
+        guard version == plannerSchemaVersion else {
+            throw PlannerError.storage("Восстанавливаемая база не приведена к текущей версии схемы.")
+        }
+        try db.validatePlannerSchema(version:version)
+        try db.validateDraftMessageIndex()
+        guard case .valid(let databaseID) = try db.databaseIDState() else {
+            throw PlannerError.storage("В восстанавливаемой базе отсутствует корректный идентификатор.")
+        }
+        try db.validateForeignKeys()
+        try db.validateTaskHierarchyData(version:version)
+        try db.validateProjectMaterialData(version:version)
+        try db.validateProjectDetailsData(version:version)
+        try db.validateProjectArchiveData(version:version)
+        try db.validateProjectPlanningData(version:version)
+        try db.validateProjectKnowledgeData(version:version)
+
+        let taskIDs = Set(try db.rows("SELECT * FROM tasks ORDER BY id").map { row -> Int64 in
+            guard let id = row["id"] as? Int64,id > 0,
+                  let title = row["title"] as? String,let project = row["project"] as? String,
+                  let result = row["result"] as? String,let minutes = row["minutes"] as? Int64,
+                  let priority = row["priority"] as? Int64,let due = row["due_date"] as? String,
+                  let status = row["status"] as? String,["todo","done","archived"].contains(status),
+                  let created = row["created_at"] as? String,let updated = row["updated_at"] as? String,
+                  PlannerClock.timestampDate(created) != nil,PlannerClock.timestampDate(updated) != nil,
+                  minutes >= Int64(Int.min),minutes <= Int64(Int.max),
+                  priority >= Int64(Int.min),priority <= Int64(Int.max) else {
+                throw PlannerError.storage("В восстанавливаемой базе повреждена задача.")
+            }
+            let raw = TaskInput(title:title,project:project,result:result,minutes:Int(minutes),
+                                priority:Int(priority),due_date:due)
+            guard (try? raw.validated()) == raw else {
+                throw PlannerError.storage("В восстанавливаемой базе задача не является канонической.")
+            }
+            if row["completed_at"] is NSNull {
+                guard status != "done" else {
+                    throw PlannerError.storage("У завершённой задачи отсутствует время завершения.")
+                }
+            } else {
+                guard let completed = row["completed_at"] as? String,
+                      PlannerClock.timestampDate(completed) != nil,status == "done" else {
+                    throw PlannerError.storage("В задаче повреждено время завершения.")
+                }
+            }
+            return id
+        })
+
+        var messageRoles:[Int64:String] = [:]
+        for row in try db.rows("SELECT * FROM messages ORDER BY id") {
+            guard let id = row["id"] as? Int64,id > 0,let role = row["role"] as? String,
+                  ["user","assistant","notice"].contains(role),let content = row["content"] as? String,
+                  let created = row["created_at"] as? String,PlannerClock.timestampDate(created) != nil else {
+                throw PlannerError.storage("В восстанавливаемой базе повреждено сообщение.")
+            }
+            let limit = role == "user" ? 4_000 : 8_000
+            guard (try? Validation.text(content,name:"Сообщение",limit:limit,required:true)) == content else {
+                throw PlannerError.storage("Сообщение в восстанавливаемой базе не является каноническим.")
+            }
+            messageRoles[id] = role
+        }
+        var draftCounts:[Int64:Int] = [:]
+        for row in try db.rows("SELECT * FROM drafts ORDER BY message_id,id") {
+            guard let messageID = row["message_id"] as? Int64,messageRoles[messageID] == "assistant",
+                  let text = row["task_json"] as? String,
+                  let status = row["status"] as? String,["pending","saved","discarded"].contains(status),
+                  let data = text.data(using:.utf8),
+                  let task = try? decoder.decode(TaskInput.self,from:data),
+                  (try? task.validated()) == task else {
+                throw PlannerError.storage("В восстанавливаемой базе повреждён черновик задачи.")
+            }
+            if let taskID = row["task_id"] as? Int64 {
+                guard status == "saved",taskIDs.contains(taskID) else {
+                    throw PlannerError.storage("Черновик ссылается на отсутствующую задачу.")
+                }
+            } else if !(row["task_id"] is NSNull) {
+                throw PlannerError.storage("В черновике повреждён идентификатор задачи.")
+            }
+            draftCounts[messageID,default:0] += 1
+            guard draftCounts[messageID,default:0] <= 8 else {
+                throw PlannerError.storage("Одно сообщение содержит слишком много черновиков.")
+            }
+        }
+
+        for row in try db.rows("SELECT day,plan_json FROM plans ORDER BY day") {
+            guard let day = row["day"] as? String,(try? Validation.day(day)) == day,
+                  let raw = row["plan_json"] as? String,
+                  let plan = try? decoder.decode(DayPlan.self,from:Data(raw.utf8)),plan.day == day else {
+                throw PlannerError.storage("В восстанавливаемой базе повреждён план дня.")
+            }
+            let start = try Validation.clock(plan.start),end = try Validation.clock(plan.end)
+            guard start < end,(15...120).contains(plan.focus),(0...60).contains(plan.pause),
+                  (try? Validation.text(plan.project,name:"Проект",limit:60)) == plan.project,
+                  (try? Scheduler.busy(plan.busy,start:start,end:end)) != nil,
+                  plan.blocks.allSatisfy({ block in
+                      guard let a = try? Validation.clock(block.start),let b = try? Validation.clock(block.end),
+                            a < b,block.minutes == b-a,["work","busy","break"].contains(block.kind) else { return false }
+                      return block.task_id.map(taskIDs.contains) ?? true
+                  }),plan.remaining.allSatisfy({ taskIDs.contains($0.task_id) && $0.minutes >= 0 }),
+                  plan.work_minutes >= 0,plan.remaining_minutes >= 0 else {
+                throw PlannerError.storage("План дня содержит некорректные интервалы.")
+            }
+        }
+        for row in try db.rows("SELECT task_id,kind,details,created_at FROM events ORDER BY id") {
+            // Events intentionally survive task deletion and therefore do not
+            // have a foreign key to tasks.
+            guard (row["task_id"] is NSNull || ((row["task_id"] as? Int64) ?? 0) > 0),
+                  let kind = row["kind"] as? String,
+                  (try? Validation.text(kind,name:"Тип события",limit:80,required:true)) == kind,
+                  let details = row["details"] as? String,details.unicodeScalars.count <= 65_536,
+                  !details.contains("\0"),let created = row["created_at"] as? String,
+                  PlannerClock.timestampDate(created) != nil else {
+                throw PlannerError.storage("В восстанавливаемой базе повреждено событие задачи.")
+            }
+        }
+
+        return DatabaseSummary(
+            sqliteVersion:Int(version),databaseID:databaseID,
+            projects:try recoveryCount("projects"),tasks:try recoveryCount("tasks"),
+            notes:try recoveryCount("project_notes"),materials:try recoveryCount("project_materials"),
+            messages:try recoveryCount("messages")
+        )
+    }
+    private func validateRecoveryCandidate() throws -> DatabaseSummary {
+        try locked { try db.readTransaction { try validateRecoveryCandidateUnlocked() } }
+    }
     private func decode<T:Decodable>(_ type: T.Type, row: [String:Any]) throws -> T {
         try decoder.decode(type,from:JSONSerialization.data(withJSONObject:row))
     }
@@ -2475,6 +2995,8 @@ public final class PlannerStore: @unchecked Sendable {
               let rawAccent = row["project_accent"] as? String,
               let accent = ProjectAccent(rawValue:rawAccent),
               let owner = row["project_owner"] as? String,
+              let archiveValue = row["archived_at"],
+              archiveValue is NSNull || archiveValue is String,
               let createdAt = row["created_at"] as? String,let updatedAt = row["updated_at"] as? String else {
             throw PlannerError.storage("Повреждена запись проекта.")
         }
@@ -2485,11 +3007,16 @@ public final class PlannerStore: @unchecked Sendable {
         let input:ProjectInput
         do { input = try raw.validated() }
         catch { throw PlannerError.storage("Повреждена запись проекта: \(error.localizedDescription)") }
-        guard input == raw else { throw PlannerError.storage("Повреждена запись проекта.") }
+        let archivedAt = archiveValue as? String
+        guard input == raw,
+              archivedAt.map({ PlannerClock.timestampDate($0) != nil }) ?? true else {
+            throw PlannerError.storage("Повреждена запись проекта.")
+        }
         return PlannerProject(
             id:id,name:input.name,goal:input.goal,definition_of_done:input.definition_of_done,
             state:input.state,planned_start_date:input.planned_start_date,
             planned_end_date:input.planned_end_date,accent:input.accent,owner:input.owner,
+            archived_at:archivedAt,
             created_at:createdAt,updated_at:updatedAt
         )
     }
@@ -2628,14 +3155,44 @@ public final class PlannerStore: @unchecked Sendable {
                COALESCE(details.planned_end_date,'') AS planned_end_date,
                COALESCE(details.accent,'automatic') AS project_accent,
                COALESCE(details.owner,'') AS project_owner,
+               archive.archived_at AS archived_at,
                projects.created_at AS created_at,projects.updated_at AS updated_at
         FROM projects LEFT JOIN project_details details ON details.project_id=projects.id
+        LEFT JOIN project_archive_states archive ON archive.project_id=projects.id
         """ }
     private func projectRow(id:Int64) throws -> [String:Any]? {
         try db.rows(projectSelectSQL+" WHERE projects.id=?",[.int(id)]).first
     }
     private func projectRow(named name:String) throws -> [String:Any]? {
         try db.rows(projectSelectSQL+" WHERE projects.name=?",[.text(name)]).first
+    }
+    @discardableResult private func requireWritableProject(id:Int64) throws -> PlannerProject {
+        guard let row = try projectRow(id:id) else {
+            throw PlannerError.invalid("Проект не найден.")
+        }
+        let project = try decodedProject(row)
+        guard !project.isArchived else {
+            throw PlannerError.invalid("Проект в архиве доступен только для чтения. Сначала восстанови проект.")
+        }
+        return project
+    }
+    @discardableResult private func requireWritableProject(named name:String) throws -> PlannerProject {
+        guard let row = try projectRow(named:name) else {
+            throw PlannerError.invalid("Проект не найден.")
+        }
+        let project = try decodedProject(row)
+        guard !project.isArchived else {
+            throw PlannerError.invalid("Проект в архиве доступен только для чтения. Сначала восстанови проект.")
+        }
+        return project
+    }
+    @discardableResult private func requireWritableProjectForTask(_ taskID:Int64) throws -> PlannerProject {
+        guard let name = try db.rows(
+            "SELECT project FROM tasks WHERE id=? LIMIT 1",[.int(taskID)]
+        ).first?["project"] as? String else {
+            throw PlannerError.invalid("Задача не найдена.")
+        }
+        return try requireWritableProject(named:name)
     }
     private func caseInsensitiveProjectMatches(_ name:String,
                                                excluding excludedID:Int64? = nil) throws -> [(id:Int64,name:String)] {
@@ -2671,8 +3228,12 @@ public final class PlannerStore: @unchecked Sendable {
         }
         return try decodedProject(row)
     }
-    public func projects() throws -> [PlannerProject] {
-        try locked { try db.rows(projectSelectSQL+" ORDER BY projects.name,projects.id").map(decodedProject) }
+    public func projects(includeArchived:Bool = true) throws -> [PlannerProject] {
+        try locked {
+            let filter = includeArchived ? "" : " WHERE archive.project_id IS NULL"
+            return try db.rows(projectSelectSQL+filter+" ORDER BY projects.name,projects.id")
+                .map(decodedProject)
+        }
     }
     public func project(named name:String) throws -> PlannerProject? {
         let name = try Validation.text(name,name:"Проект",limit:60,required:true)
@@ -2749,6 +3310,9 @@ public final class PlannerStore: @unchecked Sendable {
             throw PlannerError.invalid("Проект не найден.")
         }
         let oldProject = try decodedProject(row)
+        guard !oldProject.isArchived else {
+            throw PlannerError.invalid("Проект в архиве доступен только для чтения. Сначала восстанови проект.")
+        }
         guard oldProject.input != input else { return try projectPlanningUnlocked(projectID:id) }
         if oldName != input.name {
             guard !(try projectNameExists(input.name,excluding:id)) else {
@@ -2787,6 +3351,37 @@ public final class PlannerStore: @unchecked Sendable {
             try updateProjectUnlocked(id:id,input:input)
         } }
     }
+    /// Archives or restores a project without rewriting its editable state or
+    /// any project-owned data. The transition is idempotent and invalidates
+    /// only plans whose eligibility may have changed.
+    @discardableResult public func setProjectArchived(
+        id:Int64,isArchived:Bool
+    ) throws -> ProjectPlanning {
+        try validID(id)
+        return try locked { try db.transaction {
+            guard let row = try projectRow(id:id),let name = row["name"] as? String else {
+                throw PlannerError.invalid("Проект не найден.")
+            }
+            let current = try decodedProject(row)
+            guard current.isArchived != isArchived else {
+                return try projectPlanningUnlocked(projectID:id)
+            }
+            let taskIDs = Set(try db.rows(
+                "SELECT id FROM tasks WHERE project=? ORDER BY id",[.text(name)]
+            ).compactMap { $0["id"] as? Int64 })
+            let stamp = PlannerClock.now()
+            if isArchived {
+                try db.run("""
+                INSERT INTO project_archive_states(project_id,archived_at) VALUES(?,?)
+                """,[.int(id),.text(stamp)])
+            } else {
+                try db.run("DELETE FROM project_archive_states WHERE project_id=?",[.int(id)])
+            }
+            try db.run("UPDATE projects SET updated_at=? WHERE id=?",[.text(stamp),.int(id)])
+            try invalidateProjectPlans(projectNames:[name],taskIDs:taskIDs)
+            return try projectPlanningUnlocked(projectID:id)
+        } }
+    }
     public func allProjectMaterials() throws -> [ProjectMaterial] {
         try locked {
             try db.rows("SELECT * FROM project_materials ORDER BY project_id,position,id")
@@ -2808,7 +3403,7 @@ public final class PlannerStore: @unchecked Sendable {
         guard inputs.count <= 500 else { throw PlannerError.invalid("За один раз можно добавить не более 500 файлов.") }
         let inputs = try inputs.map { try $0.validated() }
         return try locked { try db.transaction {
-            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            try requireWritableProject(id:projectID)
             var nextPosition = (try db.rows(
                 "SELECT COALESCE(MAX(position),-1)+1 AS next_position FROM project_materials WHERE project_id=?",
                 [.int(projectID)]
@@ -2862,6 +3457,7 @@ public final class PlannerStore: @unchecked Sendable {
                   let projectID = before["project_id"] as? Int64 else {
                 throw PlannerError.invalid("Материал проекта не найден.")
             }
+            try requireWritableProject(id:projectID)
             let duplicate = try db.rows(
                 "SELECT id FROM project_materials WHERE project_id=? AND file_identity=? AND id<>? LIMIT 1",
                 [.int(projectID),.text(input.file_identity),.int(id)]
@@ -2888,7 +3484,7 @@ public final class PlannerStore: @unchecked Sendable {
             throw PlannerError.invalid("Список материалов содержит неверные или повторяющиеся идентификаторы.")
         }
         try locked { try db.transaction {
-            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            try requireWritableProject(id:projectID)
             let current = try db.rows(
                 "SELECT id FROM project_materials WHERE project_id=? ORDER BY position,id",[.int(projectID)]
             ).compactMap { $0["id"] as? Int64 }
@@ -2916,6 +3512,7 @@ public final class PlannerStore: @unchecked Sendable {
                   let position = row["position"] as? Int64 else {
                 throw PlannerError.invalid("Материал проекта не найден.")
             }
+            try requireWritableProject(id:projectID)
             // This deliberately removes only the relationship metadata. The
             // user-owned file referenced by the bookmark is never touched.
             try db.run("DELETE FROM project_materials WHERE id=?",[.int(id)])
@@ -3148,6 +3745,395 @@ public final class PlannerStore: @unchecked Sendable {
     public func allProjectPlanning() throws -> [ProjectPlanning] {
         try locked { try db.readTransaction { try allProjectPlanningUnlocked() } }
     }
+    private func portableProjectExportUnlocked(projectID:Int64) throws -> PortableProjectExport {
+        let planning = try projectPlanningUnlocked(projectID:projectID)
+        let storedMaterials = try db.rows(
+            "SELECT * FROM project_materials WHERE project_id=? ORDER BY position,id",
+            [.int(projectID)]
+        ).map(decodedProjectMaterial)
+
+        let orderedStages = planning.stages.sorted { ($0.position,$0.id) < ($1.position,$1.id) }
+        let stageRefByID = Dictionary(uniqueKeysWithValues:
+            orderedStages.enumerated().map { ($0.element.id,$0.offset + 1) }
+        )
+        let stages = orderedStages.enumerated().map { index,stage in
+            PortableProjectStage(
+                ref:index + 1,input:stage.input,position:index,
+                created_at:stage.created_at,updated_at:stage.updated_at
+            )
+        }
+
+        let orderedTasks = planning.tasks.sorted { $0.id < $1.id }
+        let taskRefByID = Dictionary(uniqueKeysWithValues:
+            orderedTasks.enumerated().map { ($0.element.id,$0.offset + 1) }
+        )
+        let planningByTask = Dictionary(uniqueKeysWithValues:
+            planning.task_planning.map { ($0.task_id,$0) }
+        )
+        let tasks = try orderedTasks.enumerated().map { index,task -> PortableProjectTask in
+            guard let status = PortableProjectTaskStatus(rawValue:task.status),
+                  let taskPlanning = planningByTask[task.id] else {
+                throw PlannerError.storage("Не удалось подготовить задачу к экспорту проекта.")
+            }
+            let parentRef = try task.parent_task_id.map { parentID -> Int in
+                guard let ref = taskRefByID[parentID] else {
+                    throw PlannerError.storage("Не удалось подготовить иерархию задач к экспорту проекта.")
+                }
+                return ref
+            }
+            let stageRef = try taskPlanning.stage_id.map { stageID -> Int in
+                guard let ref = stageRefByID[stageID] else {
+                    throw PlannerError.storage("Не удалось подготовить этап задачи к экспорту проекта.")
+                }
+                return ref
+            }
+            return PortableProjectTask(
+                ref:index + 1,parent_ref:parentRef,
+                subtask_position:task.subtask_position.map(Int.init),input:task.input,
+                status:status,
+                planning:PortableTaskPlanning(
+                    stage_ref:stageRef,start_date:taskPlanning.start_date,
+                    manual_block_reason:taskPlanning.manual_block_reason,
+                    details:taskPlanning.detailsInput,
+                    created_at:taskPlanning.created_at,updated_at:taskPlanning.updated_at
+                ),
+                created_at:task.created_at,updated_at:task.updated_at,
+                completed_at:task.completed_at
+            )
+        }
+
+        let dependencies = try planning.dependencies.map { dependency -> PortableProjectDependency in
+            guard let taskRef = taskRefByID[dependency.task_id],
+                  let predecessorRef = taskRefByID[dependency.predecessor_task_id] else {
+                throw PlannerError.storage("Не удалось подготовить зависимости к экспорту проекта.")
+            }
+            return PortableProjectDependency(
+                task_ref:taskRef,predecessor_ref:predecessorRef,
+                created_at:dependency.created_at
+            )
+        }.sorted { ($0.task_ref,$0.predecessor_ref) < ($1.task_ref,$1.predecessor_ref) }
+
+        let orderedNotes = planning.notes.sorted { ($0.position,$0.id) < ($1.position,$1.id) }
+        let notes = try orderedNotes.enumerated().map { index,note -> PortableProjectNote in
+            let stageRef = try note.stage_id.map { stageID -> Int in
+                guard let ref = stageRefByID[stageID] else {
+                    throw PlannerError.storage("Не удалось подготовить этап заметки к экспорту проекта.")
+                }
+                return ref
+            }
+            var input = note.input
+            input.stage_id = nil
+            var restoreStatus:ProjectNoteStatus?
+            var archivedAt:String?
+            if note.status == .archived {
+                guard let archive = try db.rows("""
+                SELECT previous_status,archived_at
+                FROM project_note_archive_states WHERE note_id=? LIMIT 1
+                """,[.int(note.id)]).first,
+                      let rawStatus = archive["previous_status"] as? String,
+                      let previous = ProjectNoteStatus(rawValue:rawStatus),
+                      previous != .archived,
+                      let archived = archive["archived_at"] as? String else {
+                    throw PlannerError.storage("Повреждена история архивной заметки проекта.")
+                }
+                restoreStatus = previous
+                archivedAt = archived
+            }
+            return PortableProjectNote(
+                ref:index + 1,stage_ref:stageRef,input:input,
+                archive_previous_status:restoreStatus,archived_at:archivedAt,position:index,
+                created_at:note.created_at,updated_at:note.updated_at
+            )
+        }
+
+        let materials = storedMaterials.enumerated().map { index,material in
+            PortableProjectMaterial(
+                ref:index + 1,display_name:material.display_name,
+                content_type:material.content_type,byte_size:material.byte_size,
+                position:index,created_at:material.created_at,updated_at:material.updated_at
+            )
+        }
+        let record = try PortableProjectRecord(
+            project:PortableProject(
+                input:planning.project.input,created_at:planning.project.created_at,
+                updated_at:planning.project.updated_at
+            ),
+            stages:stages,tasks:tasks,dependencies:dependencies,
+            notes:notes,materials:materials
+        ).validated()
+        return PortableProjectExport(record:record,sourceMaterials:storedMaterials)
+    }
+    /// Builds a project-scoped snapshot under one SQLite read transaction.
+    /// Material bytes and security-scoped bookmark data remain App concerns.
+    public func portableProjectRecord(projectID:Int64) throws -> PortableProjectRecord {
+        try validID(projectID)
+        return try locked {
+            try db.readTransaction { try portableProjectExportUnlocked(projectID:projectID).record }
+        }
+    }
+    /// Returns the safe manifest record and its local material handles from
+    /// the same SQLite snapshot, preventing a metadata/bookmark race.
+    public func portableProjectExport(projectID:Int64) throws -> PortableProjectExport {
+        try validID(projectID)
+        return try locked {
+            try db.readTransaction { try portableProjectExportUnlocked(projectID:projectID) }
+        }
+    }
+    /// Creates an independent, editable project from a consistent snapshot of
+    /// the source. Relationships are remapped to fresh identifiers while file
+    /// bookmarks continue to reference the same user-owned material files.
+    /// The source project (including an archived source) is never modified.
+    @discardableResult public func duplicateProject(
+        projectID:Int64,proposedName:String? = nil
+    ) throws -> PortableProjectImportResult {
+        let export = try portableProjectExport(projectID:projectID)
+        guard export.record.materials.count == export.sourceMaterials.count else {
+            throw PlannerError.storage("Не удалось сопоставить материалы копируемого проекта.")
+        }
+        let materialInputs = Dictionary(uniqueKeysWithValues:
+            zip(export.record.materials,export.sourceMaterials).map { metadata,material in
+                (metadata.ref,material.input)
+            }
+        )
+        let requestedName = proposedName ?? defaultProjectCopyName(export.record.project.input.name)
+        var record = export.record
+        let stamp = PlannerClock.now()
+        record.project.created_at = stamp
+        record.project.updated_at = stamp
+        return try importPortableProject(
+            record,materialInputs:materialInputs,proposedName:requestedName
+        )
+    }
+    private func defaultProjectCopyName(_ original:String) -> String {
+        let suffix = " — копия"
+        var stem = original
+        while stem.unicodeScalars.count + suffix.unicodeScalars.count > 60,!stem.isEmpty {
+            stem.removeLast()
+        }
+        return stem + suffix
+    }
+    private func uniquePortableProjectName(_ proposed:String) throws -> String {
+        let base = try Validation.text(proposed,name:"Проект",limit:60,required:true)
+        if try !projectNameExists(base) { return base }
+        for number in 2...100_000 {
+            let suffix = " (\(number))"
+            var stem = base
+            while stem.unicodeScalars.count + suffix.unicodeScalars.count > 60,!stem.isEmpty {
+                stem.removeLast()
+            }
+            let candidate = stem + suffix
+            if try !projectNameExists(candidate) { return candidate }
+        }
+        throw PlannerError.invalid("Не удалось подобрать свободное название импортируемого проекта.")
+    }
+    /// Imports a validated portable record as an entirely new project. All
+    /// local references receive fresh SQLite identifiers within one write
+    /// transaction; global messages, plans and events are never imported.
+    @discardableResult public func importPortableProject(
+        _ proposedRecord:PortableProjectRecord,
+        materialInputs proposedMaterialInputs:[Int:ProjectMaterialInput],
+        proposedName:String? = nil
+    ) throws -> PortableProjectImportResult {
+        let record = try proposedRecord.validated()
+        guard Set(proposedMaterialInputs.keys) == Set(record.materials.map(\.ref)) else {
+            throw PlannerError.invalid("Количество подготовленных файлов не совпадает с архивом проекта.")
+        }
+        let materialInputs = try record.materials.map { metadata -> ProjectMaterialInput in
+            guard let input = proposedMaterialInputs[metadata.ref] else {
+                throw PlannerError.invalid("Для материала проекта не подготовлен локальный файл.")
+            }
+            return try input.validated()
+        }
+        var materialIdentities:Set<String> = []
+        for (metadata,input) in zip(record.materials,materialInputs) {
+            guard metadata.display_name == input.display_name,
+                  metadata.content_type == input.content_type,
+                  metadata.byte_size == input.byte_size else {
+                throw PlannerError.invalid("Подготовленный файл не совпадает с описанием архива проекта.")
+            }
+            guard materialIdentities.insert(input.file_identity).inserted else {
+                throw PlannerError.invalid("Архив проекта содержит повторяющиеся файлы.")
+            }
+        }
+        let requestedName = try proposedName.map {
+            try Validation.text($0,name:"Проект",limit:60,required:true)
+        } ?? record.project.input.name
+
+        return try locked { try db.transaction {
+            let importedName = try uniquePortableProjectName(requestedName)
+            var projectInput = record.project.input
+            projectInput.name = importedName
+            projectInput = try projectInput.validated()
+            try db.run("INSERT INTO projects(name,created_at,updated_at) VALUES(?,?,?)",[
+                .text(importedName),.text(record.project.created_at),.text(record.project.updated_at)
+            ])
+            let projectID = db.lastID
+            try writeProjectDetails(
+                projectID:projectID,input:projectInput,stamp:record.project.updated_at
+            )
+            try recoveryCheckpointForTesting?("portableImport.afterProject")
+
+            var stageIDByRef:[Int:Int64] = [:]
+            for stage in record.stages {
+                try db.run("""
+                INSERT INTO project_stages(project_id,name,position,created_at,updated_at)
+                VALUES(?,?,?,?,?)
+                """,[
+                    .int(projectID),.text(stage.input.name),.int(Int64(stage.position)),
+                    .text(stage.created_at),.text(stage.updated_at)
+                ])
+                let stageID = db.lastID
+                stageIDByRef[stage.ref] = stageID
+                try writeProjectStageDetails(
+                    stageID:stageID,input:stage.input,stamp:stage.updated_at
+                )
+                try writeProjectStageControls(
+                    stageID:stageID,input:stage.input,stamp:stage.updated_at
+                )
+            }
+
+            var taskIDByRef:[Int:Int64] = [:]
+            for task in record.tasks {
+                var taskInput = task.input
+                taskInput.project = importedName
+                taskInput = try taskInput.validated()
+                try db.run("""
+                INSERT INTO tasks(
+                  title,project,result,minutes,priority,due_date,status,
+                  created_at,updated_at,completed_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                """,[
+                    .text(taskInput.title),.text(importedName),.text(taskInput.result),
+                    .int(Int64(taskInput.minutes)),.int(Int64(taskInput.priority)),
+                    .text(taskInput.due_date),.text(task.status.rawValue),
+                    .text(task.created_at),.text(task.updated_at),
+                    task.completed_at.map(SQLValue.text) ?? .null
+                ])
+                taskIDByRef[task.ref] = db.lastID
+            }
+            for task in record.tasks where task.parent_ref != nil {
+                guard let taskID = taskIDByRef[task.ref],let parentRef = task.parent_ref,
+                      let parentID = taskIDByRef[parentRef],let position = task.subtask_position else {
+                    throw PlannerError.storage("Не удалось восстановить иерархию задач проекта.")
+                }
+                try db.run("""
+                INSERT INTO task_hierarchy(child_task_id,parent_task_id,position) VALUES(?,?,?)
+                """,[.int(taskID),.int(parentID),.int(Int64(position))])
+            }
+            for task in record.tasks {
+                guard let taskID = taskIDByRef[task.ref] else {
+                    throw PlannerError.storage("Не удалось восстановить задачу проекта.")
+                }
+                let taskPlanning = task.planning
+                let stageID = try taskPlanning.stage_ref.map { ref -> Int64 in
+                    guard let id = stageIDByRef[ref] else {
+                        throw PlannerError.storage("Не удалось восстановить этап задачи проекта.")
+                    }
+                    return id
+                }
+                let created = taskPlanning.created_at.isEmpty
+                    ? task.created_at : taskPlanning.created_at
+                let updated = taskPlanning.updated_at.isEmpty
+                    ? task.updated_at : taskPlanning.updated_at
+                if stageID != nil || !taskPlanning.start_date.isEmpty ||
+                   !taskPlanning.manual_block_reason.isEmpty {
+                    try db.run("""
+                    INSERT INTO task_planning(
+                      task_id,stage_id,start_date,manual_block_reason,created_at,updated_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """,[
+                        .int(taskID),stageID.map(SQLValue.int) ?? .null,
+                        .text(taskPlanning.start_date),.text(taskPlanning.manual_block_reason),
+                        .text(created),.text(updated)
+                    ])
+                }
+                let details = taskPlanning.details
+                let hasDetails = details.kind != .task || details.state != .automatic ||
+                    !details.assignee.isEmpty || details.story_points != 0 ||
+                    !details.labels.isEmpty || !details.description.isEmpty ||
+                    details.schedule_mode != .automatic
+                if hasDetails {
+                    try db.run("""
+                    INSERT INTO task_planning_details(
+                      task_id,kind,state,assignee,story_points,labels_json,description,
+                      schedule_mode,created_at,updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                    """,[
+                        .int(taskID),.text(details.kind.rawValue),.text(details.state.rawValue),
+                        .text(details.assignee),.int(Int64(details.story_points)),
+                        .text(try json(details.labels)),.text(details.description),
+                        .text(details.schedule_mode.rawValue),.text(created),.text(updated)
+                    ])
+                }
+            }
+            for dependency in record.dependencies {
+                guard let taskID = taskIDByRef[dependency.task_ref],
+                      let predecessorID = taskIDByRef[dependency.predecessor_ref] else {
+                    throw PlannerError.storage("Не удалось восстановить зависимости задач проекта.")
+                }
+                try db.run("""
+                INSERT INTO task_dependencies(task_id,predecessor_task_id,created_at)
+                VALUES(?,?,?)
+                """,[.int(taskID),.int(predecessorID),.text(dependency.created_at)])
+            }
+
+            for note in record.notes {
+                var input = note.input
+                input.stage_id = try note.stage_ref.map { ref -> Int64 in
+                    guard let id = stageIDByRef[ref] else {
+                        throw PlannerError.storage("Не удалось восстановить этап заметки проекта.")
+                    }
+                    return id
+                }
+                input = try input.validated()
+                try db.run("""
+                INSERT INTO project_notes(
+                  project_id,stage_id,title,body,kind,is_pinned,position,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?)
+                """,[
+                    .int(projectID),input.stage_id.map(SQLValue.int) ?? .null,
+                    .text(input.title),.text(input.body),.text(input.kind.rawValue),
+                    .int(input.is_pinned ? 1 : 0),.int(Int64(note.position)),
+                    .text(note.created_at),.text(note.updated_at)
+                ])
+                let noteID = db.lastID
+                try replaceProjectNoteDetails(noteID:noteID,input:input,stamp:note.updated_at)
+                if input.status == .archived {
+                    let restoreStatus = note.archive_previous_status ??
+                        (input.body.isEmpty ? .draft : .active)
+                    let archivedAt = note.archived_at ?? note.updated_at
+                    try db.run("""
+                    INSERT INTO project_note_archive_states(note_id,previous_status,archived_at)
+                    VALUES(?,?,?)
+                    """,[.int(noteID),.text(restoreStatus.rawValue),.text(archivedAt)])
+                }
+            }
+
+            for (metadata,input) in zip(record.materials,materialInputs) {
+                try db.run("""
+                INSERT INTO project_materials(
+                  project_id,display_name,content_type,byte_size,bookmark_data,last_known_path,
+                  file_identity,position,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                """,[
+                    .int(projectID),.text(metadata.display_name),.text(metadata.content_type),
+                    .int(metadata.byte_size),.blob(input.bookmark_data),
+                    .text(input.last_known_path),.text(input.file_identity),
+                    .int(Int64(metadata.position)),.text(metadata.created_at),
+                    .text(metadata.updated_at)
+                ])
+            }
+            try recoveryCheckpointForTesting?("portableImport.beforeCommit")
+            let planning = try projectPlanningUnlocked(projectID:projectID)
+            let importedMaterials = try db.rows(
+                "SELECT * FROM project_materials WHERE project_id=? ORDER BY position,id",
+                [.int(projectID)]
+            ).map(decodedProjectMaterial)
+            return PortableProjectImportResult(
+                planning:planning,materials:importedMaterials
+            )
+        } }
+    }
     private func replaceProjectStages(projectID:Int64,orderedIDs:[Int64],stamp:String) throws {
         guard !orderedIDs.isEmpty else { return }
         let offset = Int64(orderedIDs.count) + 1
@@ -3200,7 +4186,7 @@ public final class PlannerStore: @unchecked Sendable {
         try validID(projectID)
         let input = try proposedInput.validated()
         return try locked { try db.transaction {
-            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            try requireWritableProject(id:projectID)
             guard try !stageNameExists(projectID:projectID,name:input.name) else {
                 throw PlannerError.invalid("Этап с таким названием уже существует.")
             }
@@ -3245,6 +4231,7 @@ public final class PlannerStore: @unchecked Sendable {
                   let original = try projectStagesUnlocked(projectID:projectID).first(where:{ $0.id == id }) else {
                 throw PlannerError.invalid("Этап проекта не найден.")
             }
+            try requireWritableProject(id:projectID)
             guard try !stageNameExists(projectID:projectID,name:input.name,excluding:id) else {
                 throw PlannerError.invalid("Этап с таким названием уже существует.")
             }
@@ -3287,6 +4274,7 @@ public final class PlannerStore: @unchecked Sendable {
                   let original = try projectStagesUnlocked(projectID:projectID).first(where:{ $0.id == id }) else {
                 throw PlannerError.invalid("Этап проекта не найден.")
             }
+            try requireWritableProject(id:projectID)
             guard try !stageNameExists(projectID:projectID,name:name,excluding:id) else {
                 throw PlannerError.invalid("Этап с таким названием уже существует.")
             }
@@ -3308,6 +4296,7 @@ public final class PlannerStore: @unchecked Sendable {
                   let projectID = row["project_id"] as? Int64 else {
                 throw PlannerError.invalid("Этап проекта не найден.")
             }
+            try requireWritableProject(id:projectID)
             let affectedTaskIDs = try db.rows(
                 "SELECT task_id FROM task_planning WHERE stage_id=? ORDER BY task_id",[.int(id)]
             ).compactMap { $0["task_id"] as? Int64 }
@@ -3336,7 +4325,7 @@ public final class PlannerStore: @unchecked Sendable {
             throw PlannerError.invalid("Список этапов содержит неверные или повторяющиеся идентификаторы.")
         }
         try locked { try db.transaction {
-            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            try requireWritableProject(id:projectID)
             let current = try projectStagesUnlocked(projectID:projectID).map(\.id)
             guard current.count == orderedIDs.count,Set(current) == Set(orderedIDs) else {
                 throw PlannerError.invalid("Для изменения порядка передай все этапы проекта ровно по одному разу.")
@@ -3430,7 +4419,7 @@ public final class PlannerStore: @unchecked Sendable {
         try validID(projectID)
         let input = try proposedInput.validated()
         return try locked { try db.transaction {
-            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            try requireWritableProject(id:projectID)
             try validatedNoteStage(input.stage_id,projectID:projectID)
             var ordered = try projectNotesUnlocked(projectID:projectID).map(\.id)
             let position = requestedPosition ?? ordered.count
@@ -3474,6 +4463,7 @@ public final class PlannerStore: @unchecked Sendable {
                   let original = try projectNotesUnlocked(projectID:projectID).first(where:{ $0.id == id }) else {
                 throw PlannerError.invalid("Заметка проекта не найдена.")
             }
+            try requireWritableProject(id:projectID)
             try validatedNoteStage(input.stage_id,projectID:projectID)
             var ordered = try projectNotesUnlocked(projectID:projectID).map(\.id)
             let position = requestedPosition ?? Int(oldPosition)
@@ -3512,6 +4502,7 @@ public final class PlannerStore: @unchecked Sendable {
                   let original = try projectNotesUnlocked(projectID:projectID).first(where:{ $0.id == id }) else {
                 throw PlannerError.invalid("Заметка проекта не найдена.")
             }
+            try requireWritableProject(id:projectID)
             guard original.is_pinned != isPinned else { return original }
             let stamp = PlannerClock.now()
             try db.run("UPDATE project_notes SET is_pinned=?,updated_at=? WHERE id=?",
@@ -3533,6 +4524,7 @@ public final class PlannerStore: @unchecked Sendable {
                     .first(where:{ $0.id == id }) else {
                 throw PlannerError.invalid("Заметка проекта не найдена.")
             }
+            try requireWritableProject(id:projectID)
             guard (original.status == .archived) != isArchived else { return original }
             var input = original.input
             input.status = isArchived ? .archived : try projectNoteRestoreStatus(noteID:id)
@@ -3557,7 +4549,7 @@ public final class PlannerStore: @unchecked Sendable {
             throw PlannerError.invalid("Список заметок содержит неверные или повторяющиеся идентификаторы.")
         }
         try locked { try db.transaction {
-            guard try projectRow(id:projectID) != nil else { throw PlannerError.invalid("Проект не найден.") }
+            try requireWritableProject(id:projectID)
             let current = try projectNotesUnlocked(projectID:projectID).map(\.id)
             guard current.count == orderedIDs.count,Set(current) == Set(orderedIDs) else {
                 throw PlannerError.invalid("Для изменения порядка передай все заметки проекта ровно по одному разу.")
@@ -3577,6 +4569,7 @@ public final class PlannerStore: @unchecked Sendable {
                   let position = row["position"] as? Int64 else {
                 throw PlannerError.invalid("Заметка проекта не найдена.")
             }
+            try requireWritableProject(id:projectID)
             let stamp = PlannerClock.now()
             try db.run("DELETE FROM project_notes WHERE id=?",[.int(id)])
             let following = try db.rows("""
@@ -3605,6 +4598,7 @@ public final class PlannerStore: @unchecked Sendable {
             startDate:startDate,dueDate:dueDate,manualBlockReason:manualBlockReason
         )
         let current = try taskPlanningUnlocked(taskID:taskID)
+        try requireWritableProject(id:current.project_id)
         if let stageID {
             guard stageID > 0,
                   let stage = try db.rows("""
@@ -3681,6 +4675,7 @@ public final class PlannerStore: @unchecked Sendable {
             .first?["project"] as? String else {
             throw PlannerError.invalid("Задача не найдена.")
         }
+        try requireWritableProject(named:taskProject)
         for predecessorID in predecessorIDs {
             guard let predecessorProject = try db.rows("SELECT project FROM tasks WHERE id=?",[.int(predecessorID)])
                 .first?["project"] as? String else {
@@ -3725,6 +4720,7 @@ public final class PlannerStore: @unchecked Sendable {
     private func writeTaskPlanningDetailsUnlocked(
         taskID:Int64,input proposedInput:TaskPlanningDetailsInput
     ) throws {
+        try requireWritableProjectForTask(taskID)
         let input = try proposedInput.validated()
         let current = try taskPlanningUnlocked(taskID:taskID).detailsInput
         guard current != input else { return }
@@ -3758,6 +4754,7 @@ public final class PlannerStore: @unchecked Sendable {
     private func writeTaskExecutionSettingsUnlocked(
         taskID:Int64,remainingMinutes:Int?,priority:Int?
     ) throws {
+        try requireWritableProjectForTask(taskID)
         guard let row = try db.rows(
             "SELECT minutes,priority FROM tasks WHERE id=? LIMIT 1",[.int(taskID)]
         ).first,let currentMinutes = row["minutes"] as? Int64,
@@ -3898,7 +4895,22 @@ public final class PlannerStore: @unchecked Sendable {
             )
         } }
     }
-    private func clearProjectSpecificPlanningUnlocked(taskIDs:[Int64],stamp:String) throws {
+    private func dependentTaskIDsUnlocked(predecessorIDs:Set<Int64>) throws -> Set<Int64> {
+        var result:Set<Int64> = []
+        for predecessorID in predecessorIDs.sorted() {
+            let dependentIDs = try db.rows("""
+            SELECT task_id FROM task_dependencies
+            WHERE predecessor_task_id=?
+            ORDER BY task_id
+            """,[.int(predecessorID)]).compactMap { $0["task_id"] as? Int64 }
+            result.formUnion(dependentIDs)
+        }
+        return result
+    }
+    @discardableResult private func clearProjectSpecificPlanningUnlocked(
+        taskIDs:[Int64],stamp:String
+    ) throws -> Set<Int64> {
+        let dependentIDs = try dependentTaskIDsUnlocked(predecessorIDs:Set(taskIDs))
         for taskID in taskIDs {
             try db.run("""
             UPDATE task_planning SET stage_id=NULL,updated_at=? WHERE task_id=?
@@ -3911,6 +4923,7 @@ public final class PlannerStore: @unchecked Sendable {
             DELETE FROM task_dependencies WHERE task_id=? OR predecessor_task_id=?
             """,[.int(taskID),.int(taskID)])
         }
+        return dependentIDs
     }
     private func taskRows() throws -> [[String:Any]] {
         try db.rows("""
@@ -4023,7 +5036,11 @@ public final class PlannerStore: @unchecked Sendable {
             }
             let stamp = PlannerClock.now()
             var task = proposedTask
-            task.project = try ensureProject(named:task.project,stamp:stamp).name
+            let project = try ensureProject(named:task.project,stamp:stamp)
+            guard !project.isArchived else {
+                throw PlannerError.invalid("Проект в архиве доступен только для чтения. Сначала восстанови проект.")
+            }
+            task.project = project.name
             try db.run("INSERT INTO tasks(title,project,result,minutes,priority,due_date,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
                        [.text(task.title),.text(task.project),.text(task.result),.int(Int64(task.minutes)),.int(Int64(task.priority)),
                         .text(task.due_date),.text(stamp),.text(stamp)])
@@ -4074,6 +5091,9 @@ public final class PlannerStore: @unchecked Sendable {
             [.text(stamp),.int(parentID)]
         )
         try event(parentID,kind:"status",details:try json(["from":"done","to":"todo","reason":"todo_subtask"]))
+        try invalidatePlansAffectedByStatusTransition(
+            taskID:parentID,from:"done",to:"todo",descendantIDs:[]
+        )
     }
     private func hierarchyEvent(_ taskID:Int64,from oldParent:Int64?,to newParent:Int64?,position:Int?) throws {
         let details:[String:Any] = [
@@ -4100,6 +5120,7 @@ public final class PlannerStore: @unchecked Sendable {
             guard parentStatus != "archived" else {
                 throw PlannerError.invalid("Нельзя добавить подзадачу в архивную задачу.")
             }
+            try requireWritableProject(named:project)
             var candidate = input
             candidate.project = project
             let task = try candidate.validated()
@@ -4134,6 +5155,7 @@ public final class PlannerStore: @unchecked Sendable {
                   let taskStatus = taskRow["status"] as? String else {
                 throw PlannerError.invalid("Задача не найдена.")
             }
+            try requireWritableProject(named:oldProject)
             guard try directChildIDs(of:id).isEmpty else {
                 throw PlannerError.invalid("Задачу с подзадачами нельзя сделать подзадачей другой задачи.")
             }
@@ -4151,6 +5173,7 @@ public final class PlannerStore: @unchecked Sendable {
                 guard status != "archived" else {
                     throw PlannerError.invalid("Нельзя переместить подзадачу в архивную задачу.")
                 }
+                try requireWritableProject(named:project)
                 let dependency = try db.rows("""
                 SELECT 1 AS found FROM task_dependencies
                 WHERE (task_id=? AND predecessor_task_id=?)
@@ -4187,9 +5210,12 @@ public final class PlannerStore: @unchecked Sendable {
                 finalPosition = position
             }
             let stamp = PlannerClock.now()
+            var dependencyAffectedTaskIDs:Set<Int64> = []
             if newProject != oldProject {
                 try db.run("UPDATE tasks SET project=?,updated_at=? WHERE id=?",[.text(newProject),.text(stamp),.int(id)])
-                try clearProjectSpecificPlanningUnlocked(taskIDs:[id],stamp:stamp)
+                dependencyAffectedTaskIDs = try clearProjectSpecificPlanningUnlocked(
+                    taskIDs:[id],stamp:stamp
+                )
             } else {
                 try db.run("UPDATE tasks SET updated_at=? WHERE id=?",[.text(stamp),.int(id)])
             }
@@ -4198,7 +5224,19 @@ public final class PlannerStore: @unchecked Sendable {
             }
             try hierarchyEvent(id,from:oldParentID,to:newParentID,position:finalPosition)
             if taskStatus == "todo", let newParentID { try reopenDoneParentIfNeeded(newParentID) }
-            try invalidatePlans(Set([id] + [oldParentID,newParentID].compactMap { $0 }))
+            let hierarchyTaskIDs = Set([id] + [oldParentID,newParentID].compactMap { $0 })
+            if newProject != oldProject {
+                try invalidateProjectPlans(
+                    projectNames:[oldProject,newProject],
+                    taskIDs:hierarchyTaskIDs.union(dependencyAffectedTaskIDs)
+                )
+            } else {
+                // A hierarchy change can make an omitted former parent a
+                // schedulable leaf, or turn an omitted new parent into a
+                // container. Payload-only invalidation cannot observe either
+                // transition, so rebuild this project's filtered/global plans.
+                try invalidateEligibilityPlans(hierarchyTaskIDs)
+            }
         } }
     }
     /// Reorders all non-archived children. Archived children remain anchored in
@@ -4212,6 +5250,7 @@ public final class PlannerStore: @unchecked Sendable {
             guard !(try db.rows("SELECT 1 AS found FROM tasks WHERE id=?",[.int(parentID)]).isEmpty) else {
                 throw PlannerError.invalid("Родительская задача не найдена.")
             }
+            try requireWritableProjectForTask(parentID)
             let current = try directChildIDs(of:parentID)
             let activeIDs = try db.rows("""
             SELECT h.child_task_id FROM task_hierarchy h
@@ -4241,10 +5280,12 @@ public final class PlannerStore: @unchecked Sendable {
             guard let before = try db.rows("SELECT * FROM tasks WHERE id=?",[.int(id)]).first else {
                 throw PlannerError.invalid("Задача не найдена.")
             }
+            try requireWritableProjectForTask(id)
             guard try directChildIDs(of:id).isEmpty else {
                 throw PlannerError.invalid("Сначала удали или вынеси подзадачи из этой задачи.")
             }
             let oldParentID = try parentID(of:id)
+            let dependencyAffectedTaskIDs = try dependentTaskIDsUnlocked(predecessorIDs:[id])
             try db.run("DELETE FROM tasks WHERE id=?",[.int(id)])
             if let oldParentID {
                 let remaining = try directChildIDs(of:oldParentID)
@@ -4254,7 +5295,11 @@ public final class PlannerStore: @unchecked Sendable {
             try db.run("UPDATE drafts SET status='discarded',task_id=NULL WHERE task_id=?",[.int(id)])
             let data = try JSONSerialization.data(withJSONObject:before,options:[.sortedKeys])
             try event(id,kind:"deleted",details:String(decoding:data,as:UTF8.self))
-            try invalidatePlans(Set([id] + [oldParentID].compactMap { $0 }))
+            try invalidatePlans([id])
+            let eligibilityChangedTaskIDs = dependencyAffectedTaskIDs.union(
+                [oldParentID].compactMap { $0 }
+            )
+            try invalidateEligibilityPlans(eligibilityChangedTaskIDs)
         } }
     }
     private func event(_ id:Int64,kind:String,details:String) throws {
@@ -4300,6 +5345,25 @@ public final class PlannerStore: @unchecked Sendable {
         try invalidatePlans(taskIDs,includingProjectPlans:true)
     }
     private func invalidatePlans(_ taskID:Int64) throws { try invalidatePlans([taskID]) }
+    private func invalidatePlansAffectedByStatusTransition(
+        taskID:Int64,from oldStatus:String,to newStatus:String,descendantIDs:[Int64]
+    ) throws {
+        var eligibilityChangedTaskIDs:Set<Int64> = []
+        if (oldStatus == "archived") != (newStatus == "archived") {
+            eligibilityChangedTaskIDs.formUnion(descendantIDs)
+            eligibilityChangedTaskIDs.insert(taskID)
+        }
+        if (oldStatus == "done") != (newStatus == "done") {
+            eligibilityChangedTaskIDs.formUnion(
+                try dependentTaskIDsUnlocked(predecessorIDs:[taskID])
+            )
+        }
+        guard !eligibilityChangedTaskIDs.isEmpty else { return }
+        // A dependent which was omitted from a cached plan cannot be found by
+        // scanning the plan payload. Invalidate the affected project filters
+        // (and global plans) whenever a predecessor crosses the done boundary.
+        try invalidateEligibilityPlans(eligibilityChangedTaskIDs)
+    }
     private func updateTaskUnlocked(id:Int64,task proposedTask:TaskInput,allowsArchived:Bool) throws {
         let lookup = allowsArchived
             ? "SELECT * FROM tasks WHERE id=?"
@@ -4310,10 +5374,15 @@ public final class PlannerStore: @unchecked Sendable {
         guard let previousProject = before["project"] as? String else {
             throw PlannerError.storage("Повреждён проект задачи.")
         }
+        try requireWritableProject(named:previousProject)
         let children = try directChildIDs(of:id)
         let stamp = PlannerClock.now()
         var task = proposedTask
-        task.project = try ensureProject(named:task.project,stamp:stamp).name
+        let destinationProject = try ensureProject(named:task.project,stamp:stamp)
+        guard !destinationProject.isArchived else {
+            throw PlannerError.invalid("Проект в архиве доступен только для чтения. Сначала восстанови проект.")
+        }
+        task.project = destinationProject.name
         if task.project != previousProject, try parentID(of:id) != nil {
             throw PlannerError.invalid("Проект вложенной задачи определяется её родительской задачей.")
         }
@@ -4332,9 +5401,17 @@ public final class PlannerStore: @unchecked Sendable {
                 try db.run("UPDATE tasks SET project=?,updated_at=? WHERE id=?",[.text(task.project),.text(stamp),.int(childID)])
                 try event(childID,kind:"project_inherited",details:try json(["from":previousProject,"to":task.project]))
             }
-            try clearProjectSpecificPlanningUnlocked(taskIDs:[id] + children,stamp:stamp)
+            let movedTaskIDs = Set(children + [id])
+            let dependencyAffectedTaskIDs = try clearProjectSpecificPlanningUnlocked(
+                taskIDs:movedTaskIDs.sorted(),stamp:stamp
+            )
+            try invalidateProjectPlans(
+                projectNames:[previousProject,task.project],
+                taskIDs:movedTaskIDs.union(dependencyAffectedTaskIDs)
+            )
+        } else {
+            try invalidatePlans(Set(children + [id]))
         }
-        try invalidatePlans(Set(children + [id]))
         let after = try JSONSerialization.jsonObject(with:encoder.encode(task))
         let details = try JSONSerialization.data(withJSONObject:["before":before,"after":after])
         try event(id,kind:"edited",details:String(decoding:details,as:UTF8.self))
@@ -4346,6 +5423,7 @@ public final class PlannerStore: @unchecked Sendable {
         guard let old = try db.rows("SELECT status FROM tasks WHERE id=?",[.int(id)]).first?["status"] as? String else {
             throw PlannerError.invalid("Задача не найдена.")
         }
+        try requireWritableProjectForTask(id)
         if old == status { return }
         let children = try directChildIDs(of:id)
         if status == "done",!children.isEmpty {
@@ -4361,8 +5439,10 @@ public final class PlannerStore: @unchecked Sendable {
         let stamp = PlannerClock.now()
         try db.run("UPDATE tasks SET status=?,updated_at=?,completed_at=? WHERE id=?",
                    [.text(status),.text(stamp),status == "done" ? .text(stamp) : .null,.int(id)])
-        if status == "archived" { try invalidatePlans(Set(children + [id])) }
         try event(id,kind:"status",details:try json(["from":old,"to":status]))
+        try invalidatePlansAffectedByStatusTransition(
+            taskID:id,from:old,to:status,descendantIDs:children
+        )
         if let parentID = try parentID(of:id) {
             try db.run("UPDATE tasks SET updated_at=? WHERE id=?",[.text(stamp),.int(parentID)])
             if status == "todo" { try reopenDoneParentIfNeeded(parentID) }
@@ -4381,7 +5461,7 @@ public final class PlannerStore: @unchecked Sendable {
         let activatesTask:Bool
         switch change {
         case .archived:activatesTask = false
-        case .inProgress,.testing,.blocked,.completed:activatesTask = true
+        case .inProgress,.testing,.blocked,.completed,.restored:activatesTask = true
         }
         if activatesTask,let parentID = try parentID(of:id),
            let parentStatus = try db.rows("SELECT status FROM tasks WHERE id=?",[.int(parentID)]).first?["status"] as? String,
@@ -4428,7 +5508,23 @@ public final class PlannerStore: @unchecked Sendable {
             try updatePlanning(reason:"",workflowState:nil)
         case .archived:
             try setTaskStatusUnlocked(id:id,status:"archived")
+        case .restored:
+            guard let status = try db.rows(
+                "SELECT status FROM tasks WHERE id=? LIMIT 1",[.int(id)]
+            ).first?["status"] as? String,status == "archived" else {
+                throw PlannerError.invalid("Задача не находится в архиве.")
+            }
+            try setTaskStatusUnlocked(id:id,status:"todo")
         }
+    }
+    /// Changes only the concise task state. Unlike `updateTask`, this operation
+    /// never writes a caller-captured TaskInput and therefore cannot roll back a
+    /// newer title, estimate, priority or deadline queued immediately before it.
+    public func changeTaskState(id:Int64,change:TaskStateChange) throws {
+        try validID(id)
+        try locked { try db.transaction {
+            try applyTaskStateChangeUnlocked(id:id,change:change)
+        } }
     }
     public func updateTask(id:Int64,input:TaskInput,stateChange:TaskStateChange? = nil) throws {
         try validID(id); let task = try input.validated()
@@ -4480,7 +5576,8 @@ public final class PlannerStore: @unchecked Sendable {
         guard let projectRow = try projectRow(named:task.project) else {
             throw PlannerError.storage("Для задачи не найден проект.")
         }
-        guard try decodedProject(projectRow).state == .active else { return false }
+        let project = try decodedProject(projectRow)
+        guard project.state == .active,!project.isArchived else { return false }
         let planning = try taskPlanningUnlocked(taskID:task.id)
         guard planning.manual_block_reason.isEmpty else { return false }
         guard planning.start_date.isEmpty || planning.start_date <= day else { return false }
@@ -4535,18 +5632,649 @@ public final class PlannerStore: @unchecked Sendable {
         let day = try Validation.day(day)
         try locked { try db.run("DELETE FROM plans WHERE day=?",[.text(day)]) }
     }
+    private static func recoveryStamp(_ date:Date) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier:.gregorian)
+        formatter.locale = Locale(identifier:"en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT:0)
+        formatter.dateFormat = "yyyyMMdd'T'HHmmssSSS'Z'"
+        return formatter.string(from:date)
+    }
+    private static func recoveryDate(_ value:String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier:.gregorian)
+        formatter.locale = Locale(identifier:"en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT:0)
+        formatter.dateFormat = "yyyyMMdd'T'HHmmssSSS'Z'"
+        formatter.isLenient = false
+        return formatter.date(from:value)
+    }
+    private static func automaticBackupDate(_ url:URL) -> Date? {
+        let name = url.lastPathComponent
+        let prefix = "automatic-",suffix = ".sqlite3"
+        guard name.hasPrefix(prefix),name.hasSuffix(suffix) else { return nil }
+        let rest = String(name.dropFirst(prefix.count).dropLast(suffix.count))
+        guard rest.count > 20 else { return nil }
+        let stamp = String(rest.prefix(19))
+        guard rest.dropFirst(19).first == "-" else { return nil }
+        return recoveryDate(stamp)
+    }
+    @discardableResult public func createAutomaticBackupIfNeeded(
+        in directory:URL,policy:AutomaticBackupPolicy = .standard,now:Date = Date()
+    ) throws -> AutomaticBackupResult {
+        guard directory.isFileURL,policy.minimumInterval >= 0,policy.minimumInterval.isFinite,
+              (1...365).contains(policy.maximumCount) else {
+            throw PlannerError.invalid("Некорректная политика автоматических резервных копий.")
+        }
+        return try locked {
+            try validateSQLiteFileIdentity(fileIdentity,at:url)
+            let sourceMetadata = try pathMetadata(at:url)
+            guard sourceMetadata.mode == mode_t(S_IFREG),sourceMetadata.links == 1 else {
+                throw PlannerError.storage("Файл базы имеет дополнительные ссылки. Автоматическая копия отменена.")
+            }
+            try SecureDestination.ensurePrivateDirectory(at:directory)
+            let fm = FileManager.default
+            let existing = try fm.contentsOfDirectory(
+                at:directory,includingPropertiesForKeys:nil,options:[.skipsHiddenFiles]
+            ).compactMap { candidate -> (URL,Date)? in
+                guard SecureDestination.isOwnedRegularFile(at:candidate),
+                      let date = Self.automaticBackupDate(candidate) else { return nil }
+                return (candidate,date)
+            }.sorted { lhs,rhs in
+                if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                return lhs.0.lastPathComponent > rhs.0.lastPathComponent
+            }
+            func prune(_ candidates:[(URL,Date)]) -> [URL] {
+                var removed:[URL] = []
+                for item in candidates.dropFirst(policy.maximumCount) {
+                    guard SecureDestination.isOwnedRegularFile(at:item.0) else { continue }
+                    do { try fm.removeItem(at:item.0); removed.append(item.0) }
+                    catch { /* Retention is best effort; never discard a valid fresh backup. */ }
+                }
+                return removed
+            }
+            // A timestamp in a managed-looking filename is not proof that a
+            // usable backup exists.  Ignore future dates after a wall-clock
+            // rollback and validate the newest eligible snapshot before it may
+            // suppress creation of a fresh backup. A valid snapshot from a
+            // previous database generation is not current for this store.
+            if let latest = existing.first(where:{ $0.1 <= now }),
+               now.timeIntervalSince(latest.1) < policy.minimumInterval,
+               let preview = try? Self.inspectSQLiteRestore(at:latest.0),
+               case .valid(let databaseID) = try db.databaseIDState(),
+               preview.summary.databaseID == databaseID {
+                // Retention is independent from snapshot creation. In
+                // particular, lowering maximumCount must take effect even while
+                // the newest valid snapshot is still inside minimumInterval.
+                // The snapshot which just passed semantic validation must be
+                // retained even when a future-dated or otherwise unusable
+                // managed-looking file sorts ahead of it.  Put the protected
+                // snapshot first before applying count-based retention.
+                let retentionOrder = [latest] + existing.filter { $0.0 != latest.0 }
+                if !prune(retentionOrder).isEmpty {
+                    try SecureDestination.syncDirectory(at:directory)
+                }
+                return .skipped(latest:latest.0)
+            }
+            let destination = directory.appendingPathComponent(
+                "automatic-\(Self.recoveryStamp(now))-\(UUID().uuidString).sqlite3"
+            )
+            try db.backup(to:destination)
+            do {
+                let candidate = try PlannerStore(url:destination,backupBeforeNative:false)
+                _ = try candidate.validateRecoveryCandidate()
+            } catch {
+                if SecureDestination.isOwnedRegularFile(at:destination) {
+                    try? fm.removeItem(at:destination)
+                }
+                throw PlannerError.storage("Автоматическая копия не прошла проверку: \(error.localizedDescription)")
+            }
+            let retained = [(destination,now)] + existing
+            let removed = prune(retained)
+            try SecureDestination.syncDirectory(at:directory)
+            return .created(url:destination,removed:removed)
+        }
+    }
+
+    private static func withPreparedSQLiteCandidate<T>(
+        _ source:URL,excluding excludedIdentity:SQLiteFileIdentity? = nil,
+        expectedByteCount:Int64? = nil,expectedSHA256:String? = nil,
+        checkpoint:(@Sendable (String) throws -> Void)? = nil,
+        _ body:(PlannerStore,Int,RegularFileCopy) throws -> T
+    ) throws -> T {
+        guard source.isFileURL else { throw PlannerError.invalid("Выбери локальный файл SQLite.") }
+        guard (expectedByteCount == nil) == (expectedSHA256 == nil) else {
+            throw PlannerError.invalid("Для проверки SQLite нужны одновременно размер и SHA-256.")
+        }
+        if let expectedByteCount,let expectedSHA256 {
+            guard expectedByteCount >= 0,
+                  expectedSHA256.count == 64,
+                  expectedSHA256.allSatisfy({ $0.isHexDigit }) else {
+                throw PlannerError.invalid("Некорректный отпечаток подтверждённой SQLite-копии.")
+            }
+        }
+        let sourceIdentity = try sqliteFileIdentity(at:source)
+        if sourceIdentity == excludedIdentity {
+            throw PlannerError.invalid("Рабочую базу нельзя использовать как собственную резервную копию.")
+        }
+        guard try !sqliteSidecarsExist(nextTo:source) else {
+            throw PlannerError.storage("Выбран активный файл SQLite. Сначала создай согласованную резервную копию.")
+        }
+        try checkpoint?("candidate.afterSidecarPreflight")
+        let fm = FileManager.default
+        let temporaryDirectory = fm.temporaryDirectory.appendingPathComponent(
+            "AndreyPlanner-restore-\(UUID().uuidString)",isDirectory:true
+        )
+        try fm.createDirectory(at:temporaryDirectory,withIntermediateDirectories:false,
+                               attributes:[.posixPermissions:0o700])
+        defer { try? fm.removeItem(at:temporaryDirectory) }
+        let stagedURL = temporaryDirectory.appendingPathComponent("candidate.sqlite3")
+        let copied = try SecureDestination.withExclusiveFile(at:stagedURL) { descriptor in
+            try SecureDestination.copyContents(of:source,to:descriptor)
+        }
+        guard copied.identity == sourceIdentity else {
+            throw PlannerError.storage("Файл резервной копии был заменён перед чтением.")
+        }
+        try validateSQLiteFileIdentity(sourceIdentity,at:source)
+        guard try !sqliteSidecarsExist(nextTo:source) else {
+            throw PlannerError.storage(
+                "Во время чтения выбранной SQLite появился WAL или журнал; используй согласованную резервную копию."
+            )
+        }
+        if let expectedByteCount,let expectedSHA256,
+           (copied.size != expectedByteCount || copied.sha256 != expectedSHA256.lowercased()) {
+            throw PlannerError.storage(
+                "Файл SQLite изменился после предварительной проверки. Подтверди восстановление заново."
+            )
+        }
+        // The staged copy is private and disposable. Open it read-write so a
+        // snapshot whose source used WAL can create its own empty sidecars while
+        // SQLite normalizes the copied database before migration/validation.
+        let raw = try SQLiteConnection(url:stagedURL,create:false)
+        let sourceVersion = (try raw.rows("PRAGMA user_version").first?["user_version"] as? Int64) ?? -1
+        guard (0...plannerSchemaVersion).contains(sourceVersion) else {
+            throw PlannerError.storage("Версия выбранной базы не поддерживается этим планировщиком.")
+        }
+        let candidate = try PlannerStore(url:stagedURL,backupBeforeNative:false)
+        _ = try candidate.validateRecoveryCandidate()
+        return try body(candidate,Int(sourceVersion),copied)
+    }
+    public static func inspectSQLiteRestore(at source:URL) throws -> SQLiteRestorePreview {
+        try withPreparedSQLiteCandidate(source) { candidate,sourceVersion,copied in
+            let summary = try candidate.validateRecoveryCandidate()
+            return SQLiteRestorePreview(
+                sourceVersion:sourceVersion,finalVersion:Int(plannerSchemaVersion),
+                requiresMigration:sourceVersion != Int(plannerSchemaVersion),summary:summary,
+                sourceByteCount:copied.size,sourceSHA256:copied.sha256
+            )
+        }
+    }
+    private static func recoveryDirectory(for databaseURL:URL,requested:URL?) throws -> URL {
+        let directory = requested ?? databaseURL.deletingLastPathComponent()
+            .appendingPathComponent("Backups/Recovery",isDirectory:true)
+        guard directory.isFileURL else { throw PlannerError.invalid("Каталог восстановления должен быть локальным.") }
+        try SecureDestination.ensurePrivateDirectory(at:directory)
+        return directory
+    }
+    private static func emergencyURL(in directory:URL,now:Date = Date()) -> URL {
+        directory.appendingPathComponent(
+            "before-restore-\(recoveryStamp(now))-\(UUID().uuidString).sqlite3"
+        )
+    }
+    private static let sqliteSidecarSuffixes = ["-wal","-shm","-journal"]
+    private static func sqliteSidecarsExist(nextTo targetURL:URL) throws -> Bool {
+        for suffix in sqliteSidecarSuffixes {
+            let sidecar = URL(fileURLWithPath:targetURL.path+suffix)
+            if try SecureDestination.regularMetadataIfPresent(at:sidecar) != nil { return true }
+        }
+        return false
+    }
+    private static func validatePhysicalSQLiteSnapshot(at url:URL) throws {
+        // Recovery snapshots are private app-owned files. A read-write handle is
+        // required for a consistent backup whose persisted journal mode is WAL,
+        // because SQLite may need to create fresh empty sidecars while opening it.
+        let snapshot = try SQLiteConnection(url:url,create:false)
+        try snapshot.validatePhysicalIntegrity()
+    }
+    private static func writeCurrentNativeMarker(database:SQLiteConnection,databaseURL:URL) throws {
+        guard case .valid(let databaseID) = try database.databaseIDState() else {
+            throw PlannerError.storage("После восстановления отсутствует идентификатор базы.")
+        }
+        let marker = databaseURL.deletingLastPathComponent().appendingPathComponent(".native-v11-initialized")
+        try nativeMarkerData(databaseID:databaseID).write(to:marker,options:.atomic)
+        try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:marker.path)
+        try SecureDestination.syncDirectory(at:marker.deletingLastPathComponent())
+    }
+    private func writeCurrentNativeMarker() throws {
+        try Self.writeCurrentNativeMarker(database:db,databaseURL:url)
+    }
+    private func replaceLiveDatabase(with candidate:PlannerStore,
+                                     emergencyDirectory requested:URL?) throws -> SQLiteRestoreResult {
+        try locked {
+            try db.withRecoveryWriterExclusion {
+                try validateSQLiteFileIdentity(fileIdentity,at:url)
+                let metadata = try pathMetadata(at:url)
+                guard metadata.mode == mode_t(S_IFREG),metadata.links == 1 else {
+                    throw PlannerError.storage("Рабочая база имеет дополнительные ссылки. Восстановление отменено.")
+                }
+                let directory = try Self.recoveryDirectory(for:url,requested:requested)
+                let emergency = Self.emergencyURL(in:directory)
+                try db.backup(to:emergency)
+                do {
+                    try Self.validatePhysicalSQLiteSnapshot(at:emergency)
+                } catch {
+                    if SecureDestination.isOwnedRegularFile(at:emergency) { try? FileManager.default.removeItem(at:emergency) }
+                    throw PlannerError.storage("Аварийная копия физически повреждена; рабочая база не изменена: \(error.localizedDescription)")
+                }
+                try recoveryCheckpointForTesting?("restore.afterEmergencyBackup")
+                do {
+                    try db.replaceContents(from:candidate.db)
+                    try recoveryCheckpointForTesting?("restore.afterReplace")
+                    try validateSQLiteFileIdentity(fileIdentity,at:url)
+                    let summary = try validateRecoveryCandidateUnlocked()
+                    try writeCurrentNativeMarker()
+                    return SQLiteRestoreResult(emergencyBackupURL:emergency,restored:summary)
+                } catch {
+                    let restoreError = error
+                    do {
+                        let rollback = try SQLiteConnection(url:emergency,create:false)
+                        try rollback.validatePhysicalIntegrity()
+                        try db.replaceContents(from:rollback)
+                        try validateSQLiteFileIdentity(fileIdentity,at:url)
+                        try db.validatePhysicalIntegrity()
+                        try writeCurrentNativeMarker()
+                    } catch {
+                        throw PlannerError.storage(
+                            "Восстановление и автоматический откат не удались. Не изменяй файлы и используй аварийную копию \(emergency.path). Ошибка отката: \(error.localizedDescription)"
+                        )
+                    }
+                    throw PlannerError.storage(
+                        "Восстановление отменено, исходная база возвращена из аварийной копии \(emergency.path): \(restoreError.localizedDescription)"
+                    )
+                }
+            }
+        }
+    }
+    @discardableResult public func restoreSQLite(
+        from source:URL,emergencyDirectory:URL? = nil,
+        expectedByteCount:Int64? = nil,expectedSHA256:String? = nil
+    ) throws -> SQLiteRestoreResult {
+        try Self.withPreparedSQLiteCandidate(
+            source,excluding:fileIdentity,expectedByteCount:expectedByteCount,
+            expectedSHA256:expectedSHA256,checkpoint:recoveryCheckpointForTesting
+        ) { candidate,_,_ in
+            try replaceLiveDatabase(with:candidate,emergencyDirectory:emergencyDirectory)
+        }
+    }
+    /// Recovery entry point used when normal `PlannerStore` initialization has
+    /// failed and the UI therefore has no live store instance.  A valid SQLite
+    /// target still uses the online backup API; an unreadable target is first
+    /// preserved byte-for-byte and then replaced through its anchored inode.
+    @discardableResult public static func restoreSQLite(
+        at targetURL:URL,from source:URL,emergencyDirectory:URL? = nil,
+        expectedByteCount:Int64? = nil,expectedSHA256:String? = nil
+    ) throws -> SQLiteRestoreResult {
+        guard targetURL.isFileURL else { throw PlannerError.invalid("Рабочая база должна быть локальным файлом.") }
+        let targetIdentity = try sqliteFileIdentity(at:targetURL)
+        let targetMetadata = try pathMetadata(at:targetURL)
+        guard targetMetadata.mode == mode_t(S_IFREG),targetMetadata.links == 1 else {
+            throw PlannerError.storage("Рабочая база заменена ссылкой или имеет дополнительные жёсткие ссылки.")
+        }
+        return try withPreparedSQLiteCandidate(
+            source,excluding:targetIdentity,expectedByteCount:expectedByteCount,
+            expectedSHA256:expectedSHA256
+        ) { candidate,_,_ in
+            let directory = try recoveryDirectory(for:targetURL,requested:emergencyDirectory)
+            let emergency = emergencyURL(in:directory)
+
+            // Probe read-only first. A read-write open is allowed only after
+            // SQLite has proved that the main file and any WAL form a readable,
+            // physically consistent snapshot. This avoids SQLite truncating an
+            // unrelated/stale sidecar next to a non-database file.
+            let sqliteIsReadable:Bool
+            do {
+                var probe:SQLiteConnection? = try SQLiteConnection(
+                    url:targetURL,create:false,readOnly:true
+                )
+                probe!.setBusyTimeout(milliseconds:0)
+                try probe!.validatePhysicalIntegrity()
+                try validateSQLiteFileIdentity(targetIdentity,at:targetURL)
+                probe = nil
+                sqliteIsReadable = true
+            } catch let probeError {
+                // A raw fallback is acceptable only when SQLite cannot open the
+                // main file and no journal/WAL evidence exists. Sidecars are
+                // never copied, renamed or unlinked based on path metadata.
+                guard try !sqliteSidecarsExist(nextTo:targetURL) else {
+                    throw PlannerError.storage(
+                        "Рабочую SQLite не удалось открыть, а рядом есть WAL или журнал. " +
+                        "Восстановление остановлено без изменений: \(probeError.localizedDescription)"
+                    )
+                }
+                sqliteIsReadable = false
+            }
+
+            if sqliteIsReadable {
+                let liveConnection = try SQLiteConnection(url:targetURL,create:false)
+                return try liveConnection.withRecoveryWriterExclusion(connectionWillClose:true) {
+                try validateSQLiteFileIdentity(targetIdentity,at:targetURL)
+                try liveConnection.backup(to:emergency)
+                do {
+                    try validatePhysicalSQLiteSnapshot(at:emergency)
+                } catch {
+                    if SecureDestination.isOwnedRegularFile(at:emergency) {
+                        try? FileManager.default.removeItem(at:emergency)
+                    }
+                    throw PlannerError.storage(
+                        "Аварийная копия SQLite не прошла физическую проверку; рабочая база не изменена: \(error.localizedDescription)"
+                    )
+                }
+
+                let restoredSummary = try candidate.validateRecoveryCandidate()
+                do {
+                    try liveConnection.replaceContents(from:candidate.db)
+                    try validateSQLiteFileIdentity(targetIdentity,at:targetURL)
+                    try liveConnection.validatePhysicalIntegrity()
+                    try writeCurrentNativeMarker(database:liveConnection,databaseURL:targetURL)
+                    return SQLiteRestoreResult(emergencyBackupURL:emergency,restored:restoredSummary)
+                } catch {
+                    let restoreError = error
+                    do {
+                        let emergencyConnection = try SQLiteConnection(url:emergency,create:false)
+                        try emergencyConnection.validatePhysicalIntegrity()
+                        try liveConnection.replaceContents(from:emergencyConnection)
+                        try validateSQLiteFileIdentity(targetIdentity,at:targetURL)
+                        try liveConnection.validatePhysicalIntegrity()
+                        try writeCurrentNativeMarker(database:liveConnection,databaseURL:targetURL)
+                    } catch {
+                        throw PlannerError.storage(
+                            "Восстановление и автоматический откат не удались. Сохрани аварийную копию \(emergency.path). Ошибка отката: \(error.localizedDescription)"
+                        )
+                    }
+                    throw PlannerError.storage(
+                        "Восстановление отменено; исходная база возвращена из аварийной копии \(emergency.path): \(restoreError.localizedDescription)"
+                    )
+                }
+                }
+            }
+
+            // SQLite could not parse/open the main file and no sidecars were
+            // present. Preserve its exact bytes before the anchored raw fallback.
+            let copiedMetadata = try SecureDestination.withExclusiveFile(at:emergency) { descriptor in
+                try SecureDestination.copyContents(of:targetURL,to:descriptor)
+            }
+            guard copiedMetadata.identity == targetIdentity else {
+                throw PlannerError.storage("Рабочая база была заменена перед созданием аварийной копии.")
+            }
+            try validateSQLiteFileIdentity(targetIdentity,at:targetURL)
+            guard try !sqliteSidecarsExist(nextTo:targetURL) else {
+                if SecureDestination.isOwnedRegularFile(at:emergency) {
+                    try? FileManager.default.removeItem(at:emergency)
+                }
+                throw PlannerError.storage(
+                    "Во время подготовки появился WAL или журнал SQLite; восстановление остановлено без изменений."
+                )
+            }
+            var restoredStore:PlannerStore?
+            do {
+                try SecureDestination.replaceRawContents(
+                    of:targetURL,expectedIdentity:targetIdentity,with:candidate.url
+                )
+                try validateSQLiteFileIdentity(targetIdentity,at:targetURL)
+                restoredStore = try PlannerStore(url:targetURL,backupBeforeNative:false)
+                let summary = try restoredStore!.validateRecoveryCandidate()
+                try restoredStore!.writeCurrentNativeMarker()
+                restoredStore = nil
+                return SQLiteRestoreResult(emergencyBackupURL:emergency,restored:summary)
+            } catch {
+                let restoreError = error
+                restoredStore = nil
+                do {
+                    guard try !sqliteSidecarsExist(nextTo:targetURL) else {
+                        throw PlannerError.storage(
+                            "После сбоя появился служебный файл SQLite; небезопасный побайтовый откат остановлен."
+                        )
+                    }
+                    try SecureDestination.replaceRawContents(
+                        of:targetURL,expectedIdentity:targetIdentity,with:emergency
+                    )
+                    try validateSQLiteFileIdentity(targetIdentity,at:targetURL)
+                } catch {
+                    throw PlannerError.storage(
+                        "Восстановление и автоматический откат не удались. Сохрани аварийную копию \(emergency.path). Ошибка отката: \(error.localizedDescription)"
+                    )
+                }
+                throw PlannerError.storage(
+                    "Восстановление отменено; исходный файл возвращён из аварийной копии \(emergency.path): \(restoreError.localizedDescription)"
+                )
+            }
+        }
+    }
+    private static func parseJSONImport(_ data:Data) throws -> ParsedPlannerJSON {
+        guard !data.isEmpty,data.count <= 100 * 1024 * 1024 else {
+            throw PlannerError.storage("JSON должен занимать от 1 байта до 100 МБ.")
+        }
+        let object:Any
+        do { object = try JSONSerialization.jsonObject(with:data,options:[]) }
+        catch { throw PlannerError.storage("Не удалось прочитать JSON: \(error.localizedDescription)") }
+        guard let root = object as? [String:Any] else {
+            throw PlannerError.storage("Корень JSON должен быть объектом экспорта AndreyPlanner.")
+        }
+        let version = Int(try strictJSONInteger(root["schema_version"] as Any,field:"schema_version"))
+        guard (8...plannerJSONFormatVersion).contains(version) else {
+            throw PlannerError.storage("Поддерживается импорт JSON версий 8, 9 и \(plannerJSONFormatVersion).")
+        }
+        guard let exportedAt = root["exported_at"] as? String,PlannerClock.timestampDate(exportedAt) != nil else {
+            throw PlannerError.storage("В JSON отсутствует корректное время экспорта.")
+        }
+        let tableNames:Set<String>
+        switch version {
+        case 8: tableNames = plannerJSONV8Tables
+        case 9: tableNames = plannerJSONV9Tables
+        default: tableNames = plannerJSONV10Tables
+        }
+        var expectedKeys = tableNames.union(["project_materials","schema_version","exported_at"])
+        if version >= 9 {
+            expectedKeys.insert("format")
+            guard root["format"] as? String == plannerJSONFormatName else {
+                throw PlannerError.storage("JSON не является экспортом AndreyPlanner.")
+            }
+        }
+        guard Set(root.keys) == expectedKeys else {
+            let unexpected = Set(root.keys).subtracting(expectedKeys).sorted()
+            let missing = expectedKeys.subtracting(root.keys).sorted()
+            let detail = !missing.isEmpty ? "Отсутствуют: \(missing.joined(separator:", "))." :
+                "Неизвестные поля: \(unexpected.joined(separator:", "))."
+            throw PlannerError.storage("JSON имеет несовместимый состав. \(detail)")
+        }
+        var tables:[String:[[String:Any]]] = [:]
+        var totalRows = 0
+        for table in tableNames.sorted() {
+            guard let rows = root[table] as? [[String:Any]] else {
+                throw PlannerError.storage("Таблица \(table) в JSON должна быть массивом объектов.")
+            }
+            totalRows += rows.count
+            guard totalRows <= 1_000_000 else {
+                throw PlannerError.storage("JSON содержит слишком много строк.")
+            }
+            tables[table] = rows
+        }
+        guard let materials = root["project_materials"] as? [[String:Any]] else {
+            throw PlannerError.storage("project_materials в JSON должен быть массивом объектов.")
+        }
+        totalRows += materials.count
+        guard totalRows <= 1_000_000 else { throw PlannerError.storage("JSON содержит слишком много строк.") }
+        let materialKeys:Set<String> = [
+            "id","project_id","display_name","content_type","byte_size","file_identity",
+            "position","created_at","updated_at"
+        ]
+        var materialPositions:[Int64:Set<Int64>] = [:]
+        for row in materials {
+            guard Set(row.keys) == materialKeys,
+                  let displayName = row["display_name"] as? String,
+                  let contentType = row["content_type"] as? String,
+                  let identity = row["file_identity"] as? String,
+                  let created = row["created_at"] as? String,PlannerClock.timestampDate(created) != nil,
+                  let updated = row["updated_at"] as? String,PlannerClock.timestampDate(updated) != nil else {
+                throw PlannerError.storage("В JSON повреждены безопасные метаданные материала.")
+            }
+            let id = try strictJSONInteger(row["id"] as Any,field:"project_materials.id")
+            let projectID = try strictJSONInteger(row["project_id"] as Any,field:"project_materials.project_id")
+            let byteSize = try strictJSONInteger(row["byte_size"] as Any,field:"project_materials.byte_size")
+            let position = try strictJSONInteger(row["position"] as Any,field:"project_materials.position")
+            guard id > 0,projectID > 0,byteSize >= 0,position >= 0,
+                  (try? Validation.text(displayName,name:"Имя файла",limit:255,required:true)) == displayName,
+                  (try? Validation.text(contentType,name:"Тип файла",limit:255)) == contentType,
+                  (try? Validation.text(identity,name:"Идентификатор файла",limit:1024,required:true)) == identity,
+                  materialPositions[projectID,default:[]].insert(position).inserted else {
+                throw PlannerError.storage("Метаданные материалов в JSON не являются каноническими.")
+            }
+        }
+        for positions in materialPositions.values where positions != Set(0..<Int64(positions.count)) {
+            throw PlannerError.storage("Порядок материалов в JSON содержит пропуск.")
+        }
+        var warnings:[String] = []
+        if !materials.isEmpty {
+            warnings.append("Связи с \(materials.count) материалами не импортируются из JSON; используй SQLite-копию или архив проекта с файлами.")
+        }
+        if version == 8 {
+            var notes:[Int64:(body:String,updated:String)] = [:]
+            for row in tables["project_notes"] ?? [] {
+                let id = try strictJSONInteger(row["id"] as Any,field:"project_notes.id")
+                guard let body = row["body"] as? String,let updated = row["updated_at"] as? String else {
+                    throw PlannerError.storage("В JSON повреждена архивная заметка.")
+                }
+                notes[id] = (body,updated)
+            }
+            var synthesized:[[String:Any]] = []
+            for row in tables["project_note_details"] ?? [] where row["status"] as? String == "archived" {
+                let noteID = try strictJSONInteger(row["note_id"] as Any,field:"project_note_details.note_id")
+                guard let note = notes[noteID] else {
+                    throw PlannerError.storage("Архивная заметка в JSON не найдена.")
+                }
+                synthesized.append([
+                    "note_id":NSNumber(value:noteID),
+                    "previous_status":note.body.isEmpty ? "draft" : "active",
+                    "archived_at":note.updated
+                ])
+            }
+            if !synthesized.isEmpty {
+                warnings.append("JSON v8 не хранит предыдущий статус архивных заметок; он восстановлен как черновик или активный по legacy-правилу.")
+            }
+            tables["project_note_archive_states"] = synthesized
+        }
+        if version < 10 {
+            // Project archival was introduced by JSON v10. Older exports
+            // contain only visible projects, so the faithful legacy default is
+            // an empty lifecycle archive rather than a guessed state.
+            tables["project_archive_states"] = []
+        }
+        return ParsedPlannerJSON(version:version,tables:tables,
+                                 omittedMaterials:materials.count,warnings:warnings)
+    }
+    private static func sqlValue(_ value:Any,signature:SQLiteColumnSignature,
+                                 table:String) throws -> SQLValue {
+        if value is NSNull {
+            let nullable:Set<String> = [
+                "tasks.completed_at","drafts.task_id","events.task_id",
+                "project_notes.stage_id","task_planning.stage_id"
+            ]
+            guard nullable.contains("\(table).\(signature.name)") else {
+                throw PlannerError.storage("Поле \(table).\(signature.name) не может быть null.")
+            }
+            return .null
+        }
+        switch signature.type {
+        case "INTEGER":return .int(try strictJSONInteger(value,field:"\(table).\(signature.name)"))
+        case "TEXT":
+            guard let text = value as? String else {
+                throw PlannerError.storage("Поле \(table).\(signature.name) должно быть строкой.")
+            }
+            return .text(text)
+        default:throw PlannerError.storage("JSON содержит неподдерживаемый тип поля.")
+        }
+    }
+    private static func insertJSON(_ parsed:ParsedPlannerJSON,into candidate:PlannerStore) throws {
+        try candidate.db.transaction {
+            for table in plannerJSONImportOrder {
+                guard let signatures = plannerSchema[table] else {
+                    throw PlannerError.storage("Для таблицы \(table) отсутствует описание импорта.")
+                }
+                let columns = signatures.map(\.name)
+                let expected = Set(columns)
+                for row in parsed.tables[table] ?? [] {
+                    guard Set(row.keys) == expected else {
+                        throw PlannerError.storage("Строка таблицы \(table) имеет несовместимый состав полей.")
+                    }
+                    let values = try signatures.map { signature -> SQLValue in
+                        guard let value = row[signature.name] else {
+                            throw PlannerError.storage("В таблице \(table) отсутствует поле \(signature.name).")
+                        }
+                        return try sqlValue(value,signature:signature,table:table)
+                    }
+                    let placeholders = Array(repeating:"?",count:columns.count).joined(separator:",")
+                    try candidate.db.run(
+                        "INSERT INTO \(table)(\(columns.joined(separator:","))) VALUES(\(placeholders))",values
+                    )
+                }
+            }
+        }
+    }
+    private static func withPreparedJSONCandidate<T>(
+        _ data:Data,_ body:(PlannerStore,JSONImportPreview) throws -> T
+    ) throws -> T {
+        let parsed = try parseJSONImport(data)
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent(
+            "AndreyPlanner-json-import-\(UUID().uuidString)",isDirectory:true
+        )
+        try fm.createDirectory(at:directory,withIntermediateDirectories:false,
+                               attributes:[.posixPermissions:0o700])
+        defer { try? fm.removeItem(at:directory) }
+        let candidate = try PlannerStore(
+            url:directory.appendingPathComponent("candidate.sqlite3"),backupBeforeNative:false
+        )
+        try insertJSON(parsed,into:candidate)
+        let summary = try candidate.validateRecoveryCandidate()
+        let preview = JSONImportPreview(
+            formatVersion:parsed.version,summary:summary,
+            omittedMaterialLinks:parsed.omittedMaterials,warnings:parsed.warnings
+        )
+        return try body(candidate,preview)
+    }
+    public static func inspectJSONImport(_ data:Data) throws -> JSONImportPreview {
+        try withPreparedJSONCandidate(data) { _,preview in preview }
+    }
+    public func inspectJSONImport(_ data:Data) throws -> JSONImportPreview {
+        try Self.inspectJSONImport(data)
+    }
+    @discardableResult public func replaceAllData(
+        withJSON data:Data,emergencyDirectory:URL? = nil
+    ) throws -> JSONImportResult {
+        try Self.withPreparedJSONCandidate(data) { candidate,preview in
+            let restored = try replaceLiveDatabase(with:candidate,emergencyDirectory:emergencyDirectory)
+            return JSONImportResult(
+                emergencyBackupURL:restored.emergencyBackupURL,imported:restored.restored,
+                omittedMaterialLinks:preview.omittedMaterialLinks,warnings:preview.warnings
+            )
+        }
+    }
     public func exportJSON() throws -> Data {
         try locked { try db.transaction {
             // Export format versions are independent from SQLite user_version.
-            // Version 8 adds persisted project settings.
+            // Version 9 adds the previous state of archived project notes;
+            // version 10 adds lifecycle-archived projects.
             // Task end dates remain in tasks.due_date.
             // Security-scoped bookmarks and local absolute paths are deliberately
             // available only in the protected SQLite backup.
-            var result:[String:Any] = ["schema_version":8,"exported_at":PlannerClock.now()]
+            var result:[String:Any] = [
+                "format":plannerJSONFormatName,"schema_version":plannerJSONFormatVersion,
+                "exported_at":PlannerClock.now()
+            ]
             // Constant names only: no user text enters SQL identifiers.
             for table in [
-                "tasks","task_hierarchy","projects","project_details","project_stages","project_stage_details",
-                "project_stage_controls","project_notes","project_note_details",
+                "tasks","task_hierarchy","projects","project_details","project_archive_states","project_stages","project_stage_details",
+                "project_stage_controls","project_notes","project_note_details","project_note_archive_states",
                 "task_planning","task_planning_details",
                 "task_dependencies","messages","drafts","plans","events"
             ] {

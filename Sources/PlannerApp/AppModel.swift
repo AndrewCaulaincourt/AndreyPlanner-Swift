@@ -1,10 +1,17 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import CryptoKit
 import Darwin
 #if canImport(PlannerCore)
 import PlannerCore
 #endif
+
+private extension UTType {
+    static let andreyPlannerProjectArchive = UTType(
+        exportedAs:"local.andrey.planner.project-archive",conformingTo:.package
+    )
+}
 
 enum PlannerPage:String,CaseIterable,Identifiable {
     case today, tasks, projects, assistant
@@ -38,6 +45,19 @@ enum PlannerPage:String,CaseIterable,Identifiable {
 enum ProjectRoute:Hashable,Sendable {
     case project(String)
     case task(Int64)
+}
+
+enum ProjectContentDestination:String,Equatable,Sendable {
+    case overview
+    case plan
+    case notes
+    case materials
+}
+
+struct ProjectContentRoute:Equatable,Sendable {
+    let projectName:String
+    let destination:ProjectContentDestination
+    let entityID:Int64?
 }
 
 struct ProjectSummary:Identifiable,Equatable,Sendable {
@@ -733,7 +753,131 @@ extension TaskExecutionStatus {
         }
     }
 }
+
+/// A single immutable projection for the task-list render pass. Keeping the
+/// derived status, subtask progress and search match together prevents every
+/// row from rebuilding the same task/planning indexes independently.
+struct TaskListRowPresentation:Identifiable,Equatable {
+    var task:PlannerTask
+    var executionStatus:TaskExecutionStatus
+    var subtaskProgress:TaskProgress
+    var matchingSubtask:PlannerTask?
+    var id:Int64 { task.id }
+}
+
+struct TaskListPresentation:Equatable {
+    var rows:[TaskListRowPresentation]
+    var statusCounts:[TaskExecutionStatus:Int]
+    var statusByTaskID:[Int64:TaskExecutionStatus]
+}
 struct AppAlert:Identifiable { let id = UUID(); var message:String }
+
+enum AppRecoveryKind:String,Equatable,Sendable {
+    case sqliteRestore
+    case jsonImport
+
+    var title:String {
+        switch self {
+        case .sqliteRestore:return "Восстановление базы"
+        case .jsonImport:return "Импорт JSON"
+        }
+    }
+    var actionTitle:String {
+        switch self {
+        case .sqliteRestore:return "Восстановить данные"
+        case .jsonImport:return "Заменить данные"
+        }
+    }
+}
+
+enum AppRecoveryActivity:Equatable,Sendable {
+    case idle
+    case automaticBackup
+    case inspecting(AppRecoveryKind)
+    case applying(AppRecoveryKind)
+
+    var isBusy:Bool { self != .idle }
+    var blocksDataAccess:Bool {
+        if case .applying = self { return true }
+        return false
+    }
+}
+
+struct AppRecoveryPreview:Identifiable,Equatable,Sendable {
+    let id:UUID
+    let kind:AppRecoveryKind
+    let sourceName:String
+    let summary:DatabaseSummary
+    let versionText:String
+    let warnings:[String]
+
+    init(id:UUID = UUID(),kind:AppRecoveryKind,sourceName:String,summary:DatabaseSummary,
+         versionText:String,warnings:[String]) {
+        self.id = id
+        self.kind = kind
+        self.sourceName = sourceName
+        self.summary = summary
+        self.versionText = versionText
+        self.warnings = warnings
+    }
+}
+
+struct AppRecoveryReport:Identifiable,Equatable,Sendable {
+    let id = UUID()
+    let kind:AppRecoveryKind
+    let summary:DatabaseSummary
+    let emergencyBackupURL:URL
+    let warnings:[String]
+}
+
+enum AppProjectArchiveActivity:Equatable,Sendable {
+    case idle
+    case exporting
+    case inspecting
+    case importing
+
+    var isBusy:Bool { self != .idle }
+    var blocksDataAccess:Bool { self == .importing }
+}
+
+struct AppProjectArchivePreview:Identifiable,Equatable,Sendable {
+    let id:UUID
+    let sourceURL:URL
+    let sourceName:String
+    let originalProjectName:String
+    let stageCount:Int
+    let taskCount:Int
+    let noteCount:Int
+    let materialCount:Int
+
+    init(id:UUID = UUID(),sourceURL:URL,manifest:PortableProjectArchiveManifest) {
+        self.id = id
+        self.sourceURL = sourceURL
+        sourceName = sourceURL.lastPathComponent
+        originalProjectName = manifest.record.project.input.name
+        stageCount = manifest.record.stages.count
+        taskCount = manifest.record.tasks.count
+        noteCount = manifest.record.notes.count
+        materialCount = manifest.record.materials.count
+    }
+}
+
+struct AppProjectArchiveReport:Identifiable,Equatable,Sendable {
+    let id = UUID()
+    let projectName:String
+    let stageCount:Int
+    let taskCount:Int
+    let noteCount:Int
+    let materialCount:Int
+}
+
+struct AutomaticBackupStatus:Equatable,Sendable {
+    var isRunning = false
+    var lastURL:URL?
+    var lastSuccess:Date?
+    var retainedCount = 0
+    var lastError:String?
+}
 
 struct StoreSnapshot:Sendable {
     let projects:[PlannerProject]
@@ -748,6 +892,10 @@ private struct OpenedStore:Sendable {
     let backupURL:URL?
     let snapshot:StoreSnapshot?
     let snapshotError:String?
+}
+private struct RecoveredStore<Value:Sendable>:Sendable {
+    let value:Value
+    let snapshot:StoreSnapshot
 }
 private struct ChatStart:Sendable {
     let history:[ChatMessage]
@@ -769,10 +917,11 @@ struct PlannerTerminationState:Equatable,Sendable {
     var isChatBusy = false
     var hasPendingStoreMutation = false
     var hasPendingFileOperation = false
+    var isDataRecoveryActive = false
 
     var decision:PlannerTerminationDecision {
         hasUnsavedTaskEditorChanges || hasUnsavedProjectEditorChanges || hasUnsentChatText || isOpeningStore || isSavingTask ||
-            isSavingPlan || isChatBusy || hasPendingStoreMutation || hasPendingFileOperation
+            isSavingPlan || isChatBusy || hasPendingStoreMutation || hasPendingFileOperation || isDataRecoveryActive
             ? .requestConfirmation : .terminateImmediately
     }
     var warningText:String {
@@ -786,6 +935,7 @@ struct PlannerTerminationState:Equatable,Sendable {
         }
         if isChatBusy { reasons.append("Локальный помощник ещё готовит ответ.") }
         if hasPendingFileOperation { reasons.append("Операция с файлом ещё выполняется.") }
+        if isDataRecoveryActive { reasons.append("Резервное копирование или восстановление данных ещё не завершено.") }
         reasons.append("Если выйти сейчас, незавершённый ввод или результат операции может не сохраниться.")
         return reasons.joined(separator:"\n")
     }
@@ -803,6 +953,308 @@ struct AppModelClient:Sendable {
                 try await client.chat(message:message,history:history,tasks:tasks,day:day,time:time)
             }
         )
+    }
+}
+
+struct AppRecoveryClient:Sendable {
+    typealias AutomaticBackup = @Sendable (PlannerStore,URL,AutomaticBackupPolicy,Date) throws -> AutomaticBackupResult
+    typealias InspectSQLite = @Sendable (StagedSQLiteRecoverySource) throws -> SQLiteRestorePreview
+    typealias RestoreSQLite = @Sendable (
+        PlannerStore?,URL,StagedSQLiteRecoverySource,URL?
+    ) throws -> SQLiteRestoreResult
+    typealias InspectJSON = @Sendable (PlannerStore,Data) throws -> JSONImportPreview
+    typealias ReplaceJSON = @Sendable (PlannerStore,Data,URL?) throws -> JSONImportResult
+
+    let automaticBackup:AutomaticBackup
+    let inspectSQLite:InspectSQLite
+    let restoreSQLite:RestoreSQLite
+    let inspectJSON:InspectJSON
+    let replaceJSON:ReplaceJSON
+
+    static let live = AppRecoveryClient(
+        automaticBackup:{ store,directory,policy,now in
+            try store.createAutomaticBackupIfNeeded(in:directory,policy:policy,now:now)
+        },
+        inspectSQLite:{ source in
+            let preview = try PlannerStore.inspectSQLiteRestore(at:source.url)
+            guard preview.sourceByteCount == source.byteCount,
+                  preview.sourceSHA256.lowercased() == source.sha256 else {
+                throw PlannerError.storage(
+                    "Закреплённая копия изменилась во время предварительной проверки."
+                )
+            }
+            return preview
+        },
+        restoreSQLite:{ store,target,source,emergencyDirectory in
+            if let store {
+                return try store.restoreSQLite(
+                    from:source.url,emergencyDirectory:emergencyDirectory,
+                    expectedByteCount:source.byteCount,expectedSHA256:source.sha256
+                )
+            }
+            return try PlannerStore.restoreSQLite(
+                at:target,from:source.url,emergencyDirectory:emergencyDirectory,
+                expectedByteCount:source.byteCount,expectedSHA256:source.sha256
+            )
+        },
+        inspectJSON:{ store,data in try store.inspectJSONImport(data) },
+        replaceJSON:{ store,data,emergencyDirectory in
+            try store.replaceAllData(withJSON:data,emergencyDirectory:emergencyDirectory)
+        }
+    )
+}
+
+struct StagedSQLiteRecoverySource:Equatable,Sendable {
+    let url:URL
+    let byteCount:Int64
+    let sha256:String
+    fileprivate let device:UInt64
+    fileprivate let inode:UInt64
+    fileprivate let links:UInt64
+    fileprivate let modifiedSeconds:Int64
+    fileprivate let modifiedNanoseconds:Int64
+    fileprivate let changedSeconds:Int64
+    fileprivate let changedNanoseconds:Int64
+}
+
+struct AppRecoverySourceClient:Sendable {
+    typealias Stage = @Sendable (URL,URL) throws -> StagedSQLiteRecoverySource
+    typealias Verify = @Sendable (StagedSQLiteRecoverySource) throws -> URL
+    typealias Discard = @Sendable (StagedSQLiteRecoverySource) -> Void
+
+    let stageSQLite:Stage
+    let verifySQLite:Verify
+    let discardSQLite:Discard
+
+    static let live = AppRecoverySourceClient(
+        stageSQLite:{ try LiveRecoverySourceFiles.stageSQLite($0,in:$1) },
+        verifySQLite:{ try LiveRecoverySourceFiles.verifySQLite($0) },
+        discardSQLite:{ LiveRecoverySourceFiles.discardSQLite($0.url) }
+    )
+}
+
+private enum LiveRecoverySourceFiles {
+    private struct Metadata:Equatable {
+        let device:UInt64
+        let inode:UInt64
+        let size:Int64
+        let links:UInt64
+        let modifiedSeconds:Int64
+        let modifiedNanoseconds:Int64
+        let changedSeconds:Int64
+        let changedNanoseconds:Int64
+    }
+
+    private static func storageError(_ prefix:String,code:Int32 = errno) -> PlannerError {
+        .storage("\(prefix): \(String(cString:strerror(code))).")
+    }
+
+    private static func metadata(_ descriptor:Int32) throws -> Metadata {
+        var info = stat()
+        guard Darwin.fstat(descriptor,&info) == 0 else { throw storageError("Не удалось проверить копию") }
+        guard mode_t(info.st_mode) & mode_t(S_IFMT) == mode_t(S_IFREG),info.st_nlink == 1,
+              info.st_size >= 0 else {
+            throw PlannerError.invalid("Можно выбрать только обычный файл SQLite без дополнительных ссылок.")
+        }
+        return Metadata(
+            device:UInt64(info.st_dev),inode:UInt64(info.st_ino),size:Int64(info.st_size),
+            links:UInt64(info.st_nlink),modifiedSeconds:Int64(info.st_mtimespec.tv_sec),
+            modifiedNanoseconds:Int64(info.st_mtimespec.tv_nsec),
+            changedSeconds:Int64(info.st_ctimespec.tv_sec),
+            changedNanoseconds:Int64(info.st_ctimespec.tv_nsec)
+        )
+    }
+
+    private static func openReadOnly(_ url:URL) throws -> Int32 {
+        var descriptor:Int32 = -1,callError:Int32 = 0
+        url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { callError = EINVAL; return }
+            descriptor = Darwin.open(path,O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            if descriptor < 0 { callError = errno }
+        }
+        guard descriptor >= 0 else { throw storageError("Не удалось открыть выбранную копию",code:callError) }
+        return descriptor
+    }
+
+    private static func openDirectory(_ url:URL) throws -> Int32 {
+        var descriptor:Int32 = -1,callError:Int32 = 0
+        url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { callError = EINVAL; return }
+            descriptor = Darwin.open(path,O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if descriptor < 0 { callError = errno }
+        }
+        guard descriptor >= 0 else { throw storageError("Не удалось открыть служебный каталог",code:callError) }
+        var info = stat()
+        guard Darwin.fstat(descriptor,&info) == 0,info.st_uid == geteuid(),
+              mode_t(info.st_mode) & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+            _ = Darwin.close(descriptor)
+            throw PlannerError.storage("Служебный каталог восстановления не прошёл проверку безопасности.")
+        }
+        _ = Darwin.fchmod(descriptor,0o700)
+        return descriptor
+    }
+
+    private static func digestAndMetadata(_ descriptor:Int32) throws -> (Metadata,String) {
+        let before = try metadata(descriptor)
+        guard Darwin.lseek(descriptor,0,SEEK_SET) == 0 else {
+            throw storageError("Не удалось проверить содержимое копии")
+        }
+        var hasher = SHA256()
+        var readBytes:Int64 = 0
+        var buffer = [UInt8](repeating:0,count:128 * 1024)
+        while true {
+            try Task.checkCancellation()
+            let count = buffer.withUnsafeMutableBytes { Darwin.read(descriptor,$0.baseAddress,$0.count) }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw storageError("Не удалось проверить содержимое копии")
+            }
+            if count == 0 { break }
+            readBytes += Int64(count)
+            guard readBytes <= before.size else {
+                throw PlannerError.storage("Проверяемая копия была изменена во время чтения.")
+            }
+            buffer.withUnsafeBytes { bytes in
+                hasher.update(data:Data(bytes:bytes.baseAddress!,count:count))
+            }
+        }
+        guard readBytes == before.size,try metadata(descriptor) == before else {
+            throw PlannerError.storage("Проверяемая копия была изменена во время чтения.")
+        }
+        return (before,hasher.finalize().map { String(format:"%02x",$0) }.joined())
+    }
+
+    static func stageSQLite(_ source:URL,in directory:URL) throws -> StagedSQLiteRecoverySource {
+        guard source.isFileURL,directory.isFileURL else {
+            throw PlannerError.invalid("Выбери локальный файл SQLite.")
+        }
+        for suffix in ["-wal","-shm","-journal"] where FileManager.default.fileExists(atPath:source.path+suffix) {
+            throw PlannerError.storage("Выбран активный файл SQLite. Сначала создай согласованную резервную копию.")
+        }
+        if !FileManager.default.fileExists(atPath:directory.path) {
+            try FileManager.default.createDirectory(
+                at:directory,withIntermediateDirectories:true,
+                attributes:[.posixPermissions:0o700]
+            )
+        }
+        let directoryFD = try openDirectory(directory)
+        defer { _ = Darwin.close(directoryFD) }
+        let sourceFD = try openReadOnly(source)
+        defer { _ = Darwin.close(sourceFD) }
+        let before = try metadata(sourceFD)
+        let name = "candidate-\(UUID().uuidString).sqlite3"
+        let destinationFD = name.withCString {
+            Darwin.openat(directoryFD,$0,O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,0o600)
+        }
+        guard destinationFD >= 0 else { throw storageError("Не удалось закрепить выбранную копию") }
+        var succeeded = false
+        defer {
+            _ = Darwin.close(destinationFD)
+            if !succeeded { _ = name.withCString { Darwin.unlinkat(directoryFD,$0,0) } }
+        }
+        var copied:Int64 = 0
+        var buffer = [UInt8](repeating:0,count:128 * 1024)
+        while true {
+            try Task.checkCancellation()
+            let count = buffer.withUnsafeMutableBytes { Darwin.read(sourceFD,$0.baseAddress,$0.count) }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw storageError("Не удалось прочитать выбранную копию")
+            }
+            if count == 0 { break }
+            copied += Int64(count)
+            guard copied <= before.size else { throw PlannerError.storage("Копия изменилась во время чтения.") }
+            var offset = 0
+            while offset < count {
+                let written = buffer.withUnsafeBytes {
+                    Darwin.write(destinationFD,$0.baseAddress!.advanced(by:offset),count-offset)
+                }
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw storageError("Не удалось закрепить выбранную копию")
+                }
+                guard written > 0 else { throw PlannerError.storage("Не удалось записать выбранную копию.") }
+                offset += written
+            }
+        }
+        guard copied == before.size,try metadata(sourceFD) == before else {
+            throw PlannerError.storage("Копия была изменена во время предварительной проверки.")
+        }
+        for suffix in ["-wal","-shm","-journal"]
+            where FileManager.default.fileExists(atPath:source.path+suffix) {
+            throw PlannerError.storage(
+                "Во время чтения рядом с выбранной SQLite появился WAL или журнал. " +
+                "Создай новую согласованную резервную копию."
+            )
+        }
+        guard Darwin.fsync(destinationFD) == 0,Darwin.fsync(directoryFD) == 0 else {
+            throw storageError("Не удалось надёжно сохранить проверяемую копию")
+        }
+        let verified = try digestAndMetadata(destinationFD)
+        succeeded = true
+        return StagedSQLiteRecoverySource(
+            url:directory.appendingPathComponent(name),byteCount:verified.0.size,sha256:verified.1,
+            device:verified.0.device,inode:verified.0.inode,links:verified.0.links,
+            modifiedSeconds:verified.0.modifiedSeconds,
+            modifiedNanoseconds:verified.0.modifiedNanoseconds,
+            changedSeconds:verified.0.changedSeconds,
+            changedNanoseconds:verified.0.changedNanoseconds
+        )
+    }
+
+    static func verifySQLite(_ source:StagedSQLiteRecoverySource) throws -> URL {
+        guard source.url.lastPathComponent.hasPrefix("candidate-"),
+              source.url.pathExtension == "sqlite3",
+              source.url.deletingLastPathComponent().lastPathComponent == "Recovery Candidates" else {
+            throw PlannerError.storage("Закреплённая копия имеет неверное расположение.")
+        }
+        let descriptor = try openReadOnly(source.url)
+        defer { _ = Darwin.close(descriptor) }
+        let verified = try digestAndMetadata(descriptor)
+        let expected = Metadata(
+            device:source.device,inode:source.inode,size:source.byteCount,links:source.links,
+            modifiedSeconds:source.modifiedSeconds,modifiedNanoseconds:source.modifiedNanoseconds,
+            changedSeconds:source.changedSeconds,changedNanoseconds:source.changedNanoseconds
+        )
+        guard verified.0 == expected,verified.1 == source.sha256 else {
+            throw PlannerError.storage(
+                "Закреплённая копия была изменена после предварительной проверки. Выбери файл заново."
+            )
+        }
+        return source.url
+    }
+
+    static func discardSQLite(_ url:URL) {
+        guard url.lastPathComponent.hasPrefix("candidate-"),url.pathExtension == "sqlite3",
+              url.deletingLastPathComponent().lastPathComponent == "Recovery Candidates" else { return }
+        var info = stat()
+        guard url.withUnsafeFileSystemRepresentation({ path in
+            guard let path else { return false }
+            return Darwin.lstat(path,&info) == 0
+        }),mode_t(info.st_mode) & mode_t(S_IFMT) == mode_t(S_IFREG),
+              info.st_uid == geteuid(),info.st_nlink == 1 else { return }
+        _ = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return Int32(-1) }
+            return Darwin.unlink(path)
+        }
+        if let descriptor = try? openDirectory(url.deletingLastPathComponent()) {
+            _ = Darwin.fsync(descriptor)
+            _ = Darwin.close(descriptor)
+        }
+    }
+
+    static func discardStaleCandidates(in directory:URL,
+                                       olderThan cutoff:Date = Date().addingTimeInterval(-86_400)) {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at:directory,includingPropertiesForKeys:[.contentModificationDateKey],
+            options:[.skipsHiddenFiles]
+        ) else { return }
+        for url in urls where url.lastPathComponent.hasPrefix("candidate-") &&
+            url.pathExtension == "sqlite3" {
+            let date = try? url.resourceValues(forKeys:[.contentModificationDateKey])
+                .contentModificationDate
+            if let date,date < cutoff { discardSQLite(url) }
+        }
     }
 }
 
@@ -895,6 +1347,25 @@ private actor StoreWorker {
             throw error
         }
     }
+    /// Destructive recovery is the sole operation allowed to release the
+    /// recovery write latch. The fresh snapshot is loaded before writes are
+    /// enabled again, so a partially readable replacement never becomes live.
+    func recover<T:Sendable>(session:Int,
+                             operation:@Sendable () throws -> T,
+                             snapshot:@Sendable () throws -> StoreSnapshot) throws -> RecoveredStore<T> {
+        try requireSession(session)
+        writesAllowed = false
+        do {
+            let value = try operation()
+            let loaded = try snapshot()
+            try requireSession(session)
+            writesAllowed = true
+            return RecoveredStore(value:value,snapshot:loaded)
+        } catch {
+            if session == activeSession { writesAllowed = false }
+            throw error
+        }
+    }
 }
 
 @MainActor final class AppModel:ObservableObject {
@@ -908,10 +1379,12 @@ private actor StoreWorker {
     @Published var plan:DayPlan?
     @Published var selectedDate = Date()
     @Published var planSettings:PlanSettings
-    @Published var taskStatus = "todo"
+    @Published var taskStatus:TaskExecutionStatus = .inProgress
     @Published var projectFilter = ""
     @Published var projectPath:[ProjectRoute] = []
     @Published var search = ""
+    @Published var showGlobalSearch = false
+    @Published var pendingProjectContentRoute:ProjectContentRoute?
     @Published var editor:TaskEditorItem?
     @Published var showSettings = false
     @Published var alert:AppAlert?
@@ -926,6 +1399,15 @@ private actor StoreWorker {
     @Published var isChatBusy = false
     @Published var composer = ""
     @Published var backupPath:String?
+    @Published private(set) var automaticBackupStatus = AutomaticBackupStatus()
+    @Published private(set) var recoveryActivity:AppRecoveryActivity = .idle
+    @Published var recoveryPreview:AppRecoveryPreview?
+    @Published var recoveryReport:AppRecoveryReport?
+    @Published private(set) var projectArchiveActivity:AppProjectArchiveActivity = .idle
+    @Published var projectArchivePreview:AppProjectArchivePreview?
+    @Published var projectArchiveImportName = ""
+    @Published var projectArchiveReport:AppProjectArchiveReport?
+    @Published var projectArchiveExportProjectID:Int64?
     @Published private(set) var store:PlannerStore?
     @Published private(set) var isOpeningStore = true
     @Published private(set) var isReloading = false
@@ -946,10 +1428,15 @@ private actor StoreWorker {
     private let storeFactory:AppStoreFactory
     private let snapshotLoader:AppSnapshotLoader
     private let client:AppModelClient
+    private let recoveryClient:AppRecoveryClient
+    private let recoverySourceClient:AppRecoverySourceClient
     private let materialFileClient:ProjectMaterialFileClient
+    private let projectArchiveFileClient:PortableProjectArchiveFileClient
     private let storeWorker = StoreWorker()
     private var generation:Task<Void,Never>?
     private var toastTask:Task<Void,Never>?
+    private var automaticBackupLoop:Task<Void,Never>?
+    private var foregroundBackupTask:Task<Void,Never>?
     private var openTask:Task<Void,Never>?
     private var reloadTask:Task<Void,Never>?
     private var materialResolutionTasks:[Int64:Task<Void,Never>] = [:]
@@ -961,18 +1448,35 @@ private actor StoreWorker {
     private var planningMutationTokens:Set<UUID> = []
     private var dirtyTaskEditorID:UUID?
     private var dirtyProjectEditorIDs:Set<UUID> = []
+    private var openProjectEditorIDs:Set<UUID> = []
+    private var pendingSQLiteRestoreSource:StagedSQLiteRecoverySource?
+    private var pendingJSONImportData:Data?
+    private var recoveryRequest = 0
+    private var projectArchiveRequest = 0
+    private var pendingProjectArchiveManifest:PortableProjectArchiveManifest?
+    private var pendingExternalProjectArchiveURLs:[URL] = []
+    private var pendingExternalProjectArchiveKeys:Set<String> = []
+    private var activeExternalProjectArchiveURL:URL?
+    private var externalProjectArchiveDrainTask:Task<Void,Never>?
     private var hasLoadedSuccessfulSnapshot = false
+    private var didStartImportedMaterialScavenge = false
     init(storeURL:URL = PlannerStore.defaultURL,
          client:AppModelClient = .live(),
+         recoveryClient:AppRecoveryClient = .live,
+         recoverySourceClient:AppRecoverySourceClient = .live,
          storeFactory:@escaping AppStoreFactory = { try PlannerStore(url:$0) },
          snapshotLoader:@escaping AppSnapshotLoader = { try AppModel.loadSnapshot(from:$0,day:$1) },
          materialFileClient:ProjectMaterialFileClient = .live,
+         projectArchiveFileClient:PortableProjectArchiveFileClient = .live,
          automaticallyOpen:Bool = true) {
         self.storeURL = storeURL
         self.client = client
+        self.recoveryClient = recoveryClient
+        self.recoverySourceClient = recoverySourceClient
         self.storeFactory = storeFactory
         self.snapshotLoader = snapshotLoader
         self.materialFileClient = materialFileClient
+        self.projectArchiveFileClient = projectArchiveFileClient
         let now = Date()
         let start = min(((Calendar.current.component(.hour,from:now)*60+Calendar.current.component(.minute,from:now)+14)/15)*15,1320)
         planSettings = PlanSettings(day:PlannerClock.day(now),start:Validation.hhmm(start),end:Validation.hhmm(min(start+120,1439)))
@@ -985,26 +1489,51 @@ private actor StoreWorker {
     /// container, so only its unfinished children are actionable.
     var activeTasks:[PlannerTask] {
         tasks.filter { task in
-            guard task.status == "todo", !hasArchivedAncestor(task) else { return false }
+            guard task.status == "todo", !hasArchivedAncestor(task),
+                  projectRecord(named:task.project)?.isArchived != true else { return false }
             if task.parent_task_id != nil { return true }
             return subtasks(of:task,includeArchived:false).isEmpty
         }
     }
+    var activeProjectRecords:[PlannerProject] {
+        projectRecords.filter { !$0.isArchived }.sorted { projectNameComesBefore($0.name,$1.name) }
+    }
+    var archivedProjectRecords:[PlannerProject] {
+        projectRecords.filter(\.isArchived).sorted { lhs,rhs in
+            if lhs.archived_at != rhs.archived_at { return (lhs.archived_at ?? "") > (rhs.archived_at ?? "") }
+            return projectNameComesBefore(lhs.name,rhs.name)
+        }
+    }
+    var allProjectNames:[String] {
+        projectRecords.map(\.name).sorted(by:projectNameComesBefore)
+    }
     var projects:[String] {
-        Array(Set(projectRecords.map(\.name)).union(rootTasks.map(\.project)))
-            .sorted(by:projectNameComesBefore)
+        let activeNames = Set(activeProjectRecords.map(\.name))
+        let legacyNames = rootTasks.compactMap { task in
+            projectRecord(named:task.project) == nil ? task.project : nil
+        }
+        return Array(activeNames.union(legacyNames)).sorted(by:projectNameComesBefore)
     }
     var projectSummaries:[ProjectSummary] {
-        projects.map { project in
-            let projectTasks = rootTasks.filter { $0.project == project }
-            return ProjectSummary(
-                name:project,
-                activeCount:projectTasks.filter { $0.status == "todo" }.count,
-                completedCount:projectTasks.filter { $0.status == "done" }.count,
-                archivedCount:projectTasks.filter { $0.status == "archived" }.count,
-                remainingMinutes:activeTasks.filter { $0.project == project }.reduce(0) { $0 + $1.minutes }
-            )
-        }.sorted { projectNameComesBefore($0.name,$1.name) }
+        projects.map { projectSummary(named:$0) }
+    }
+    var archivedProjectSummaries:[ProjectSummary] {
+        archivedProjectRecords.map { projectSummary(named:$0.name) }
+    }
+    func projectSummary(named project:String) -> ProjectSummary {
+        let projectTasks = rootTasks.filter { $0.project == project }
+        let actionable = tasks.filter { task in
+            guard task.project == project,task.status == "todo",!hasArchivedAncestor(task) else { return false }
+            if task.parent_task_id != nil { return true }
+            return subtasks(of:task,includeArchived:false).isEmpty
+        }
+        return ProjectSummary(
+            name:project,
+            activeCount:projectTasks.filter { $0.status == "todo" }.count,
+            completedCount:projectTasks.filter { $0.status == "done" }.count,
+            archivedCount:projectTasks.filter { $0.status == "archived" }.count,
+            remainingMinutes:actionable.reduce(0) { $0 + $1.minutes }
+        )
     }
     var projectBreadcrumbs:[String] {
         guard page == .projects else { return [page.title] }
@@ -1039,17 +1568,111 @@ private actor StoreWorker {
         return nil
     }
     var suggestedProjectForNewTask:String {
-        if let currentProjectName { return currentProjectName }
+        if let currentProjectName,projectRecord(named:currentProjectName)?.isArchived != true {
+            return currentProjectName
+        }
         if page == .tasks, !projectFilter.isEmpty { return projectFilter }
         return "Личное"
     }
-    var filteredTasks:[PlannerTask] {
-        rootTasks.filter { t in
-            let matchingChild = subtasks(of:t,includeArchived:taskStatus == "archived").contains { child in
-                [child.title,child.result].contains { $0.localizedCaseInsensitiveContains(search) }
+    var taskListPresentation:TaskListPresentation {
+        let statuses = taskExecutionStatusesByID()
+        let archivedProjectNames = Set(projectRecords.lazy.filter(\.isArchived).map(\.name))
+        let childrenByParentID = Dictionary(grouping:tasks.compactMap { task -> PlannerTask? in
+            task.parent_task_id == nil ? nil : task
+        },by:{ $0.parent_task_id! })
+        var counts = Dictionary(uniqueKeysWithValues:TaskExecutionStatus.allCases.map { ($0,0) })
+        var rows:[TaskListRowPresentation] = []
+        for task in rootTasks {
+            guard let status = statuses[task.id],
+                  taskMatchesListContext(
+                    task,selectedStatus:status,statuses:statuses,
+                    childrenByParentID:childrenByParentID,
+                    archivedProjectNames:archivedProjectNames
+                  ) else { continue }
+            counts[status,default:0] += 1
+            guard status == taskStatus else { continue }
+            let allChildren = childrenByParentID[task.id,default:[]]
+                .sorted {
+                    let lhs = $0.subtask_position ?? Int64.max
+                    let rhs = $1.subtask_position ?? Int64.max
+                    return lhs == rhs ? $0.id < $1.id : lhs < rhs
+                }
+            let activeChildren = allChildren.filter { $0.status != "archived" }
+            let progress = TaskProgress(
+                completed:activeChildren.filter { $0.status == "done" }.count,
+                total:activeChildren.count
+            )
+            let searchableChildren = status == .archived ? allChildren : activeChildren
+            let matchingSubtask = search.isEmpty ? nil : searchableChildren.first { child in
+                [child.title,child.result].contains {
+                    $0.localizedCaseInsensitiveContains(search)
+                }
             }
-            return t.status == taskStatus && (projectFilter.isEmpty || t.project == projectFilter) &&
-            (search.isEmpty || [t.title,t.project,t.result].contains{$0.localizedCaseInsensitiveContains(search)} || matchingChild)
+            rows.append(TaskListRowPresentation(
+                task:task,executionStatus:status,subtaskProgress:progress,
+                matchingSubtask:matchingSubtask
+            ))
+        }
+        return TaskListPresentation(
+            rows:rows,statusCounts:counts,statusByTaskID:statuses
+        )
+    }
+    var filteredTasks:[PlannerTask] { taskListPresentation.rows.map(\.task) }
+    var taskStatusCounts:[TaskExecutionStatus:Int] { taskListPresentation.statusCounts }
+    var taskProjectFilters:[String] {
+        var names = projects
+        if !projectFilter.isEmpty,!names.contains(projectFilter) { names.append(projectFilter) }
+        return names.sorted(by:projectNameComesBefore)
+    }
+    func executionStatus(for task:PlannerTask) -> TaskExecutionStatus {
+        let planning = planning(for:task)
+        return taskExecutionStatus(
+            taskStatus:task.status,
+            workflowState:planning?.state ?? .automatic,
+            isBlocked:blockedState(for:task).isBlocked
+        )
+    }
+    private func taskExecutionStatusesByID() -> [Int64:TaskExecutionStatus] {
+        let tasksByID = Dictionary(uniqueKeysWithValues:tasks.map { ($0.id,$0) })
+        let planningByID = Dictionary(uniqueKeysWithValues:projectPlannings
+            .flatMap(\.task_planning).map { ($0.task_id,$0) })
+        return Dictionary(uniqueKeysWithValues:tasks.map { task in
+            let planning = planningByID[task.id]
+            let hasManualBlock = !(planning?.manual_block_reason
+                .trimmingCharacters(in:.whitespacesAndNewlines) ?? "").isEmpty
+            let hasDependencyBlock = planning?.predecessor_ids.contains {
+                tasksByID[$0]?.status != "done"
+            } ?? false
+            return (
+                task.id,
+                taskExecutionStatus(
+                    taskStatus:task.status,
+                    workflowState:planning?.state ?? .automatic,
+                    isBlocked:hasManualBlock || hasDependencyBlock
+                )
+            )
+        })
+    }
+    private func taskMatchesListContext(
+        _ task:PlannerTask,selectedStatus:TaskExecutionStatus,
+        statuses:[Int64:TaskExecutionStatus],
+        childrenByParentID:[Int64:[PlannerTask]],
+        archivedProjectNames:Set<String>
+    ) -> Bool {
+        guard statuses[task.id] == selectedStatus else { return false }
+        let belongsToArchivedProject = archivedProjectNames.contains(task.project)
+        let explicitlyBrowsingArchivedProject = selectedStatus == .archived && projectFilter == task.project
+        guard !belongsToArchivedProject || explicitlyBrowsingArchivedProject else { return false }
+        guard projectFilter.isEmpty || task.project == projectFilter else { return false }
+        guard !search.isEmpty else { return true }
+        if [task.title,task.project,task.result].contains(where:{
+            $0.localizedCaseInsensitiveContains(search)
+        }) { return true }
+        return childrenByParentID[task.id,default:[]].contains { child in
+            guard selectedStatus == .archived || child.status != "archived" else { return false }
+            return [child.title,child.result].contains {
+                $0.localizedCaseInsensitiveContains(search)
+            }
         }
     }
     var completedForSelectedDay:Int {
@@ -1063,7 +1686,28 @@ private actor StoreWorker {
     var remaining:[RemainingWork] { (plan?.remaining ?? []).filter { r in activeTasks.contains{$0.id == r.task_id} } }
     var databaseURL:URL { storeURL }
     var dataDirectory:URL { storeURL.deletingLastPathComponent() }
-    var dataReady:Bool { store != nil && startupError == nil && !isOpeningStore && !isReloading }
+    var automaticBackupDirectory:URL {
+        dataDirectory.appendingPathComponent("Backups/Automatic",isDirectory:true)
+    }
+    var recoveryBackupDirectory:URL {
+        dataDirectory.appendingPathComponent("Backups/Recovery",isDirectory:true)
+    }
+    var recoveryCandidateDirectory:URL {
+        dataDirectory.appendingPathComponent("Recovery Candidates",isDirectory:true)
+    }
+    var importedProjectMaterialsDirectory:URL {
+        dataDirectory.appendingPathComponent("Imported Materials",isDirectory:true)
+    }
+    var pendingExternalProjectArchiveOpenCount:Int { pendingExternalProjectArchiveURLs.count }
+    var dataReady:Bool {
+        store != nil && startupError == nil && !isOpeningStore && !isReloading &&
+            !recoveryActivity.blocksDataAccess && !projectArchiveActivity.blocksDataAccess
+    }
+    var canReload:Bool {
+        dataReady && recoveryActivity == .idle && recoveryPreview == nil &&
+            projectArchiveActivity == .idle && projectArchivePreview == nil &&
+            pendingStoreMutations == 0 && pendingFileOperations == 0
+    }
     /// Runtime recovery keeps the current page mounted while it contains text
     /// which exists only in SwiftUI/AppModel memory. Reopening the store would
     /// otherwise destroy that draft together with its editor hierarchy.
@@ -1073,6 +1717,91 @@ private actor StoreWorker {
         return state.hasUnsavedTaskEditorChanges ||
             state.hasUnsavedProjectEditorChanges ||
             state.hasUnsentChatText
+    }
+
+    /// Returns the first actionable reason why a destructive data operation
+    /// cannot start. Buttons stay available whenever possible so the user sees
+    /// this exact explanation instead of an unexplained disabled control.
+    func recoveryBlockerMessage(for kind:AppRecoveryKind,
+                                allowingCurrentPreview:Bool = false) -> String? {
+        if projectArchiveActivity.isBusy || projectArchivePreview != nil || projectArchiveReport != nil {
+            return "Сначала заверши операцию с архивом проекта."
+        }
+        if recoveryActivity.isBusy {
+            return "Дождись завершения текущей операции с данными."
+        }
+        if recoveryPreview != nil,!allowingCurrentPreview {
+            return "Сначала заверши или отмени уже подготовленное восстановление."
+        }
+        if isOpeningStore { return "Дождись завершения проверки локальных данных." }
+        if isReloading { return "Дождись завершения обновления данных." }
+        if hasUnsavedTaskEditorChanges {
+            return "Сначала сохрани или закрой несохранённые изменения задачи."
+        }
+        if hasUnsavedProjectEditorChanges {
+            return "Сначала сохрани или закрой несохранённые изменения проекта."
+        }
+        if editor != nil { return "Сначала закрой редактор задачи: восстановление заменит её исходные данные." }
+        if !openProjectEditorIDs.isEmpty {
+            return "Сначала закрой редактор проекта, этапа или заметки."
+        }
+        if !composer.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+            return "Сначала отправь или очисти текст сообщения помощнику."
+        }
+        if isSavingTask { return "Дождись сохранения задачи." }
+        if isSavingPlan { return "Дождись сохранения плана дня." }
+        if isSavingProject { return "Дождись сохранения проекта." }
+        if isChatBusy { return "Дождись ответа локального помощника или отмени запрос." }
+        if pendingStoreMutations > 0 || !pendingPlanningProjectIDs.isEmpty ||
+            !pendingPlanningTaskIDs.isEmpty || !pendingProjectNoteIDs.isEmpty {
+            return "Дождись сохранения текущих изменений в базе."
+        }
+        if pendingFileOperations > 0 || !pendingProjectMaterialIDs.isEmpty ||
+            !pendingProjectMaterialProjects.isEmpty {
+            return "Дождись завершения операции с материалами или файлами."
+        }
+        if kind == .jsonImport,store == nil {
+            return "JSON можно импортировать после открытия базы. Для аварийного восстановления выбери копию SQLite."
+        }
+        return nil
+    }
+
+    func projectArchiveBlockerMessage(allowingCurrentPreview:Bool = false) -> String? {
+        if recoveryActivity.isBusy || recoveryPreview != nil || recoveryReport != nil {
+            return "Сначала заверши операцию восстановления данных."
+        }
+        if projectArchiveActivity.isBusy {
+            return "Дождись завершения текущей операции с архивом проекта."
+        }
+        if projectArchivePreview != nil,!allowingCurrentPreview {
+            return "Сначала заверши или отмени уже подготовленный импорт проекта."
+        }
+        if isOpeningStore { return "Дождись завершения проверки локальных данных." }
+        if isReloading { return "Дождись завершения обновления данных." }
+        if store == nil || startupError != nil {
+            return "Сначала восстанови доступ к локальной базе."
+        }
+        if hasUnsavedTaskEditorChanges {
+            return "Сначала сохрани или закрой несохранённые изменения задачи."
+        }
+        if hasUnsavedProjectEditorChanges {
+            return "Сначала сохрани или закрой несохранённые изменения проекта."
+        }
+        if editor != nil { return "Сначала закрой редактор задачи." }
+        if !openProjectEditorIDs.isEmpty {
+            return "Сначала закрой редактор проекта, этапа или заметки."
+        }
+        if !composer.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+            return "Сначала отправь или очисти текст сообщения помощнику."
+        }
+        if isSavingTask || isSavingPlan || isSavingProject || isChatBusy || pendingStoreMutations > 0 {
+            return "Дождись сохранения текущих изменений."
+        }
+        if pendingFileOperations > 0 || !pendingProjectMaterialIDs.isEmpty ||
+            !pendingProjectMaterialProjects.isEmpty {
+            return "Дождись завершения операции с материалами или файлами."
+        }
+        return nil
     }
 
     func projectRecord(named name:String) -> PlannerProject? {
@@ -1121,9 +1850,9 @@ private actor StoreWorker {
     func projectOverviewState(named project:String,
                               today:String = PlannerClock.day()) -> ProjectOverviewState {
         let record = projectRecord(named:project)
-        let summary = projectSummaries.first { $0.name == project } ?? ProjectSummary(
+        let summary = record == nil ? ProjectSummary(
             name:project,activeCount:0,completedCount:0,archivedCount:0,remainingMinutes:0
-        )
+        ) : projectSummary(named:project)
         let planning = projectPlanning(named:project)
         let projectActionableTasks = activeTasks.filter { $0.project == project }
         let readyTasks = projectActionableTasks.filter {
@@ -1210,6 +1939,7 @@ private actor StoreWorker {
             return current.status == "done" ? "Задача уже завершена." : "Задача находится в архиве."
         }
         if let project = projectRecord(named:current.project) {
+            if project.isArchived { return "Проект находится в архиве." }
             switch project.state {
             case .active:break
             case .planned:return "Проект ещё не переведён в работу."
@@ -1298,13 +2028,17 @@ private actor StoreWorker {
         return pendingPlanningProjectIDs.contains(id)
     }
     func canMutatePlanning(project:String) -> Bool {
-        dataReady && projectRecord(named:project) != nil && !isPlanningPending(project:project)
+        dataReady && projectRecord(named:project)?.isArchived == false &&
+            !isPlanningPending(project:project)
     }
     func canMutatePlanning(project:String,taskIDs:Set<Int64>) -> Bool {
-        canMutatePlanning(project:project) && taskIDs.isDisjoint(with:pendingPlanningTaskIDs)
+        canMutatePlanning(project:project) &&
+            taskIDs.isDisjoint(with:pendingPlanningTaskIDs) &&
+            taskIDs.isDisjoint(with:pendingTaskMutationIDs)
     }
     func canMutatePlanning(task:PlannerTask) -> Bool {
-        self.task(id:task.id) != nil && canMutatePlanning(project:task.project)
+        self.task(id:task.id) != nil &&
+            canMutatePlanning(project:task.project,taskIDs:[task.id])
     }
 
     func task(id:Int64) -> PlannerTask? { tasks.first { $0.id == id } }
@@ -1329,9 +2063,13 @@ private actor StoreWorker {
         let children = subtasks(of:task)
         return TaskProgress(completed:children.filter { $0.status == "done" }.count,total:children.count)
     }
-    func isTaskMutationPending(_ task:PlannerTask) -> Bool { pendingTaskMutationIDs.contains(task.id) }
+    func isTaskMutationPending(_ task:PlannerTask) -> Bool {
+        pendingTaskMutationIDs.contains(task.id) || pendingPlanningTaskIDs.contains(task.id)
+    }
     func isTaskFamilyMutationPending(_ task:PlannerTask) -> Bool {
-        !familyTaskIDs(for:task).isDisjoint(with:pendingTaskMutationIDs)
+        let family = familyTaskIDs(for:task)
+        return !family.isDisjoint(with:pendingTaskMutationIDs) ||
+            !family.isDisjoint(with:pendingPlanningTaskIDs)
     }
     private func familyTaskIDs(for task:PlannerTask) -> Set<Int64> {
         let root = parent(of:task) ?? task
@@ -1340,6 +2078,13 @@ private actor StoreWorker {
     private func hasArchivedAncestor(_ task:PlannerTask) -> Bool {
         guard let parent = parent(of:task) else { return false }
         return parent.status == "archived"
+    }
+    private func requireActiveProject(for task:PlannerTask) -> Bool {
+        guard projectRecord(named:task.project)?.isArchived != true else {
+            alert = AppAlert(message:"Сначала восстанови проект из архива.")
+            return false
+        }
+        return true
     }
     var terminationState:PlannerTerminationState {
         PlannerTerminationState(
@@ -1354,7 +2099,8 @@ private actor StoreWorker {
             isSavingPlan:isSavingPlan,
             isChatBusy:isChatBusy,
             hasPendingStoreMutation:pendingStoreMutations > 0,
-            hasPendingFileOperation:pendingFileOperations > 0
+            hasPendingFileOperation:pendingFileOperations > 0,
+            isDataRecoveryActive:recoveryActivity.isBusy
         )
     }
     func updateTaskEditorDirty(_ dirty:Bool,editorID:UUID) {
@@ -1372,31 +2118,53 @@ private actor StoreWorker {
         hasUnsavedTaskEditorChanges = false
     }
     func updateProjectEditorDirty(_ dirty:Bool,editorID:UUID) {
+        openProjectEditorIDs.insert(editorID)
         if dirty { dirtyProjectEditorIDs.insert(editorID) }
         else { dirtyProjectEditorIDs.remove(editorID) }
         hasUnsavedProjectEditorChanges = !dirtyProjectEditorIDs.isEmpty
     }
     func projectEditorDidDisappear(editorID:UUID) {
+        openProjectEditorIDs.remove(editorID)
         dirtyProjectEditorIDs.remove(editorID)
         hasUnsavedProjectEditorChanges = !dirtyProjectEditorIDs.isEmpty
     }
     func showTasks() {
-        projectFilter = ""
-        search = ""
-        taskStatus = "todo"
+        pendingProjectContentRoute = nil
+        resetTaskFilters()
         page = .tasks
     }
+    func selectTaskStatus(_ status:TaskExecutionStatus) {
+        taskStatus = status
+        if status != .archived,!projectFilter.isEmpty,
+           projectRecord(named:projectFilter)?.isArchived == true {
+            projectFilter = ""
+        }
+    }
+    func resetTaskFilters() {
+        taskStatus = .inProgress
+        projectFilter = ""
+        search = ""
+    }
     func showProjects() {
+        pendingProjectContentRoute = nil
         projectPath = []
         page = .projects
     }
     func showProject(_ project:String) {
-        guard projects.contains(project) else { return }
+        // A pre-v3/partially loaded snapshot can still expose a project only
+        // through its tasks. Keep that legacy route usable while persisted
+        // project records (including archived ones) remain the source of truth
+        // whenever they are available.
+        guard projectRecord(named:project) != nil || tasks.contains(where:{ $0.project == project }) else {
+            return
+        }
+        pendingProjectContentRoute = nil
         projectPath = [.project(project)]
         page = .projects
     }
     func showTaskDetails(_ task:PlannerTask) {
         guard let current = tasks.first(where:{ $0.id == task.id }) else { return }
+        pendingProjectContentRoute = nil
         var path:[ProjectRoute] = [.project(current.project)]
         if let parent = parent(of:current) { path.append(.task(parent.id)) }
         path.append(.task(current.id))
@@ -1408,9 +2176,9 @@ private actor StoreWorker {
         else { showProject(task.project) }
     }
     func showArchivedTasks(in project:String) {
-        guard projects.contains(project) else { return }
+        guard projectRecord(named:project) != nil || tasks.contains(where:{ $0.project == project }) else { return }
         projectFilter = project
-        taskStatus = "archived"
+        taskStatus = .archived
         search = ""
         page = .tasks
     }
@@ -1419,6 +2187,54 @@ private actor StoreWorker {
         Task { @MainActor in
             await Task.yield()
             NotificationCenter.default.post(name:.focusTaskSearch,object:nil)
+        }
+    }
+    func presentGlobalSearch() {
+        guard dataReady else { return }
+        showGlobalSearch = true
+    }
+    func makeGlobalSearchIndex() -> GlobalSearchIndex {
+        GlobalSearchIndex(
+            projects:projectRecords,tasks:tasks,planning:projectPlannings,
+            materials:projectMaterials
+        )
+    }
+    func openGlobalSearchAction(_ action:GlobalSearchActionID) {
+        showGlobalSearch = false
+        switch action {
+        case .project(let projectID,_):
+            guard let project = projectRecords.first(where:{ $0.id == projectID }) else {
+                alert = AppAlert(message:"Проект больше не найден.")
+                return
+            }
+            showProject(project.name)
+        case .task(let taskID,_,_):
+            guard let task = task(id:taskID) else {
+                alert = AppAlert(message:"Задача больше не найдена.")
+                return
+            }
+            showTaskDetails(task)
+        case .note(let noteID,let projectID,_):
+            guard let project = projectRecords.first(where:{ $0.id == projectID }),
+                  projectPlannings.first(where:{ $0.project.id == projectID })?
+                    .notes.contains(where:{ $0.id == noteID }) == true else {
+                alert = AppAlert(message:"Заметка больше не найдена.")
+                return
+            }
+            showProject(project.name)
+            pendingProjectContentRoute = ProjectContentRoute(
+                projectName:project.name,destination:.notes,entityID:noteID
+            )
+        case .material(let materialID,let projectID,_):
+            guard let project = projectRecords.first(where:{ $0.id == projectID }),
+                  projectMaterials.contains(where:{ $0.id == materialID && $0.project_id == projectID }) else {
+                alert = AppAlert(message:"Материал больше не найден.")
+                return
+            }
+            showProject(project.name)
+            pendingProjectContentRoute = ProjectContentRoute(
+                projectName:project.name,destination:.materials,entityID:materialID
+            )
         }
     }
     func openStore() {
@@ -1449,6 +2265,8 @@ private actor StoreWorker {
                     self.startupError = nil; self.recoveryError = nil
                     if self.selectedDay == day { self.apply(snapshot,day:day,resetForm:true) }
                     else { try self.reload(resetForm:true) }
+                    self.createAutomaticBackupIfNeeded()
+                    self.startAutomaticBackupLoop()
                     await self.checkHealth()
                 } else {
                     self.enterRecovery(opened.snapshotError ?? "Не удалось прочитать содержимое базы.",store:opened.store)
@@ -1466,6 +2284,9 @@ private actor StoreWorker {
         guard let store else { throw PlannerError.storage("База не открыта. Проверь сообщение при запуске.") }
         guard startupError == nil else {
             throw PlannerError.storage("Для выхода из режима восстановления нажми «Повторить»: база будет полностью проверена и переоткрыта.")
+        }
+        guard !recoveryActivity.blocksDataAccess,recoveryPreview == nil else {
+            throw PlannerError.storage("Дождись завершения восстановления данных или закрой его предварительный просмотр.")
         }
         reloadRequest += 1
         let request = reloadRequest, session = storeSession, day = selectedDay, loader = snapshotLoader
@@ -1553,9 +2374,34 @@ private actor StoreWorker {
         tasks = snapshot.tasks; messages = snapshot.messages; plan = snapshot.plan
         if resetForm, let plan = snapshot.plan { planSettings = plan.settings }
         planSettings.day = day
-        if !projectFilter.isEmpty && !projects.contains(projectFilter) { projectFilter = "" }
+        if !projectFilter.isEmpty,
+           projectRecord(named:projectFilter) == nil,
+           !tasks.contains(where:{ $0.project == projectFilter }) {
+            projectFilter = ""
+        }
+        if let selected = projectArchiveExportProjectID,
+           !snapshot.projects.contains(where:{ $0.id == selected }) {
+            projectArchiveExportProjectID = nil
+        }
+        if projectArchiveExportProjectID == nil {
+            projectArchiveExportProjectID = snapshot.projects.sorted {
+                projectNameComesBefore($0.name,$1.name)
+            }.first?.id
+        }
         reconcileProjectPath()
         beginMaterialAvailabilityRefresh()
+        if !didStartImportedMaterialScavenge {
+            didStartImportedMaterialScavenge = true
+            let root = importedProjectMaterialsDirectory
+            let candidates = recoveryCandidateDirectory
+            let referenced = Set(snapshot.materials.map(\.last_known_path))
+            Task.detached(priority:.utility) {
+                PortableProjectArchiveFiles.scavengeManagedImports(
+                    at:root,referencedMaterialPaths:referenced
+                )
+                LiveRecoverySourceFiles.discardStaleCandidates(in:candidates)
+            }
+        }
         hasLoadedSuccessfulSnapshot = true
     }
     private func cancelPendingPlanningMutations() {
@@ -1643,7 +2489,8 @@ private actor StoreWorker {
                   self.storeSession == session,self.store === store,
                   self.projectMaterials.contains(where:{ $0.id == material.id }) else { return }
 
-            if let input = resolution.refreshedInput {
+            if let input = resolution.refreshedInput,
+               self.projectRecords.first(where:{ $0.id == material.project_id })?.isArchived != true {
                 do {
                     let refreshed = try await self.storeWorker.write(session:session) {
                         try store.refreshProjectMaterial(id:material.id,input:input)
@@ -1655,10 +2502,17 @@ private actor StoreWorker {
                     return
                 } catch {
                     guard self.storeSession == session,self.store === store else { return }
-                    if !self.enterRecoveryIfNeeded(error,store:store,session:session),action != nil {
-                        self.alert = AppAlert(message:error.localizedDescription)
+                    // The project may have been archived while the bookmark was
+                    // being resolved. Opening the already resolved local URL is
+                    // still a read-only operation, so only persistence is skipped.
+                    if self.projectRecords.first(where:{ $0.id == material.project_id })?.isArchived == true {
+                        // Continue below and publish the resolution.
+                    } else {
+                        if !self.enterRecoveryIfNeeded(error,store:store,session:session),action != nil {
+                            self.alert = AppAlert(message:error.localizedDescription)
+                        }
+                        return
                     }
-                    return
                 }
             }
 
@@ -1715,7 +2569,7 @@ private actor StoreWorker {
         return prefix + "Не удалось обработать: \(failures.count).\n" + shown + remainder
     }
     func chooseProjectMaterials(for project:String) {
-        guard dataReady,projectRecord(named:project) != nil else { return }
+        guard dataReady,projectRecord(named:project)?.isArchived == false else { return }
         guard !isProjectMaterialOperationPending(project:project) else { return }
         let panel = NSOpenPanel()
         panel.title = "Добавить материалы в проект «\(project)»"
@@ -1738,6 +2592,10 @@ private actor StoreWorker {
         }
         guard let projectRecord = projectRecord(named:project) else {
             alert = AppAlert(message:"Проект больше не найден. Обнови экран и повтори добавление.")
+            return
+        }
+        guard !projectRecord.isArchived else {
+            alert = AppAlert(message:"Сначала восстанови проект из архива, затем добавляй материалы.")
             return
         }
         guard !pendingProjectMaterialProjects.contains(projectRecord.id) else { return }
@@ -1810,6 +2668,10 @@ private actor StoreWorker {
         startProjectMaterialResolution(material,action:.reveal)
     }
     func relinkProjectMaterial(_ material:ProjectMaterial) {
+        guard projectRecords.first(where:{ $0.id == material.project_id })?.isArchived == false else {
+            alert = AppAlert(message:"Сначала восстанови проект из архива.")
+            return
+        }
         guard dataReady,!pendingProjectMaterialIDs.contains(material.id) else { return }
         let panel = NSOpenPanel()
         panel.title = "Найти «\(material.display_name)» заново"
@@ -1829,6 +2691,10 @@ private actor StoreWorker {
         }
     }
     func relinkProjectMaterial(_ material:ProjectMaterial,to url:URL) {
+        guard projectRecords.first(where:{ $0.id == material.project_id })?.isArchived == false else {
+            alert = AppAlert(message:"Сначала восстанови проект из архива.")
+            return
+        }
         guard dataReady,let store else { return }
         guard projectMaterials.contains(where:{ $0.id == material.id }),
               !pendingProjectMaterialIDs.contains(material.id) else { return }
@@ -1842,6 +2708,7 @@ private actor StoreWorker {
         projectMaterialAvailabilityByID[material.id] = .checking
         let session = storeSession
         let client = materialFileClient
+        let managedRoot = importedProjectMaterialsDirectory
         pendingProjectMaterialIDs.insert(material.id)
         pendingFileOperations += 1
         Task { [weak self] in
@@ -1862,7 +2729,17 @@ private actor StoreWorker {
             }
             do {
                 let saved = try await self.storeWorker.write(session:session) {
-                    try store.refreshProjectMaterial(id:material.id,input:input)
+                    let saved = try store.refreshProjectMaterial(id:material.id,input:input)
+                    let oldURL = URL(fileURLWithPath:material.last_known_path).standardizedFileURL
+                    let moved = saved.file_identity != material.file_identity ||
+                        URL(fileURLWithPath:saved.last_known_path).standardizedFileURL != oldURL
+                    if moved {
+                        PortableProjectArchiveFiles.removeManagedMaterialCopy(
+                            material,from:managedRoot,
+                            unlessReferencedBy:try store.allProjectMaterials()
+                        )
+                    }
+                    return saved
                 }
                 guard self.storeSession == session,self.store === store else { return }
                 self.mergeProjectMaterials([saved])
@@ -1882,10 +2759,15 @@ private actor StoreWorker {
         }
     }
     func removeProjectMaterial(_ material:ProjectMaterial) {
+        guard projectRecords.first(where:{ $0.id == material.project_id })?.isArchived == false else {
+            alert = AppAlert(message:"Сначала восстанови проект из архива.")
+            return
+        }
         guard dataReady,let store else { return }
         guard projectMaterials.contains(where:{ $0.id == material.id }),
               !pendingProjectMaterialIDs.contains(material.id) else { return }
         let session = storeSession
+        let managedRoot = importedProjectMaterialsDirectory
         pendingProjectMaterialIDs.insert(material.id)
         pendingStoreMutations += 1
         Task { [weak self] in
@@ -1897,6 +2779,10 @@ private actor StoreWorker {
             do {
                 try await self.storeWorker.write(session:session) {
                     try store.removeProjectMaterial(id:material.id)
+                    PortableProjectArchiveFiles.removeManagedMaterialCopy(
+                        material,from:managedRoot,
+                        unlessReferencedBy:try store.allProjectMaterials()
+                    )
                 }
                 guard self.storeSession == session,self.store === store else { return }
                 self.materialResolutionTasks[material.id]?.cancel()
@@ -1926,7 +2812,9 @@ private actor StoreWorker {
             if projectPath != corrected { projectPath = corrected }
             return
         }
-        if case .project(let project) = projectPath.last, !projects.contains(project) { projectPath = [] }
+        if case .project(let project) = projectPath.last, projectRecord(named:project) == nil {
+            projectPath = []
+        }
     }
     func selectDate(_ date:Date) {
         selectedDate = date
@@ -1952,6 +2840,10 @@ private actor StoreWorker {
     func newTask(project:String? = nil) {
         guard dataReady else { return }
         let preferredProject = project ?? suggestedProjectForNewTask
+        guard projectRecord(named:preferredProject)?.isArchived != true else {
+            alert = AppAlert(message:"Сначала восстанови проект из архива, затем добавляй в него задачи.")
+            return
+        }
         editor = TaskEditorItem(input:TaskInput(project:preferredProject))
     }
     @discardableResult func saveProject(
@@ -1962,6 +2854,9 @@ private actor StoreWorker {
         }
         if let project,projectRecords.contains(where:{ $0.id == project.id }) == false {
             throw PlannerError.invalid("Проект не найден.")
+        }
+        if let project,project.isArchived {
+            throw PlannerError.invalid("Сначала восстанови проект из архива, затем меняй его настройки.")
         }
         guard !isSavingProject else {
             throw PlannerError.invalid("Другой проект уже сохраняется.")
@@ -1989,8 +2884,58 @@ private actor StoreWorker {
             throw error
         }
     }
+    @discardableResult func setProjectArchived(_ project:PlannerProject,
+                                                isArchived:Bool) async throws -> PlannerProject {
+        guard dataReady,projectRecords.contains(where:{ $0.id == project.id }) else {
+            throw PlannerError.invalid("Проект больше не найден.")
+        }
+        guard project.isArchived != isArchived else { return project }
+        let changed = try await mutateProjectSlice(projectID:project.id) { store in
+            try store.setProjectArchived(id:project.id,isArchived:isArchived)
+        }
+        reconcileProjectReferences(previous:project,current:changed.project)
+        if isArchived,currentProjectName == changed.project.name { showProjects() }
+        notify(isArchived ? "Проект перемещён в архив" : "Проект восстановлен из архива")
+        return changed.project
+    }
+    @discardableResult func duplicateProject(_ project:PlannerProject) async throws -> PlannerProject {
+        guard dataReady,let store,
+              projectRecords.contains(where:{ $0.id == project.id }) else {
+            throw PlannerError.invalid("Проект больше не найден.")
+        }
+        guard !isSavingProject else {
+            throw PlannerError.invalid("Другой проект уже сохраняется.")
+        }
+        let session = storeSession
+        isSavingProject = true
+        pendingStoreMutations += 1
+        defer {
+            isSavingProject = false
+            pendingStoreMutations = max(0,pendingStoreMutations-1)
+        }
+        do {
+            let copied = try await storeWorker.write(session:session) {
+                try store.duplicateProject(projectID:project.id)
+            }
+            guard storeSession == session,self.store === store else { throw CancellationError() }
+            mergeProjectPlanning(copied.planning)
+            mergeProjectMaterials(copied.materials)
+            for material in copied.materials {
+                startProjectMaterialResolution(
+                    material,action:nil,countsAsFileOperation:false
+                )
+            }
+            showProject(copied.importedName)
+            notify("Копия проекта «\(copied.importedName)» создана")
+            return copied.planning.project
+        } catch {
+            _ = enterRecoveryIfNeeded(error,store:store,session:session)
+            throw error
+        }
+    }
     func newSubtask(for parent:PlannerTask) {
-        guard dataReady, parent.parent_task_id == nil, parent.status == "todo" else { return }
+        guard dataReady,projectRecord(named:parent.project)?.isArchived != true,
+              parent.parent_task_id == nil,parent.status == "todo" else { return }
         editor = TaskEditorItem(
             parentTaskID:parent.id,
             input:TaskInput(
@@ -2003,6 +2948,10 @@ private actor StoreWorker {
     }
     func edit(_ task:PlannerTask) {
         guard dataReady else { return }
+        guard projectRecord(named:task.project)?.isArchived != true else {
+            alert = AppAlert(message:"Задачи архивного проекта доступны только для просмотра. Сначала восстанови проект.")
+            return
+        }
         let taskPlanning = planning(for:task)
         let blockingPredecessors = predecessors(of:task).filter { $0.status != "done" }
         let isBlocked = !(taskPlanning?.manual_block_reason.trimmingCharacters(in:.whitespacesAndNewlines) ?? "").isEmpty ||
@@ -2028,6 +2977,17 @@ private actor StoreWorker {
     func save(_ input:TaskInput,editor item:TaskEditorItem,
               stateChange:TaskStateChange? = nil) async throws {
         guard dataReady, let store else { throw PlannerError.storage("Данные сейчас доступны только для восстановления.") }
+        if let current = item.taskID.flatMap({ task(id:$0) }),
+           projectRecord(named:current.project)?.isArchived == true {
+            throw PlannerError.invalid("Сначала восстанови проект из архива, затем меняй задачу.")
+        }
+        if let parent = item.parentTaskID.flatMap({ task(id:$0) }),
+           projectRecord(named:parent.project)?.isArchived == true {
+            throw PlannerError.invalid("Сначала восстанови проект из архива, затем добавляй подзадачи.")
+        }
+        if projectRecord(named:input.project)?.isArchived == true {
+            throw PlannerError.invalid("Нельзя сохранить задачу в архивный проект.")
+        }
         let session = storeSession
         guard !isSavingTask else { return }
         isSavingTask = true
@@ -2048,9 +3008,7 @@ private actor StoreWorker {
             throw PlannerError.storage("Хранилище было переоткрыто. Обнови данные и проверь задачу.")
         }
         if item.taskID == nil, item.parentTaskID == nil {
-            taskStatus = "todo"
-            projectFilter = ""
-            search = ""
+            resetTaskFilters()
         }
         editor = nil
         do { try reload() } catch { alert = AppAlert(message:"Задача сохранена, но обновить экран не удалось: \(error.localizedDescription)") }
@@ -2058,7 +3016,8 @@ private actor StoreWorker {
     }
     private func mutate(taskIDs:Set<Int64> = [],_ operation:@escaping @Sendable (PlannerStore) throws -> Void,successMessage:String? = nil) {
         guard dataReady, let store else { alert = AppAlert(message:"Данные сейчас доступны только для восстановления."); return }
-        guard taskIDs.isDisjoint(with:pendingTaskMutationIDs) else { return }
+        guard taskIDs.isDisjoint(with:pendingTaskMutationIDs),
+              taskIDs.isDisjoint(with:pendingPlanningTaskIDs) else { return }
         let session = storeSession
         pendingStoreMutations += 1
         pendingTaskMutationIDs.formUnion(taskIDs)
@@ -2104,13 +3063,13 @@ private actor StoreWorker {
     private func reconcileProjectReferences(previous:PlannerProject?,current:PlannerProject) {
         guard let previous else { return }
         let renamed = previous.name != current.name
-        let schedulingChanged = previous.state != current.state
+        let schedulingChanged = previous.state != current.state || previous.isArchived != current.isArchived
         guard renamed || schedulingChanged else { return }
         if renamed {
             if projectFilter == previous.name { projectFilter = current.name }
             if planSettings.project == previous.name { planSettings.project = current.name }
         }
-        if current.state != .active,planSettings.project == current.name {
+        if (current.state != .active || current.isArchived),planSettings.project == current.name {
             planSettings.project = ""
         }
         if let plan,
@@ -2133,6 +3092,7 @@ private actor StoreWorker {
         }
         guard !pendingPlanningProjectIDs.contains(projectID),
               taskIDs.isDisjoint(with:pendingPlanningTaskIDs),
+              taskIDs.isDisjoint(with:pendingTaskMutationIDs),
               noteIDs.isDisjoint(with:pendingProjectNoteIDs) else {
             throw PlannerError.invalid("Изменение этого проекта уже сохраняется.")
         }
@@ -2177,7 +3137,8 @@ private actor StoreWorker {
             return
         }
         guard !pendingPlanningProjectIDs.contains(projectID),
-              taskIDs.isDisjoint(with:pendingPlanningTaskIDs) else { return }
+              taskIDs.isDisjoint(with:pendingPlanningTaskIDs),
+              taskIDs.isDisjoint(with:pendingTaskMutationIDs) else { return }
         let token = UUID()
         let session = storeSession
         planningMutationTokens.insert(token)
@@ -2528,6 +3489,7 @@ private actor StoreWorker {
     func rescheduleTask(_ task:PlannerTask,byDays days:Int) {
         guard days != 0 else { return }
         let current = self.task(id:task.id) ?? task
+        guard requireActiveProject(for:current) else { return }
         guard planningInterval(for:current).shifted(byDays:days) != nil,
               let project = projectRecord(named:current.project) else {
             alert = AppAlert(message:"Перенести можно только задачу с корректным сроком или интервалом.")
@@ -2539,6 +3501,7 @@ private actor StoreWorker {
         },successMessage:days > 0 ? "Задача перенесена позже" : "Задача перенесена раньше")
     }
     func toggle(_ task:PlannerTask) {
+        guard requireActiveProject(for:task) else { return }
         if task.parent_task_id == nil, task.status == "todo" {
             let unfinished = subtasks(of:task).filter { $0.status == "todo" }
             if !unfinished.isEmpty {
@@ -2550,25 +3513,28 @@ private actor StoreWorker {
         let reopensParent = task.status == "done" && parent(of:task)?.status == "done"
         let stateChange:TaskStateChange = task.status == "done" ? .inProgress : .completed
         mutate(taskIDs:affected,{ store in
-            try store.updateTask(id:task.id,input:task.input,stateChange:stateChange)
+            try store.changeTaskState(id:task.id,change:stateChange)
         },successMessage:reopensParent ? "Подзадача и родительская задача снова в работе"
           : task.status == "done" ? (task.parent_task_id == nil ? "Задача снова в работе" : "Подзадача снова в работе")
           : task.parent_task_id == nil ? "Готово. Результат отмечен" : "Подзадача выполнена")
     }
     func archive(_ task:PlannerTask) {
+        guard requireActiveProject(for:task) else { return }
         mutate(taskIDs:familyTaskIDs(for:task),{
-            try $0.updateTask(id:task.id,input:task.input,stateChange:.archived)
+            try $0.changeTaskState(id:task.id,change:.archived)
         },
                successMessage:task.parent_task_id == nil ? "Задача перемещена в архив" : "Подзадача перемещена в архив")
     }
     func restore(_ task:PlannerTask) {
+        guard requireActiveProject(for:task) else { return }
         let affected = familyTaskIDs(for:task)
         mutate(taskIDs:affected,{
-            try $0.updateTask(id:task.id,input:task.input,stateChange:.inProgress)
+            try $0.changeTaskState(id:task.id,change:.restored)
         },
-               successMessage:task.parent_task_id == nil ? "Задача возвращена в работу" : "Подзадача возвращена в работу")
+               successMessage:task.parent_task_id == nil ? "Задача восстановлена из архива" : "Подзадача восстановлена из архива")
     }
     func moveSubtask(_ task:PlannerTask,direction:Int) {
+        guard requireActiveProject(for:task) else { return }
         guard let parentID = task.parent_task_id else { return }
         let siblings = subtasks(of:task)
         guard let current = siblings.firstIndex(where:{ $0.id == task.id }) else { return }
@@ -2712,6 +3678,788 @@ private actor StoreWorker {
         }
     }
     func cancelGeneration() { generation?.cancel() }
+
+    func chooseSQLiteRestore() {
+        guard beginRecoverySelection(kind:.sqliteRestore) else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Выбери резервную копию SQLite"
+        panel.message = "Сначала Планировщик проверит копию и покажет, какие данные будут восстановлены."
+        panel.prompt = "Проверить копию"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = true
+        panel.allowedContentTypes = [UTType(filenameExtension:"sqlite3") ?? .data]
+        panel.begin { [weak self] response in
+            guard response == .OK,let url = panel.url else { return }
+            Task { @MainActor [weak self] in self?.inspectSQLiteRestore(at:url) }
+        }
+    }
+
+    func chooseJSONImport() {
+        guard beginRecoverySelection(kind:.jsonImport) else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Выбери экспорт Планировщика"
+        panel.message = "JSON заменит текущие данные после проверки и отдельного подтверждения."
+        panel.prompt = "Проверить JSON"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = true
+        panel.allowedContentTypes = [.json]
+        panel.begin { [weak self] response in
+            guard response == .OK,let url = panel.url else { return }
+            Task { @MainActor [weak self] in self?.inspectJSONImport(at:url) }
+        }
+    }
+
+    private func beginRecoverySelection(kind:AppRecoveryKind) -> Bool {
+        if let blocker = recoveryBlockerMessage(for:kind) {
+            alert = AppAlert(message:blocker)
+            return false
+        }
+        recoveryReport = nil
+        return true
+    }
+
+    func inspectSQLiteRestore(at url:URL) {
+        guard beginRecoverySelection(kind:.sqliteRestore) else { return }
+        guard url.standardizedFileURL != storeURL.standardizedFileURL else {
+            alert = AppAlert(message:"Рабочую базу нельзя использовать как собственную резервную копию.")
+            return
+        }
+        recoveryRequest += 1
+        let request = recoveryRequest
+        let client = recoveryClient,sourceClient = recoverySourceClient
+        let candidateDirectory = recoveryCandidateDirectory
+        let sourceName = url.lastPathComponent
+        recoveryActivity = .inspecting(.sqliteRestore)
+        pendingFileOperations += 1
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.pendingFileOperations = max(0,self.pendingFileOperations-1)
+                if self.recoveryRequest == request {
+                    if self.recoveryActivity == .inspecting(.sqliteRestore) { self.recoveryActivity = .idle }
+                }
+            }
+            var stagedSource:StagedSQLiteRecoverySource?
+            do {
+                let result = try await Task.detached(priority:.userInitiated) {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    let staged = try sourceClient.stageSQLite(url,candidateDirectory)
+                    do {
+                        _ = try sourceClient.verifySQLite(staged)
+                        return (staged,try client.inspectSQLite(staged))
+                    }
+                    catch { sourceClient.discardSQLite(staged); throw error }
+                }.value
+                stagedSource = result.0
+                guard self.recoveryRequest == request else {
+                    sourceClient.discardSQLite(result.0)
+                    return
+                }
+                let inspected = result.1
+                var warnings = [
+                    "Текущая база будет сохранена в аварийную копию перед заменой.",
+                    "Копия SQLite восстанавливает защищённые ссылки на материалы, но не копирует сами исходные файлы."
+                ]
+                if inspected.requiresMigration {
+                    warnings.insert(
+                        "Копия будет безопасно обновлена со схемы v\(inspected.sourceVersion) до v\(inspected.finalVersion).",
+                        at:0
+                    )
+                }
+                self.pendingSQLiteRestoreSource = result.0
+                self.pendingJSONImportData = nil
+                self.recoveryPreview = AppRecoveryPreview(
+                    kind:.sqliteRestore,sourceName:sourceName,summary:inspected.summary,
+                    versionText:"SQLite v\(inspected.sourceVersion) → v\(inspected.finalVersion)",
+                    warnings:warnings
+                )
+            } catch is CancellationError {
+                if let stagedSource { sourceClient.discardSQLite(stagedSource) }
+                return
+            } catch {
+                if let stagedSource { sourceClient.discardSQLite(stagedSource) }
+                guard self.recoveryRequest == request else { return }
+                self.alert = AppAlert(message:"Копия не прошла проверку. Текущие данные не изменены.\n\n\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func inspectJSONImport(at url:URL) {
+        guard beginRecoverySelection(kind:.jsonImport),let store else { return }
+        recoveryRequest += 1
+        let request = recoveryRequest, session = storeSession
+        let client = recoveryClient, worker = storeWorker
+        recoveryActivity = .inspecting(.jsonImport)
+        pendingFileOperations += 1
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.pendingFileOperations = max(0,self.pendingFileOperations-1)
+                if self.recoveryRequest == request {
+                    if self.recoveryActivity == .inspecting(.jsonImport) { self.recoveryActivity = .idle }
+                }
+            }
+            do {
+                let data = try await Task.detached(priority:.userInitiated) {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    let values = try url.resourceValues(forKeys:[.fileSizeKey,.isRegularFileKey])
+                    guard values.isRegularFile == true else {
+                        throw PlannerError.invalid("Можно импортировать только обычный JSON-файл.")
+                    }
+                    if let size = values.fileSize,size > 100 * 1024 * 1024 {
+                        throw PlannerError.invalid("JSON больше 100 МБ. Импорт безопасно остановлен.")
+                    }
+                    return try Data(contentsOf:url,options:.mappedIfSafe)
+                }.value
+                let inspected = try await worker.read(session:session) {
+                    try client.inspectJSON(store,data)
+                }
+                guard self.recoveryRequest == request,self.storeSession == session,self.store === store else { return }
+                var warnings = inspected.warnings
+                warnings.insert("Импорт полностью заменит текущую базу после создания аварийной копии.",at:0)
+                if inspected.omittedMaterialLinks > 0 {
+                    warnings.append(
+                        "\(inspected.omittedMaterialLinks) ссылок на материалы не будут восстановлены: безопасный JSON не содержит локальные пути и закладки."
+                    )
+                }
+                self.pendingSQLiteRestoreSource = nil
+                self.pendingJSONImportData = data
+                self.recoveryPreview = AppRecoveryPreview(
+                    kind:.jsonImport,sourceName:url.lastPathComponent,summary:inspected.summary,
+                    versionText:"Формат JSON v\(inspected.formatVersion)",warnings:warnings
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.recoveryRequest == request else { return }
+                self.alert = AppAlert(message:"JSON не прошёл проверку. Текущие данные не изменены.\n\n\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func cancelRecoveryPreview() {
+        guard recoveryActivity == .idle else { return }
+        recoveryRequest += 1
+        if let staged = pendingSQLiteRestoreSource { recoverySourceClient.discardSQLite(staged) }
+        recoveryPreview = nil
+        pendingSQLiteRestoreSource = nil
+        pendingJSONImportData = nil
+    }
+
+    func dismissRecoveryReport() {
+        recoveryReport = nil
+        createAutomaticBackupIfNeeded()
+    }
+
+    func confirmRecoveryPreview() {
+        guard let preview = recoveryPreview else { return }
+        if let blocker = recoveryBlockerMessage(for:preview.kind,allowingCurrentPreview:true) {
+            alert = AppAlert(message:blocker)
+            return
+        }
+        switch preview.kind {
+        case .sqliteRestore:
+            guard let source = pendingSQLiteRestoreSource else {
+                alert = AppAlert(message:"Выбранная копия больше недоступна. Выбери её заново.")
+                cancelRecoveryPreview()
+                return
+            }
+            applySQLiteRestore(from:source,preview:preview)
+        case .jsonImport:
+            guard let data = pendingJSONImportData,let store else {
+                alert = AppAlert(message:"Проверенные данные импорта больше недоступны. Выбери JSON заново.")
+                cancelRecoveryPreview()
+                return
+            }
+            applyJSONImport(data,store:store,preview:preview)
+        }
+    }
+
+    private func beginDataReplacement(kind:AppRecoveryKind) -> (request:Int,session:Int) {
+        recoveryRequest += 1
+        openRequest += 1
+        reloadRequest += 1
+        storeSession += 1
+        let request = recoveryRequest, session = storeSession
+        recoveryPreview = nil
+        pendingSQLiteRestoreSource = nil
+        pendingJSONImportData = nil
+        recoveryActivity = .applying(kind)
+        pendingFileOperations += 1
+        openTask?.cancel()
+        reloadTask?.cancel()
+        generation?.cancel()
+        cancelMaterialResolutions()
+        cancelPendingPlanningMutations()
+        isReloading = false
+        return (request,session)
+    }
+
+    private func applySQLiteRestore(from source:StagedSQLiteRecoverySource,
+                                    preview:AppRecoveryPreview) {
+        let currentStore = store
+        let state = beginDataReplacement(kind:.sqliteRestore)
+        let client = recoveryClient,sourceClient = recoverySourceClient
+        let worker = storeWorker,loader = snapshotLoader
+        let target = storeURL, emergencyDirectory = recoveryBackupDirectory, day = selectedDay
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                sourceClient.discardSQLite(source)
+                self.pendingFileOperations = max(0,self.pendingFileOperations-1)
+                if self.recoveryRequest == state.request,
+                   self.recoveryActivity == .applying(.sqliteRestore) {
+                    self.recoveryActivity = .idle
+                }
+            }
+            await worker.beginSession(state.session)
+            do {
+                let result:SQLiteRestoreResult
+                let loaded:StoreSnapshot?
+                if let currentStore {
+                    let recovered = try await worker.recover(
+                        session:state.session,
+                        operation:{
+                            _ = try sourceClient.verifySQLite(source)
+                            return try client.restoreSQLite(currentStore,target,source,emergencyDirectory)
+                        },
+                        snapshot:{ try loader(currentStore,day) }
+                    )
+                    result = recovered.value
+                    loaded = recovered.snapshot
+                } else {
+                    result = try await Task.detached(priority:.userInitiated) {
+                        _ = try sourceClient.verifySQLite(source)
+                        return try client.restoreSQLite(nil,target,source,emergencyDirectory)
+                    }.value
+                    loaded = nil
+                }
+                guard self.recoveryRequest == state.request,self.storeSession == state.session else { return }
+                if let loaded {
+                    self.startupError = nil
+                    self.recoveryError = nil
+                    self.apply(loaded,day:day,resetForm:true)
+                }
+                self.recoveryReport = AppRecoveryReport(
+                    kind:.sqliteRestore,summary:result.restored,
+                    emergencyBackupURL:result.emergencyBackupURL,warnings:preview.warnings
+                )
+                self.notify("Данные восстановлены из копии")
+                if currentStore == nil { self.openStore() }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.recoveryRequest == state.request,self.storeSession == state.session else { return }
+                self.alert = AppAlert(message:
+                    "Восстановление не завершено. Планировщик сохранил или вернул исходную базу.\n\n\(error.localizedDescription)"
+                )
+                if currentStore != nil {
+                    self.recoveryActivity = .idle
+                    self.openStore()
+                }
+            }
+        }
+    }
+
+    private func applyJSONImport(_ data:Data,store:PlannerStore,preview:AppRecoveryPreview) {
+        let state = beginDataReplacement(kind:.jsonImport)
+        let client = recoveryClient, worker = storeWorker, loader = snapshotLoader
+        let emergencyDirectory = recoveryBackupDirectory, day = selectedDay
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.pendingFileOperations = max(0,self.pendingFileOperations-1)
+                if self.recoveryRequest == state.request,
+                   self.recoveryActivity == .applying(.jsonImport) {
+                    self.recoveryActivity = .idle
+                }
+            }
+            await worker.beginSession(state.session)
+            do {
+                let recovered = try await worker.recover(
+                    session:state.session,
+                    operation:{ try client.replaceJSON(store,data,emergencyDirectory) },
+                    snapshot:{ try loader(store,day) }
+                )
+                guard self.recoveryRequest == state.request,self.storeSession == state.session,self.store === store else { return }
+                self.startupError = nil
+                self.recoveryError = nil
+                self.apply(recovered.snapshot,day:day,resetForm:true)
+                var warnings = recovered.value.warnings
+                if recovered.value.omittedMaterialLinks > 0,
+                   !warnings.contains(where:{ $0.contains("материал") }) {
+                    warnings.append("Ссылки на \(recovered.value.omittedMaterialLinks) материалов не импортированы.")
+                }
+                self.recoveryReport = AppRecoveryReport(
+                    kind:.jsonImport,summary:recovered.value.imported,
+                    emergencyBackupURL:recovered.value.emergencyBackupURL,warnings:warnings
+                )
+                self.notify("Данные импортированы из JSON")
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.recoveryRequest == state.request,self.storeSession == state.session,self.store === store else { return }
+                self.alert = AppAlert(message:
+                    "Импорт не завершён. Планировщик сохранил или вернул исходную базу.\n\n\(error.localizedDescription)"
+                )
+                self.recoveryActivity = .idle
+                self.openStore()
+            }
+        }
+    }
+
+    func createAutomaticBackupNow() { createAutomaticBackupIfNeeded(force:true) }
+
+    func applicationDidBecomeActive() {
+        if canReload { perform { try reload() } }
+        foregroundBackupTask?.cancel()
+        foregroundBackupTask = Task { [weak self] in
+            for _ in 0..<120 {
+                guard let self,!Task.isCancelled else { return }
+                if !self.isOpeningStore,!self.isReloading,
+                   self.recoveryActivity == .idle,self.projectArchiveActivity == .idle,
+                   self.pendingFileOperations == 0 {
+                    self.createAutomaticBackupIfNeeded()
+                    return
+                }
+                try? await Task.sleep(nanoseconds:250_000_000)
+            }
+        }
+    }
+
+    private func startAutomaticBackupLoop() {
+        guard automaticBackupLoop == nil else { return }
+        automaticBackupLoop = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds:3_600_000_000_000) }
+                catch { return }
+                guard let self else { return }
+                self.createAutomaticBackupIfNeeded()
+            }
+        }
+    }
+
+    func createAutomaticBackupIfNeeded(force:Bool = false) {
+        guard let store,startupError == nil,!isOpeningStore,!isReloading else {
+            if force { alert = AppAlert(message:"База ещё не готова к резервному копированию.") }
+            return
+        }
+        if force,let blocker = recoveryBlockerMessage(for:.sqliteRestore) {
+            alert = AppAlert(message:blocker)
+            return
+        }
+        guard recoveryActivity == .idle,recoveryPreview == nil,recoveryReport == nil,
+              projectArchiveActivity == .idle,projectArchivePreview == nil,
+              projectArchiveReport == nil,
+              pendingFileOperations == 0 else { return }
+        let session = storeSession, client = recoveryClient, worker = storeWorker
+        let directory = automaticBackupDirectory
+        let policy = force
+            ? AutomaticBackupPolicy(minimumInterval:0,maximumCount:AutomaticBackupPolicy.standard.maximumCount)
+            : .standard
+        recoveryActivity = .automaticBackup
+        automaticBackupStatus.isRunning = true
+        automaticBackupStatus.lastError = nil
+        pendingFileOperations += 1
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.pendingFileOperations = max(0,self.pendingFileOperations-1)
+                self.automaticBackupStatus.isRunning = false
+                if self.recoveryActivity == .automaticBackup { self.recoveryActivity = .idle }
+            }
+            do {
+                let result = try await worker.read(session:session) {
+                    try client.automaticBackup(store,directory,policy,Date())
+                }
+                guard self.storeSession == session,self.store === store else { return }
+                switch result {
+                case .created(let url,_):
+                    self.automaticBackupStatus.lastURL = url
+                    self.automaticBackupStatus.lastSuccess = Date()
+                    if force { self.notify("Автоматическая копия создана") }
+                case .skipped(let latest):
+                    self.automaticBackupStatus.lastURL = latest
+                    self.automaticBackupStatus.lastSuccess = latest.flatMap(self.fileModificationDate)
+                    if force { self.notify("Актуальная резервная копия уже существует") }
+                }
+                self.automaticBackupStatus.retainedCount = self.automaticBackupCount()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.storeSession == session,self.store === store else { return }
+                self.automaticBackupStatus.lastError = error.localizedDescription
+                if force { self.alert = AppAlert(message:error.localizedDescription) }
+            }
+        }
+    }
+
+    private func fileModificationDate(_ url:URL) -> Date? {
+        try? url.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate
+    }
+
+    private func automaticBackupCount() -> Int {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at:automaticBackupDirectory,
+            includingPropertiesForKeys:[.isRegularFileKey],options:[.skipsHiddenFiles]
+        ) else { return 0 }
+        return urls.filter {
+            $0.lastPathComponent.hasPrefix("automatic-") &&
+                $0.pathExtension.lowercased() == "sqlite3" &&
+                ((try? $0.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile) == true)
+        }.count
+    }
+
+    func exportProjectArchive(projectID:Int64) {
+        if let blocker = projectArchiveBlockerMessage() {
+            alert = AppAlert(message:blocker)
+            return
+        }
+        guard let store,let project = projectRecords.first(where:{ $0.id == projectID }) else {
+            alert = AppAlert(message:"Проект для экспорта больше не найден.")
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "Экспорт проекта"
+        panel.message = "Архив включает структуру проекта и отдельные копии его материалов."
+        panel.prompt = "Экспортировать"
+        panel.nameFieldStringValue = safeProjectArchiveFileName(project.name) + ".andreyproject"
+        panel.allowedContentTypes = [.andreyPlannerProjectArchive]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK,let url = panel.url else { return }
+
+        projectArchiveRequest += 1
+        let request = projectArchiveRequest,session = storeSession
+        let worker = storeWorker,fileClient = projectArchiveFileClient
+        let materialClient = materialFileClient
+        projectArchiveReport = nil
+        projectArchiveActivity = .exporting
+        pendingFileOperations += 1
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.pendingFileOperations = max(0,self.pendingFileOperations-1)
+                if self.projectArchiveRequest == request,self.projectArchiveActivity == .exporting {
+                    self.projectArchiveActivity = .idle
+                }
+            }
+            do {
+                let export = try await worker.read(session:session) {
+                    try store.portableProjectExport(projectID:projectID)
+                }
+                _ = try await Task.detached(priority:.userInitiated) {
+                    try Task.checkCancellation()
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    return try fileClient.export(
+                        export.record,export.sourceMaterials,url,materialClient.resolve
+                    )
+                }.value
+                guard self.projectArchiveRequest == request,self.storeSession == session,
+                      self.store === store else { return }
+                self.notify("Архив проекта «\(project.name)» сохранён")
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.projectArchiveRequest == request else { return }
+                self.alert = AppAlert(message:"Не удалось экспортировать проект.\n\n\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func chooseProjectArchiveImport() {
+        if let blocker = projectArchiveBlockerMessage() {
+            alert = AppAlert(message:blocker)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "Выбери архив проекта"
+        panel.message = "Планировщик проверит структуру и материалы до добавления нового проекта."
+        panel.prompt = "Проверить архив"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = true
+        panel.allowedContentTypes = [.andreyPlannerProjectArchive]
+        panel.begin { [weak self] response in
+            guard response == .OK,let url = panel.url else { return }
+            Task { @MainActor [weak self] in self?.inspectProjectArchive(at:url) }
+        }
+    }
+
+    /// Finder may send a package while the store is still opening or while a
+    /// recovery dialog owns the data. Queue it instead of bypassing those
+    /// guards; inspection is read-only and import still requires the normal
+    /// explicit confirmation dialog.
+    func enqueueExternalProjectArchives(_ urls:[URL]) {
+        var rejected = false
+        for url in urls {
+            guard url.isFileURL,
+                  url.pathExtension.caseInsensitiveCompare("andreyproject") == .orderedSame else {
+                rejected = true
+                continue
+            }
+            let key = externalProjectArchiveKey(url)
+            guard !pendingExternalProjectArchiveKeys.contains(key),
+                  activeExternalProjectArchiveURL.map(externalProjectArchiveKey) != key else { continue }
+            pendingExternalProjectArchiveKeys.insert(key)
+            pendingExternalProjectArchiveURLs.append(url)
+        }
+        if rejected {
+            alert = AppAlert(message:
+                "Планировщик может открыть из Finder только архив проекта с расширением .andreyproject."
+            )
+        }
+        scheduleExternalProjectArchiveDrain()
+    }
+
+    private func externalProjectArchiveKey(_ url:URL) -> String {
+        url.standardizedFileURL.path
+    }
+
+    private func scheduleExternalProjectArchiveDrain() {
+        guard externalProjectArchiveDrainTask == nil,!pendingExternalProjectArchiveURLs.isEmpty else { return }
+        externalProjectArchiveDrainTask = Task { [weak self] in
+            while !Task.isCancelled {
+                if self?.drainNextExternalProjectArchiveIfPossible() != false { return }
+                try? await Task.sleep(nanoseconds:200_000_000)
+            }
+            self?.externalProjectArchiveDrainTask = nil
+        }
+    }
+
+    /// Returns true when this drain task has either consumed its next URL or
+    /// has no work left. Returning false keeps it parked behind the active
+    /// startup/recovery/editor state without retaining AppModel across sleep.
+    private func drainNextExternalProjectArchiveIfPossible() -> Bool {
+        guard !pendingExternalProjectArchiveURLs.isEmpty else {
+            externalProjectArchiveDrainTask = nil
+            return true
+        }
+        guard alert == nil,projectArchiveBlockerMessage() == nil else { return false }
+        let url = pendingExternalProjectArchiveURLs.removeFirst()
+        pendingExternalProjectArchiveKeys.remove(externalProjectArchiveKey(url))
+        activeExternalProjectArchiveURL = url
+        externalProjectArchiveDrainTask = nil
+        inspectProjectArchive(at:url)
+        return true
+    }
+
+    private func finishExternalProjectArchive(_ url:URL? = nil) {
+        guard let active = activeExternalProjectArchiveURL else { return }
+        if let url,externalProjectArchiveKey(active) != externalProjectArchiveKey(url) { return }
+        activeExternalProjectArchiveURL = nil
+        scheduleExternalProjectArchiveDrain()
+    }
+
+    func inspectProjectArchive(at url:URL) {
+        if let blocker = projectArchiveBlockerMessage() {
+            alert = AppAlert(message:blocker)
+            return
+        }
+        projectArchiveRequest += 1
+        let request = projectArchiveRequest,fileClient = projectArchiveFileClient
+        projectArchiveReport = nil
+        projectArchiveActivity = .inspecting
+        pendingFileOperations += 1
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.pendingFileOperations = max(0,self.pendingFileOperations-1)
+                if self.projectArchiveRequest == request,self.projectArchiveActivity == .inspecting {
+                    self.projectArchiveActivity = .idle
+                }
+            }
+            do {
+                let inspected = try await Task.detached(priority:.userInitiated) {
+                    try Task.checkCancellation()
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    return try fileClient.inspect(url)
+                }.value
+                guard self.projectArchiveRequest == request else {
+                    self.finishExternalProjectArchive(url)
+                    return
+                }
+                self.pendingProjectArchiveManifest = inspected.manifest
+                self.projectArchiveImportName = self.defaultImportedProjectName(
+                    inspected.manifest.record.project.input.name
+                )
+                self.projectArchivePreview = AppProjectArchivePreview(
+                    sourceURL:url,manifest:inspected.manifest
+                )
+            } catch is CancellationError {
+                self.finishExternalProjectArchive(url)
+                return
+            } catch {
+                self.finishExternalProjectArchive(url)
+                guard self.projectArchiveRequest == request else { return }
+                self.alert = AppAlert(message:
+                    "Архив проекта не прошёл проверку. Текущие данные не изменены.\n\n\(error.localizedDescription)"
+                )
+            }
+        }
+    }
+
+    func cancelProjectArchivePreview() {
+        guard projectArchiveActivity == .idle else { return }
+        let sourceURL = projectArchivePreview?.sourceURL
+        projectArchiveRequest += 1
+        projectArchivePreview = nil
+        projectArchiveImportName = ""
+        pendingProjectArchiveManifest = nil
+        if let sourceURL { finishExternalProjectArchive(sourceURL) }
+    }
+
+    func confirmProjectArchiveImport() {
+        guard let preview = projectArchivePreview,
+              let expectedManifest = pendingProjectArchiveManifest,
+              let store else { return }
+        if let blocker = projectArchiveBlockerMessage(allowingCurrentPreview:true) {
+            alert = AppAlert(message:blocker)
+            return
+        }
+        let requestedName = projectArchiveImportName.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !requestedName.isEmpty else {
+            alert = AppAlert(message:"Укажи название нового проекта.")
+            return
+        }
+
+        projectArchiveRequest += 1
+        let request = projectArchiveRequest,session = storeSession,day = selectedDay
+        let sourceURL = preview.sourceURL
+        let fileClient = projectArchiveFileClient,materialClient = materialFileClient
+        let worker = storeWorker,loader = snapshotLoader,managedRoot = importedProjectMaterialsDirectory
+        projectArchivePreview = nil
+        pendingProjectArchiveManifest = nil
+        projectArchiveActivity = .importing
+        pendingFileOperations += 1
+        Task { [weak self] in
+            guard let self else { return }
+            var prepared:PreparedPortableProjectImport?
+            var databaseCommitted = false
+            defer {
+                if !databaseCommitted,let prepared { fileClient.discardImport(prepared) }
+                self.pendingFileOperations = max(0,self.pendingFileOperations-1)
+                if self.projectArchiveRequest == request,self.projectArchiveActivity == .importing {
+                    self.projectArchiveActivity = .idle
+                }
+            }
+            do {
+                let candidate = try await Task.detached(priority:.userInitiated) {
+                    try Task.checkCancellation()
+                    let scoped = sourceURL.startAccessingSecurityScopedResource()
+                    defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+                    return try fileClient.prepareImport(sourceURL,managedRoot,materialClient.prepare)
+                }.value
+                prepared = candidate
+                guard candidate.manifest == expectedManifest else {
+                    throw PlannerError.invalid("Архив изменился после предварительной проверки. Выбери его заново.")
+                }
+                let imported = try await worker.write(session:session) {
+                    try store.importPortableProject(
+                        candidate.manifest.record,materialInputs:candidate.materialInputs,
+                        proposedName:requestedName
+                    )
+                }
+                databaseCommitted = true
+                fileClient.finalizeImport(candidate)
+                let snapshot = try await worker.reload(session:session) {
+                    try loader(store,day)
+                }
+                guard self.projectArchiveRequest == request,self.storeSession == session,
+                      self.store === store else {
+                    self.finishExternalProjectArchive(sourceURL)
+                    return
+                }
+                self.apply(snapshot,day:day,resetForm:false)
+                self.projectArchiveReport = AppProjectArchiveReport(
+                    projectName:imported.importedName,
+                    stageCount:candidate.manifest.record.stages.count,
+                    taskCount:candidate.manifest.record.tasks.count,
+                    noteCount:candidate.manifest.record.notes.count,
+                    materialCount:imported.materials.count
+                )
+                self.notify("Проект «\(imported.importedName)» импортирован")
+            } catch is CancellationError {
+                self.finishExternalProjectArchive(sourceURL)
+                return
+            } catch {
+                self.finishExternalProjectArchive(sourceURL)
+                guard self.projectArchiveRequest == request,self.storeSession == session,
+                      self.store === store else { return }
+                if databaseCommitted {
+                    self.enterRecovery(error.localizedDescription,store:store)
+                } else {
+                    self.alert = AppAlert(message:
+                        "Импорт проекта не завершён. Существующие данные не изменены.\n\n\(error.localizedDescription)"
+                    )
+                }
+            }
+        }
+    }
+
+    func dismissProjectArchiveReport() {
+        projectArchiveReport = nil
+        projectArchiveImportName = ""
+        finishExternalProjectArchive()
+    }
+
+    func revealImportedProjectMaterials() {
+        if FileManager.default.fileExists(atPath:importedProjectMaterialsDirectory.path) {
+            NSWorkspace.shared.open(importedProjectMaterialsDirectory)
+        } else {
+            NSWorkspace.shared.open(dataDirectory)
+        }
+    }
+
+    private func defaultImportedProjectName(_ original:String) -> String {
+        let existing = Set(projectRecords.map { $0.name.folding(
+            options:[.caseInsensitive,.diacriticInsensitive],locale:Locale(identifier:"ru_RU")
+        ) })
+        func isFree(_ value:String) -> Bool {
+            !existing.contains(value.folding(
+                options:[.caseInsensitive,.diacriticInsensitive],locale:Locale(identifier:"ru_RU")
+            ))
+        }
+        if isFree(original) { return original }
+        for number in 1...100_000 {
+            let suffix = number == 1 ? " (импорт)" : " (импорт \(number))"
+            var stem = original
+            while stem.unicodeScalars.count + suffix.unicodeScalars.count > 60,!stem.isEmpty {
+                stem.removeLast()
+            }
+            let candidate = stem + suffix
+            if isFree(candidate) { return candidate }
+        }
+        return "Импортированный проект"
+    }
+
+    private func safeProjectArchiveFileName(_ name:String) -> String {
+        let forbidden = CharacterSet(charactersIn:"/:\\")
+        let components = name.unicodeScalars.map { forbidden.contains($0) ? "-" : String($0) }
+        let cleaned = components.joined().trimmingCharacters(in:.whitespacesAndNewlines)
+        return cleaned.isEmpty ? "Проект" : cleaned
+    }
+
+    func revealAutomaticBackups() {
+        if FileManager.default.fileExists(atPath:automaticBackupDirectory.path) {
+            NSWorkspace.shared.open(automaticBackupDirectory)
+        } else {
+            NSWorkspace.shared.open(dataDirectory)
+        }
+    }
+
+    func revealRecoveryBackup(_ url:URL) {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
     func revealData() { NSWorkspace.shared.selectFile(storeURL.path,inFileViewerRootedAtPath:dataDirectory.path) }
     func exportData() {
         guard store != nil else { return }

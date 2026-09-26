@@ -1058,16 +1058,208 @@ final class AppModelTests:XCTestCase {
 
     @MainActor func testOpeningProjectArchiveSetsOneConsistentTaskFilter() {
         let model = AppModel(client:client,automaticallyOpen:false)
+        model.projectRecords = [
+            PlannerProject(id:1,name:"Альфа",archived_at:"2026-09-21T10:00:00Z")
+        ]
         model.tasks = [PlannerTask(id:1,input:TaskInput(title:"Архив",project:"Альфа"),status:"archived")]
         model.search = "старый запрос"
-        model.taskStatus = "todo"
+        model.taskStatus = .inProgress
 
         model.showArchivedTasks(in:"Альфа")
 
         XCTAssertEqual(model.page,.tasks)
         XCTAssertEqual(model.projectFilter,"Альфа")
-        XCTAssertEqual(model.taskStatus,"archived")
+        XCTAssertEqual(model.taskStatus,.archived)
         XCTAssertTrue(model.search.isEmpty)
+
+        model.selectTaskStatus(.completed)
+        XCTAssertEqual(model.taskStatus,.completed)
+        XCTAssertTrue(model.projectFilter.isEmpty,"Выход из архива не должен оставлять скрытый архивный проект.")
+
+        model.showTasks()
+        XCTAssertEqual(model.page,.tasks)
+        XCTAssertEqual(model.taskStatus,.inProgress)
+        XCTAssertTrue(model.projectFilter.isEmpty)
+    }
+
+    @MainActor func testTaskListFiltersAllFiveEffectiveStatusesWithStablePrecedence() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let database = directory.appendingPathComponent("five-task-statuses.sqlite3")
+        let inProgressID:Int64
+        let testingID:Int64
+        let manuallyBlockedID:Int64
+        let dependencyBlockedID:Int64
+        let otherProjectBlockedID:Int64
+        let parentWithTestingChildID:Int64
+        let testingChildID:Int64
+        let completedID:Int64
+        let archivedID:Int64
+        do {
+            let seed = try PlannerStore(url:database,backupBeforeNative:false)
+            inProgressID = try seed.addTask(TaskInput(title:"Выполняется",project:"Платформа"))
+            testingID = try seed.addTask(TaskInput(title:"Проверяется",project:"Платформа"))
+            _ = try seed.updateTaskPlanning(
+                taskID:testingID,stageID:nil,startDate:"",dueDate:"",
+                manualBlockReason:"",predecessorIDs:[],
+                details:TaskPlanningDetailsInput(state:.testing)
+            )
+            manuallyBlockedID = try seed.addTask(TaskInput(title:"Ждёт доступ",project:"Платформа"))
+            _ = try seed.updateTaskPlanning(
+                taskID:manuallyBlockedID,stageID:nil,startDate:"",dueDate:"",
+                manualBlockReason:"Нет доступа к API",predecessorIDs:[],
+                details:TaskPlanningDetailsInput(state:.testing)
+            )
+            dependencyBlockedID = try seed.addTask(TaskInput(title:"Ждёт проверку",project:"Платформа"))
+            _ = try seed.updateTaskPlanning(
+                taskID:dependencyBlockedID,stageID:nil,startDate:"",dueDate:"",
+                manualBlockReason:"",predecessorIDs:[testingID]
+            )
+            otherProjectBlockedID = try seed.addTask(TaskInput(title:"Ждёт доступ",project:"Инфраструктура"))
+            _ = try seed.updateTaskPlanning(
+                taskID:otherProjectBlockedID,stageID:nil,startDate:"",dueDate:"",
+                manualBlockReason:"Нет доступа к серверу",predecessorIDs:[]
+            )
+            parentWithTestingChildID = try seed.addTask(
+                TaskInput(title:"Контейнер подзадач",project:"Платформа")
+            )
+            testingChildID = try seed.addSubtask(
+                TaskInput(title:"Проверить подзадачу",project:"Платформа"),
+                to:parentWithTestingChildID
+            )
+            _ = try seed.updateTaskPlanning(
+                taskID:testingChildID,stageID:nil,startDate:"",dueDate:"",
+                manualBlockReason:"",predecessorIDs:[],
+                details:TaskPlanningDetailsInput(state:.testing)
+            )
+            completedID = try seed.addTask(TaskInput(title:"Завершена",project:"Платформа"))
+            _ = try seed.updateTaskPlanning(
+                taskID:completedID,stageID:nil,startDate:"",dueDate:"",
+                manualBlockReason:"Устаревшая причина",predecessorIDs:[],
+                details:TaskPlanningDetailsInput(state:.testing)
+            )
+            try seed.setStatus(id:completedID,status:"done")
+            archivedID = try seed.addTask(TaskInput(title:"Архивная",project:"Платформа"))
+            _ = try seed.updateTaskPlanning(
+                taskID:archivedID,stageID:nil,startDate:"",dueDate:"",
+                manualBlockReason:"Устаревшая причина",predecessorIDs:[],
+                details:TaskPlanningDetailsInput(state:.testing)
+            )
+            try seed.setStatus(id:archivedID,status:"archived")
+        }
+        let model = AppModel(storeURL:database,client:client,storeFactory:factory(for:database))
+        let loaded = await waitUntil { model.dataReady }
+        XCTAssertTrue(loaded)
+
+        let expected:[TaskExecutionStatus:Set<Int64>] = [
+            .inProgress:[inProgressID,parentWithTestingChildID],
+            .testing:[testingID],
+            .blocked:[manuallyBlockedID,dependencyBlockedID,otherProjectBlockedID],
+            .completed:[completedID],
+            .archived:[archivedID]
+        ]
+        for status in TaskExecutionStatus.allCases {
+            model.taskStatus = status
+            XCTAssertEqual(Set(model.filteredTasks.map(\.id)),expected[status],"Wrong tasks for \(status).")
+            XCTAssertEqual(model.taskStatusCounts[status],expected[status]?.count)
+            for task in model.filteredTasks {
+                XCTAssertEqual(model.executionStatus(for:task),status)
+            }
+        }
+        model.taskStatus = .testing
+        XCTAssertEqual(model.filteredTasks.map(\.id),[testingID])
+        XCTAssertFalse(model.filteredTasks.contains { $0.id == testingChildID },
+                       "Общий список показывает семейства верхнего уровня, а не дублирует подзадачи.")
+
+        model.taskStatus = .blocked
+        model.projectFilter = "Платформа"
+        model.search = "доступ"
+        XCTAssertEqual(model.filteredTasks.map(\.id),[manuallyBlockedID])
+        XCTAssertEqual(model.taskStatusCounts[.blocked],1)
+
+        model.taskStatus = .inProgress
+        model.projectFilter = "Платформа"
+        model.search = "Проверить подзадачу"
+        let presentation = model.taskListPresentation
+        XCTAssertEqual(presentation.rows.map(\.id),[parentWithTestingChildID])
+        XCTAssertEqual(presentation.rows.first?.matchingSubtask?.id,testingChildID)
+        XCTAssertEqual(presentation.rows.first?.subtaskProgress.total,1)
+        XCTAssertEqual(presentation.statusByTaskID[testingChildID],.testing)
+    }
+
+    @MainActor func testGlobalSearchRoutesArchivedProjectContentAndRejectsStaleActions() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let database = directory.appendingPathComponent("global-search-routes.sqlite3")
+        let project:PlannerProject
+        let taskID:Int64
+        let note:ProjectNote
+        let material:ProjectMaterial
+        do {
+            let seed = try PlannerStore(url:database,backupBeforeNative:false)
+            project = try seed.createProject(input:ProjectInput(name:"Архивный проект")).project
+            taskID = try seed.addTask(TaskInput(title:"Маршрут задачи",project:project.name))
+            note = try seed.addProjectNote(
+                input:ProjectNoteInput(title:"Маршрут заметки",body:"Проверяем переход."),
+                to:project.id
+            )
+            material = try XCTUnwrap(seed.addProjectMaterials([
+                try appMaterialInput(name:"route.pdf",path:"/private/route.pdf",identity:"route")
+            ],to:project.id).first)
+            _ = try seed.setProjectArchived(id:project.id,isArchived:true)
+        }
+        let fileClient = testMaterialFileClient(
+            prepare:{ _ in throw ProjectMaterialFileError.missing },
+            resolve:{ _ in .unavailable(.missing) }
+        )
+        let model = AppModel(
+            storeURL:database,client:client,storeFactory:factory(for:database),
+            materialFileClient:fileClient
+        )
+        let loaded = await waitUntil { model.dataReady && model.projectPlannings.count == 1 }
+        XCTAssertTrue(loaded)
+
+        model.showGlobalSearch = true
+        model.openGlobalSearchAction(.project(projectID:project.id,name:project.name))
+        XCTAssertFalse(model.showGlobalSearch)
+        XCTAssertEqual(model.page,.projects)
+        XCTAssertEqual(model.projectPath,[.project(project.name)])
+
+        model.showGlobalSearch = true
+        model.openGlobalSearchAction(.task(taskID:taskID,projectID:project.id,projectName:project.name))
+        XCTAssertEqual(model.projectPath,[.project(project.name),.task(taskID)])
+
+        model.showGlobalSearch = true
+        model.openGlobalSearchAction(.note(noteID:note.id,projectID:project.id,projectName:project.name))
+        XCTAssertEqual(
+            model.pendingProjectContentRoute,
+            ProjectContentRoute(projectName:project.name,destination:.notes,entityID:note.id)
+        )
+
+        model.showGlobalSearch = true
+        model.openGlobalSearchAction(
+            .material(materialID:material.id,projectID:project.id,projectName:project.name)
+        )
+        XCTAssertEqual(
+            model.pendingProjectContentRoute,
+            ProjectContentRoute(projectName:project.name,destination:.materials,entityID:material.id)
+        )
+
+        let staleActions:[GlobalSearchActionID] = [
+            .project(projectID:project.id+100,name:project.name),
+            .task(taskID:taskID+100,projectID:project.id,projectName:project.name),
+            .note(noteID:note.id+100,projectID:project.id,projectName:project.name),
+            .material(materialID:material.id+100,projectID:project.id,projectName:project.name)
+        ]
+        for action in staleActions {
+            model.pendingProjectContentRoute = nil
+            model.alert = nil
+            model.showGlobalSearch = true
+            model.openGlobalSearchAction(action)
+            XCTAssertFalse(model.showGlobalSearch)
+            XCTAssertNotNil(model.alert,String(describing:action))
+            XCTAssertNil(model.pendingProjectContentRoute,String(describing:action))
+        }
     }
 
     func testTerminationDecisionRequiresConfirmationOnlyForActiveRisk() {
@@ -1248,6 +1440,57 @@ final class AppModelTests:XCTestCase {
         XCTAssertEqual(persisted.project_id,original.project_id)
         XCTAssertEqual(persisted.created_at,original.created_at)
         XCTAssertEqual(persisted.last_known_path,"/new/new.pdf")
+        XCTAssertNil(model.startupError)
+    }
+
+    @MainActor func testArchivedProjectMaterialOpensReadOnlyWithoutPersistingRefreshedMetadata() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let database = directory.appendingPathComponent("archived-stale-material.sqlite3")
+        let original:ProjectMaterial
+        do {
+            let seed = try PlannerStore(url:database,backupBeforeNative:false)
+            _ = try seed.createProject(input:ProjectInput(name:"Архив",state:.active))
+            let project = try XCTUnwrap(seed.project(named:"Архив"))
+            original = try XCTUnwrap(seed.addProjectMaterials([
+                try appMaterialInput(name:"old.pdf",path:"/old/old.pdf",identity:"stable")
+            ],to:project.id).first)
+            _ = try seed.setProjectArchived(id:project.id,isArchived:true)
+        }
+        let refreshed = try appMaterialInput(
+            name:"moved.pdf",path:"/new/moved.pdf",identity:"stable"
+        )
+        let recorder = MaterialActionRecorder()
+        let fileClient = testMaterialFileClient(
+            prepare:{ _ in refreshed },
+            resolve:{ _ in
+                ProjectMaterialFileResolution(
+                    availability:.available,
+                    url:URL(fileURLWithPath:"/new/moved.pdf"),
+                    refreshedInput:refreshed
+                )
+            },
+            open:{ recorder.recordOpen($0) }
+        )
+        let model = AppModel(
+            storeURL:database,client:client,storeFactory:factory(for:database),
+            materialFileClient:fileClient
+        )
+        let resolved = await waitUntil {
+            model.dataReady && model.projectMaterialAvailabilityByID[original.id] == .available
+        }
+        XCTAssertTrue(resolved)
+
+        let visibleMaterial = try XCTUnwrap(model.projectMaterials.first)
+        model.openProjectMaterial(visibleMaterial)
+        let opened = await waitUntil {
+            recorder.opened.count == 1 && !model.isProjectMaterialPending(visibleMaterial)
+        }
+        XCTAssertTrue(opened)
+        XCTAssertEqual(recorder.opened.first?.path,"/new/moved.pdf")
+        XCTAssertEqual(try model.store?.allProjectMaterials().first?.last_known_path,"/old/old.pdf",
+                       "Read-only archive browsing must not rewrite material metadata.")
+        XCTAssertNil(model.alert)
         XCTAssertNil(model.startupError)
     }
 
@@ -1626,6 +1869,132 @@ final class AppModelTests:XCTestCase {
         let persisted = try PlannerStore(url:database,backupBeforeNative:false)
         XCTAssertNil(try persisted.plan(day:affectedDay))
         XCTAssertNil(try persisted.plan(day:globalDay))
+    }
+
+    @MainActor func testArchivedProjectsStayDiscoverableButLeaveOperationalCollections() {
+        let model = AppModel(client:client,automaticallyOpen:false)
+        model.projectRecords = [
+            PlannerProject(id:1,name:"Активный"),
+            PlannerProject(id:2,name:"Архивный",archived_at:"2026-09-19T12:00:00Z")
+        ]
+        model.tasks = [
+            PlannerTask(id:1,input:TaskInput(title:"Рабочая",project:"Активный",minutes:30)),
+            PlannerTask(id:2,input:TaskInput(title:"Скрытая",project:"Архивный",minutes:45))
+        ]
+
+        XCTAssertEqual(model.projects,["Активный"])
+        XCTAssertEqual(model.projectSummaries.map(\.name),["Активный"])
+        XCTAssertEqual(model.archivedProjectSummaries.map(\.name),["Архивный"])
+        XCTAssertEqual(model.activeTasks.map(\.id),[1])
+        XCTAssertEqual(model.filteredTasks.map(\.id),[1])
+
+        model.showProject("Архивный")
+        XCTAssertEqual(model.projectPath,[.project("Архивный")])
+        XCTAssertEqual(model.dayPlanExclusionReason(for:model.tasks[1]),"Проект находится в архиве.")
+
+        model.tasks[1].status = "archived"
+        model.showArchivedTasks(in:"Архивный")
+        XCTAssertEqual(model.page,.tasks)
+        XCTAssertEqual(model.projectFilter,"Архивный")
+        XCTAssertEqual(model.filteredTasks.map(\.id),[2],
+                       "Архивные задачи должны оставаться доступными из read-only проекта.")
+    }
+
+    @MainActor func testProjectArchiveAndRestoreMergeOneSliceAndPreserveTaskData() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let database = directory.appendingPathComponent("project-lifecycle-archive.sqlite3")
+        let taskID:Int64
+        do {
+            let seed = try PlannerStore(url:database,backupBeforeNative:false)
+            _ = try seed.createProject(input:ProjectInput(name:"Альфа",state:.active))
+            taskID = try seed.addTask(TaskInput(title:"Сохранить контекст",project:"Альфа",minutes:75))
+        }
+        let model = AppModel(storeURL:database,client:client,storeFactory:factory(for:database))
+        let loaded = await waitUntil { model.dataReady }
+        XCTAssertTrue(loaded)
+        let project = try XCTUnwrap(model.projectRecord(named:"Альфа"))
+        model.showProject("Альфа")
+
+        let archived = try await model.setProjectArchived(project,isArchived:true)
+
+        XCTAssertTrue(archived.isArchived)
+        XCTAssertTrue(model.projectPath.isEmpty)
+        XCTAssertTrue(model.projects.isEmpty)
+        XCTAssertEqual(model.archivedProjectRecords.map(\.name),["Альфа"])
+        XCTAssertTrue(model.activeTasks.isEmpty)
+        XCTAssertEqual(model.task(id:taskID)?.title,"Сохранить контекст")
+        XCTAssertEqual(model.task(id:taskID)?.minutes,75)
+
+        model.showArchivedTasks(in:"Альфа")
+        XCTAssertEqual(model.projectFilter,"Альфа")
+        try model.reload()
+        let archiveFilterSurvivedReload = await waitUntil {
+            !model.isReloading && model.projectFilter == "Альфа"
+        }
+        XCTAssertTrue(archiveFilterSurvivedReload,
+                      "Перезагрузка не должна сбрасывать фильтр архивного проекта.")
+
+        let restored = try await model.setProjectArchived(archived,isArchived:false)
+
+        XCTAssertFalse(restored.isArchived)
+        XCTAssertEqual(model.projects,["Альфа"])
+        XCTAssertEqual(model.activeTasks.map(\.id),[taskID])
+        let reopened = try PlannerStore(url:database,backupBeforeNative:false)
+        XCTAssertFalse(try XCTUnwrap(reopened.project(named:"Альфа")).isArchived)
+        XCTAssertEqual(try XCTUnwrap(reopened.tasks(includeArchived:true).first).status,"todo")
+    }
+
+    @MainActor func testProjectDuplicationMergesNewSliceAndOpensEditableCopy() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let database = directory.appendingPathComponent("project-duplicate.sqlite3")
+        let sourceID:Int64
+        do {
+            let seed = try PlannerStore(url:database,backupBeforeNative:false)
+            let source = try seed.createProject(
+                input:ProjectInput(name:"Платформа",goal:"Выпустить API",state:.paused),
+                initialStages:[ProjectStageInput(name:"Разработка",state:.active)]
+            )
+            sourceID = source.project.id
+            _ = try seed.addTask(TaskInput(
+                title:"Реализовать endpoint",project:"Платформа",minutes:90
+            ))
+            _ = try seed.addProjectNote(
+                input:ProjectNoteInput(title:"ADR",body:"REST"),to:sourceID
+            )
+            _ = try seed.setProjectArchived(id:sourceID,isArchived:true)
+        }
+        let snapshots = SnapshotCallCounter()
+        let model = AppModel(
+            storeURL:database,client:client,storeFactory:factory(for:database),
+            snapshotLoader:{ try snapshots.load(store:$0,day:$1) }
+        )
+        let loaded = await waitUntil { model.dataReady }
+        XCTAssertTrue(loaded)
+        let source = try XCTUnwrap(model.projectRecords.first(where:{ $0.id == sourceID }))
+
+        let copied = try await model.duplicateProject(source)
+
+        XCTAssertEqual(snapshots.calls,1,"Duplication should merge one project slice without a full reload.")
+        XCTAssertEqual(copied.name,"Платформа — копия")
+        XCTAssertFalse(copied.isArchived)
+        XCTAssertEqual(copied.state,.paused)
+        XCTAssertNotEqual(copied.id,sourceID)
+        XCTAssertTrue(model.projectRecord(named:"Платформа")?.isArchived == true)
+        XCTAssertEqual(model.projectRecords.count,2)
+        XCTAssertEqual(model.currentProjectName,copied.name)
+        XCTAssertEqual(model.projectPath,[.project(copied.name)])
+        XCTAssertEqual(model.projectPlanning(named:copied.name)?.stages.map(\.name),["Разработка"])
+        XCTAssertEqual(model.projectPlanning(named:copied.name)?.tasks.map(\.title),["Реализовать endpoint"])
+        XCTAssertEqual(model.projectPlanning(named:copied.name)?.notes.map(\.title),["ADR"])
+        XCTAssertEqual(model.toast,"Копия проекта «Платформа — копия» создана")
+        XCTAssertFalse(model.isSavingProject)
+        XCTAssertEqual(model.pendingStoreMutations,0)
+
+        let persisted = try PlannerStore(url:database,backupBeforeNative:false)
+        XCTAssertTrue(try XCTUnwrap(persisted.project(named:"Платформа")).isArchived)
+        XCTAssertFalse(try XCTUnwrap(persisted.project(named:copied.name)).isArchived)
     }
 
     @MainActor func testProjectStageLifecycleAndAssignmentRefreshOneAtomicPlanningSnapshot() async throws {
@@ -2029,12 +2398,140 @@ final class AppModelTests:XCTestCase {
         model.restore(try XCTUnwrap(model.task(id:archivedID)))
         let restored = await waitUntil {
             guard let task = model.task(id:archivedID),let planning = model.planning(for:task) else { return false }
-            return task.status == "todo" && planning.state == .in_progress &&
-                planning.manual_block_reason.isEmpty && model.pendingStoreMutations == 0
+            return task.status == "todo" && planning.state == .testing &&
+                planning.manual_block_reason == "Старая блокировка" && model.pendingStoreMutations == 0
         }
         XCTAssertTrue(restored,
-                      "Restoring from the archive must create the same clean in-progress state as reopening.")
+                      "Restoring from the archive must preserve the workflow and blocker saved before archival.")
         XCTAssertNil(model.alert)
+    }
+
+    @MainActor func testQuickStateActionsDoNotOverwriteNewerPlanningValuesFromStaleRows() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let database = directory.appendingPathComponent("quick-state-preserves-planning.sqlite3")
+        let toggleID:Int64
+        let archiveID:Int64
+        do {
+            let seed = try PlannerStore(url:database,backupBeforeNative:false)
+            toggleID = try seed.addTask(TaskInput(
+                title:"Завершить релиз",project:"Платформа",minutes:30,priority:2
+            ))
+            archiveID = try seed.addTask(TaskInput(
+                title:"Отложить релиз",project:"Платформа",minutes:45,priority:3
+            ))
+        }
+        let model = AppModel(storeURL:database,client:client,storeFactory:factory(for:database))
+        let loaded = await waitUntil { model.dataReady }
+        XCTAssertTrue(loaded)
+
+        // These immutable rows intentionally remain stale while the planning
+        // editor writes the estimate, priority and deadline into the store.
+        // A quick state action must never send their old TaskInput back later.
+        let staleToggle = try XCTUnwrap(model.task(id:toggleID))
+        let staleArchive = try XCTUnwrap(model.task(id:archiveID))
+        _ = try await model.saveTaskPlanning(
+            staleToggle,stageID:nil,startDate:"",dueDate:"2026-10-22",
+            manualBlockReason:"",predecessorIDs:[],details:TaskPlanningDetailsInput(),
+            remainingMinutes:180,priority:1
+        )
+
+        model.toggle(staleToggle)
+        let completedMutation = await waitUntil {
+            model.task(id:toggleID)?.status == "done" && model.pendingStoreMutations == 0
+        }
+        XCTAssertTrue(completedMutation)
+        let completed = try XCTUnwrap(model.task(id:toggleID))
+        XCTAssertEqual(completed.minutes,180)
+        XCTAssertEqual(completed.priority,1)
+        XCTAssertEqual(completed.due_date,"2026-10-22")
+
+        _ = try await model.saveTaskPlanning(
+            staleArchive,stageID:nil,startDate:"",dueDate:"2026-11-07",
+            manualBlockReason:"",predecessorIDs:[],details:TaskPlanningDetailsInput(),
+            remainingMinutes:240,priority:2
+        )
+
+        model.archive(staleArchive)
+        let archivedMutation = await waitUntil {
+            model.task(id:archiveID)?.status == "archived" && model.pendingStoreMutations == 0
+        }
+        XCTAssertTrue(archivedMutation)
+        let archived = try XCTUnwrap(model.task(id:archiveID))
+        XCTAssertEqual(archived.minutes,240)
+        XCTAssertEqual(archived.priority,2)
+        XCTAssertEqual(archived.due_date,"2026-11-07")
+        XCTAssertNil(model.alert)
+    }
+
+    @MainActor func testPlanningAndQuickStateWritesAreMutuallyExclusivePerTask() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let database = directory.appendingPathComponent("task-state-planning-arbitration.sqlite3")
+        let planningFirstID:Int64
+        let stateFirstID:Int64
+        do {
+            let seed = try PlannerStore(url:database,backupBeforeNative:false)
+            planningFirstID = try seed.addTask(TaskInput(
+                title:"Сначала планирование",project:"Платформа",minutes:30
+            ))
+            stateFirstID = try seed.addTask(TaskInput(
+                title:"Сначала статус",project:"Платформа",minutes:45
+            ))
+        }
+        let model = AppModel(storeURL:database,client:client,storeFactory:factory(for:database))
+        let loaded = await waitUntil { model.dataReady }
+        XCTAssertTrue(loaded)
+
+        let planningFirst = try XCTUnwrap(model.task(id:planningFirstID))
+        let planningBlocker = try SQLiteWriteBlocker(url:database)
+        let planningSave = Task { @MainActor in
+            try await model.saveTaskPlanning(
+                planningFirst,stageID:nil,startDate:"",dueDate:"2026-10-22",
+                manualBlockReason:"",predecessorIDs:[],details:TaskPlanningDetailsInput(),
+                remainingMinutes:180,priority:1
+            )
+        }
+        let planningBecamePending = await waitUntil { model.isPlanningPending(task:planningFirst) }
+        XCTAssertTrue(planningBecamePending)
+        XCTAssertTrue(model.isTaskMutationPending(planningFirst),
+                      "Quick actions must be disabled while this task's planning write is pending.")
+        model.toggle(planningFirst)
+        XCTAssertTrue(model.pendingTaskMutationIDs.isEmpty,
+                      "A state write must not be queued behind an in-flight planning write with stale UI data.")
+        planningBlocker.release()
+        _ = try await planningSave.value
+        XCTAssertEqual(model.task(id:planningFirstID)?.status,"todo")
+        XCTAssertEqual(model.task(id:planningFirstID)?.minutes,180)
+
+        let stateFirst = try XCTUnwrap(model.task(id:stateFirstID))
+        let stateBlocker = try SQLiteWriteBlocker(url:database)
+        model.toggle(stateFirst)
+        let stateBecamePending = await waitUntil { model.pendingTaskMutationIDs.contains(stateFirstID) }
+        XCTAssertTrue(stateBecamePending)
+        XCTAssertFalse(model.canMutatePlanning(task:stateFirst),
+                       "Planning controls must be disabled while a quick state write is pending.")
+        do {
+            _ = try await model.saveTaskPlanning(
+                stateFirst,stageID:nil,startDate:"",dueDate:"2026-11-07",
+                manualBlockReason:"",predecessorIDs:[],details:TaskPlanningDetailsInput(),
+                remainingMinutes:240,priority:2
+            )
+            XCTFail("Planning must not race an in-flight state transition for the same task.")
+        } catch let error as PlannerError {
+            guard case .invalid(let message) = error else {
+                stateBlocker.release()
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertTrue(message.contains("уже сохраняется"))
+        }
+        stateBlocker.release()
+        let stateCompleted = await waitUntil {
+            model.task(id:stateFirstID)?.status == "done" && model.pendingStoreMutations == 0
+        }
+        XCTAssertTrue(stateCompleted)
+        XCTAssertEqual(model.task(id:stateFirstID)?.minutes,45)
+        XCTAssertEqual(model.task(id:stateFirstID)?.due_date,"")
     }
 
     @MainActor func testAwaitedTaskPlanningSavePersistsAdvancedFieldsAndMergesOnlyChangedProject() async throws {

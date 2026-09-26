@@ -46,12 +46,35 @@ extension EnvironmentValues {
 
 private struct PlannerFontModifier:ViewModifier {
     @Environment(\.plannerLayout) private var layout
-    let size:CGFloat
+    @ScaledMetric private var size:CGFloat
     let weight:Font.Weight
     let design:Font.Design
 
+    init(size:CGFloat,weight:Font.Weight,design:Font.Design) {
+        _size = ScaledMetric(
+            wrappedValue:size,
+            relativeTo:Self.relativeTextStyle(for:size)
+        )
+        self.weight = weight
+        self.design = design
+    }
+
     func body(content:Content) -> some View {
         content.font(.system(size:layout.scaled(size),weight:weight,design:design))
+    }
+
+    /// Keeps the existing visual hierarchy while allowing the system text-size
+    /// preference to scale every custom Planner font consistently.
+    private static func relativeTextStyle(for size:CGFloat) -> Font.TextStyle {
+        switch size {
+        case 30...:return .largeTitle
+        case 22...:return .title
+        case 18...:return .title3
+        case 14...:return .headline
+        case 12...:return .body
+        case 10...:return .footnote
+        default:return .caption2
+        }
     }
 }
 
@@ -212,16 +235,18 @@ struct PlannerSecondaryStyle:ButtonStyle {
 
 private extension View {
     func plannerActionButtonLayout(_ layout:PlannerLayoutMetrics) -> some View {
-        font(.system(size:layout.scaled(13),weight:.semibold))
+        plannerFont(size:13,weight:.semibold)
             .padding(.horizontal,layout.scaled(17))
             .padding(.vertical,layout.scaled(12))
+            .fixedSize(horizontal:false,vertical:true)
     }
 }
 struct MetadataBadge:View {
     @Environment(\.plannerLayout) private var layout
     var text:String; var color:Color = .secondary; var accessibilityText:String? = nil
     var body:some View {
-        Text(text).plannerFont(size:11,weight:.medium).lineLimit(1)
+        Text(text).plannerFont(size:11,weight:.medium).lineLimit(2)
+            .fixedSize(horizontal:false,vertical:true)
             .padding(.horizontal,layout.scaled(8)).padding(.vertical,layout.scaled(5)).foregroundStyle(color)
             .background(color.opacity(0.09),in:RoundedRectangle(cornerRadius:layout.scaled(6),style:.continuous))
             .accessibilityLabel(accessibilityText ?? text)
@@ -236,6 +261,7 @@ struct EmptyState:View {
                 .frame(width:layout.scaled(66),height:layout.scaled(66)).background(PlannerTheme.blue.opacity(0.075),in:RoundedRectangle(cornerRadius:layout.scaled(21)))
                 .accessibilityHidden(true)
             Text(title).plannerFont(size:18,weight:.semibold)
+                .accessibilityAddTraits(.isHeader)
             Text(text).plannerFont(size:12).foregroundStyle(.secondary).lineSpacing(layout.scaled(4))
                 .multilineTextAlignment(.center).frame(maxWidth:layout.scaled(340))
         }.padding(.vertical,layout.scaled(40)).frame(maxWidth:.infinity)

@@ -6,6 +6,8 @@ import PlannerCore
 @MainActor struct TodayView:View {
     @EnvironmentObject private var model:AppModel
     @Environment(\.plannerLayout) private var layout
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @ScaledMetric(relativeTo:.body) private var editorHeightScale:CGFloat = 1
     @State private var confirmReplace = false
     @State private var confirmClear = false
     @State private var advanced = false
@@ -17,12 +19,9 @@ import PlannerCore
             ScrollView {
                 VStack(alignment:.leading,spacing:layout.pageSectionSpacing) {
                     heading
-                    HStack(spacing:layout.scaled(14)) {
-                        stat("В работе",value:"\(model.activeTasks.count)",caption:"задач в твоём списке",symbol:"checklist",tint:.blue)
-                        stat(Calendar.current.isDateInToday(model.selectedDate) ? "Готово сегодня" : "Готово за день",
-                             value:"\(model.completedForSelectedDay)",caption:"по отметкам за выбранную дату",symbol:"checkmark.circle",tint:.green)
-                        stat("В плане",value:model.plan.map{PlannerTheme.duration($0.work_minutes)} ?? "—",
-                             caption:"на \(PlannerTheme.dateLabel(model.selectedDate,format:"d MMM")) · запланировано",symbol:"clock",tint:.purple)
+                    ViewThatFits(in:.horizontal) {
+                        HStack(spacing:layout.scaled(14)) { statistics }
+                        VStack(spacing:layout.scaled(12)) { statistics }
                     }
                     if geometry.size.width >= layout.scaled(915) {
                         HStack(alignment:.top,spacing:layout.scaled(20)) {
@@ -51,6 +50,13 @@ import PlannerCore
             Button("Отмена",role:.cancel) {}
         } message: { Text("Удалится только расписание, не задачи.") }
     }
+    @ViewBuilder private var statistics:some View {
+        stat("В работе",value:"\(model.activeTasks.count)",caption:"задач в твоём списке",symbol:"checklist",tint:.blue)
+        stat(Calendar.current.isDateInToday(model.selectedDate) ? "Готово сегодня" : "Готово за день",
+             value:"\(model.completedForSelectedDay)",caption:"по отметкам за выбранную дату",symbol:"checkmark.circle",tint:.green)
+        stat("В плане",value:model.plan.map{PlannerTheme.duration($0.work_minutes)} ?? "—",
+             caption:"на \(PlannerTheme.dateLabel(model.selectedDate,format:"d MMM")) · запланировано",symbol:"clock",tint:.purple)
+    }
     private var heading:some View {
         PlannerPageHeader(
             kicker:PlannerTheme.dateLabel(model.selectedDate,format:"EEEE, d MMMM").capitalized,
@@ -65,8 +71,10 @@ import PlannerCore
         PlannerCard {
             VStack(alignment:.leading,spacing:layout.scaled(13)) {
                 HStack(spacing:layout.scaled(9)) { IconTile(symbol:symbol,tint:tint); Text(title).plannerFont(size:12,weight:.semibold).foregroundStyle(.secondary) }
-                Text(value).plannerFont(size:29,weight:.semibold).tracking(layout.scaled(-0.8)).lineLimit(1).minimumScaleFactor(0.65)
-                Text(caption).plannerFont(size:11).foregroundStyle(.secondary).lineLimit(1)
+                Text(value).plannerFont(size:29,weight:.semibold).tracking(layout.scaled(-0.8))
+                    .lineLimit(2).fixedSize(horizontal:false,vertical:true)
+                Text(caption).plannerFont(size:11).foregroundStyle(.secondary)
+                    .lineLimit(2).fixedSize(horizontal:false,vertical:true)
             }
         }
         .accessibilityElement(children:.ignore)
@@ -78,6 +86,7 @@ import PlannerCore
                 HStack {
                     VStack(alignment:.leading,spacing:layout.scaled(6)) {
                         Text("Расписание").plannerFont(size:18,weight:.semibold)
+                            .accessibilityAddTraits(.isHeader)
                         Text(PlannerTheme.dateLabel(model.selectedDate,format:"LLLL yyyy")).plannerFont(size:11).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -161,8 +170,16 @@ import PlannerCore
                     VStack(spacing:layout.scaled(7)) {
                         Text(PlannerTheme.dateLabel(date,format:"EE")).plannerFont(size:11)
                         Text(PlannerTheme.dateLabel(date,format:"d")).plannerFont(size:16,weight:.semibold)
-                        Circle().fill(isToday ? (selected ? Color.white : PlannerTheme.blue) : Color.clear)
-                            .frame(width:layout.scaled(5),height:layout.scaled(5))
+                        Group {
+                            if selected && differentiateWithoutColor {
+                                Image(systemName:"checkmark")
+                                    .plannerFont(size:8,weight:.bold)
+                            } else {
+                                Circle().fill(isToday ? (selected ? Color.white : PlannerTheme.blue) : Color.clear)
+                            }
+                        }
+                        .frame(width:layout.scaled(8),height:layout.scaled(8))
+                        .accessibilityHidden(true)
                     }.frame(maxWidth:.infinity).padding(.vertical,layout.scaled(11))
                         .foregroundStyle(selected ? Color.white : Color.primary)
                         .background(selected ? PlannerTheme.blue : Color.clear,in:RoundedRectangle(cornerRadius:layout.scaled(13),style:.continuous))
@@ -193,7 +210,11 @@ import PlannerCore
         VStack(spacing:layout.scaled(16)) {
             PlannerCard {
                 VStack(alignment:.leading,spacing:layout.scaled(17)) {
-                    HStack(spacing:layout.scaled(9)) { IconTile(symbol:"slider.horizontal.3"); Text("Настроить день").plannerFont(size:14,weight:.semibold) }
+                    HStack(spacing:layout.scaled(9)) {
+                        IconTile(symbol:"slider.horizontal.3")
+                        Text("Настроить день").plannerFont(size:14,weight:.semibold)
+                            .accessibilityAddTraits(.isHeader)
+                    }
                     Text("Сколько времени ты готов выделить?").plannerFont(size:11).foregroundStyle(.secondary)
                     HStack(spacing:layout.scaled(12)) {
                         FieldCaption("Начало") { TextField("10:00",text:$model.planSettings.start).plannerFont(size:13).accessibilityLabel("Начало рабочего окна") }
@@ -213,7 +234,8 @@ import PlannerCore
                                 }.labelsHidden().plannerFont(size:13)
                             }
                             FieldCaption("Занятые интервалы") {
-                                TextEditor(text:$model.planSettings.busy).plannerFont(size:12,design:.monospaced).frame(height:layout.scaled(72))
+                                TextEditor(text:$model.planSettings.busy).plannerFont(size:12,design:.monospaced)
+                                    .frame(height:layout.scaled(72)*editorHeightScale)
                                     .scrollContentBackground(.hidden).padding(layout.scaled(6))
                                     .background(Color.primary.opacity(0.04),in:RoundedRectangle(cornerRadius:layout.scaled(8)))
                                     .accessibilityLabel("Занятые интервалы. Один на строку: 14:00–15:30")
@@ -239,7 +261,11 @@ import PlannerCore
             }.disabled(model.isReloading || model.isSavingPlan)
             PlannerCard {
                 VStack(alignment:.leading,spacing:layout.scaled(14)) {
-                    HStack(spacing:layout.scaled(9)) { IconTile(symbol:"leaf",tint:.green); Text("Без перегрузки").plannerFont(size:14,weight:.semibold) }
+                    HStack(spacing:layout.scaled(9)) {
+                        IconTile(symbol:"leaf",tint:.green)
+                        Text("Без перегрузки").plannerFont(size:14,weight:.semibold)
+                            .accessibilityAddTraits(.isHeader)
+                    }
                     if model.overdue.isEmpty && model.dueSelectedDay.isEmpty {
                         Text("Нет незавершённых задач со сроком в выбранный день или раньше. Можно двигаться в своём темпе.")
                     } else {
@@ -294,7 +320,14 @@ import PlannerCore
                         Button { model.toggle(task) } label: {
                             Label(task.status == "done" ? "Выполнено · вернуть в работу" : "Задача готова целиком",systemImage:"checkmark")
                                 .plannerFont(size:11).foregroundStyle(tint)
-                        }.buttonStyle(.plain)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.isTaskFamilyMutationPending(task))
+                        .accessibilityLabel(
+                            task.status == "done"
+                                ? "Вернуть задачу \(task.title) в работу"
+                                : "Отметить задачу \(task.title) выполненной"
+                        )
                     }
                 }.padding(layout.scaled(13)).frame(maxWidth:.infinity,alignment:.leading)
             }

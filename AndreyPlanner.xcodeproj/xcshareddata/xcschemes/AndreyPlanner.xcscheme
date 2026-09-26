@@ -1,9 +1,112 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<Scheme LastUpgradeVersion="1500" version="1.3">
-<BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES"><BuildActionEntries><BuildActionEntry buildForTesting="YES" buildForRunning="YES" buildForProfiling="YES" buildForArchiving="YES" buildForAnalyzing="YES"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="34A04005BCAF206EEC990BD9" BuildableName="AndreyPlanner.app" BlueprintName="AndreyPlanner" ReferencedContainer="container:AndreyPlanner.xcodeproj"/></BuildActionEntry></BuildActionEntries></BuildAction>
-<TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="YES"><Testables/></TestAction>
-<LaunchAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB" launchStyle="0" useCustomWorkingDirectory="NO" ignoresPersistentStateOnLaunch="NO" debugDocumentVersioning="YES" debugServiceExtension="internal" allowLocationSimulation="YES"><BuildableProductRunnable runnableDebuggingMode="0"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="34A04005BCAF206EEC990BD9" BuildableName="AndreyPlanner.app" BlueprintName="AndreyPlanner" ReferencedContainer="container:AndreyPlanner.xcodeproj"/></BuildableProductRunnable></LaunchAction>
-<ProfileAction buildConfiguration="Release" shouldUseLaunchSchemeArgsEnv="YES" savedToolIdentifier="" useCustomWorkingDirectory="NO" debugDocumentVersioning="YES"><BuildableProductRunnable runnableDebuggingMode="0"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="34A04005BCAF206EEC990BD9" BuildableName="AndreyPlanner.app" BlueprintName="AndreyPlanner" ReferencedContainer="container:AndreyPlanner.xcodeproj"/></BuildableProductRunnable></ProfileAction>
-<AnalyzeAction buildConfiguration="Debug"/>
-<ArchiveAction buildConfiguration="Release" revealArchiveInOrganizer="YES"/>
+<Scheme LastUpgradeVersion="1640" version="1.7">
+   <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES">
+      <BuildActionEntries>
+         <BuildActionEntry
+            buildForTesting="YES"
+            buildForRunning="YES"
+            buildForProfiling="YES"
+            buildForArchiving="YES"
+            buildForAnalyzing="YES">
+            <BuildableReference
+               BuildableIdentifier="primary"
+               BlueprintIdentifier="34A04005BCAF206EEC990BD9"
+               BuildableName="AndreyPlanner.app"
+               BlueprintName="AndreyPlanner"
+               ReferencedContainer="container:AndreyPlanner.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting="YES"
+            buildForRunning="NO"
+            buildForProfiling="NO"
+            buildForArchiving="NO"
+            buildForAnalyzing="NO">
+            <BuildableReference
+               BuildableIdentifier="primary"
+               BlueprintIdentifier="A70C0DE0000000000000000D"
+               BuildableName="AndreyPlannerTests.xctest"
+               BlueprintName="AndreyPlannerTests"
+               ReferencedContainer="container:AndreyPlanner.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+      </BuildActionEntries>
+   </BuildAction>
+   <TestAction
+      buildConfiguration="Debug"
+      selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB"
+      selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB"
+      shouldUseLaunchSchemeArgsEnv="NO"
+      codeCoverageEnabled="YES">
+      <PreActions>
+         <ExecutionAction ActionType="Xcode.IDEStandardExecutionActionsCore.ExecutionActionType.ShellScriptAction">
+            <ActionContent
+               title="Prepare isolated QA database"
+               scriptText="set -eu&#10;qa_dir=/private/tmp/andreyplanner-qa-xcode&#10;if [ -L &quot;$qa_dir&quot; ] || { [ -e &quot;$qa_dir&quot; ] &amp;&amp; [ ! -d &quot;$qa_dir&quot; ]; }; then&#10;  echo &quot;Unsafe QA directory: $qa_dir&quot; &gt;&amp;2&#10;  exit 1&#10;fi&#10;if [ -e &quot;$qa_dir&quot; ]; then&#10;  if [ &quot;$(stat -f %u &quot;$qa_dir&quot;)&quot; != &quot;$(id -u)&quot; ]; then&#10;    echo &quot;QA directory has an unexpected owner: $qa_dir&quot; &gt;&amp;2&#10;    exit 1&#10;  fi&#10;  chmod 700 &quot;$qa_dir&quot;&#10;else&#10;  mkdir -m 700 &quot;$qa_dir&quot;&#10;fi&#10;if [ -L &quot;$qa_dir&quot; ] || [ ! -d &quot;$qa_dir&quot; ] || [ &quot;$(stat -f %u &quot;$qa_dir&quot;)&quot; != &quot;$(id -u)&quot; ] || [ &quot;$(stat -f %Lp &quot;$qa_dir&quot;)&quot; != &quot;700&quot; ]; then&#10;  echo &quot;QA directory validation failed: $qa_dir&quot; &gt;&amp;2&#10;  exit 1&#10;fi&#10;">
+               <EnvironmentBuildable>
+                  <BuildableReference
+                     BuildableIdentifier="primary"
+                     BlueprintIdentifier="34A04005BCAF206EEC990BD9"
+                     BuildableName="AndreyPlanner.app"
+                     BlueprintName="AndreyPlanner"
+                     ReferencedContainer="container:AndreyPlanner.xcodeproj">
+                  </BuildableReference>
+               </EnvironmentBuildable>
+            </ActionContent>
+         </ExecutionAction>
+      </PreActions>
+      <Testables>
+         <TestableReference skipped="NO" parallelizable="NO">
+            <BuildableReference
+               BuildableIdentifier="primary"
+               BlueprintIdentifier="A70C0DE0000000000000000D"
+               BuildableName="AndreyPlannerTests.xctest"
+               BlueprintName="AndreyPlannerTests"
+               ReferencedContainer="container:AndreyPlanner.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+      </Testables>
+      <CommandLineArguments>
+         <CommandLineArgument argument="--qa-database" isEnabled="YES"/>
+         <CommandLineArgument argument="/private/tmp/andreyplanner-qa-xcode/planner.sqlite3" isEnabled="YES"/>
+      </CommandLineArguments>
+   </TestAction>
+   <LaunchAction
+      buildConfiguration="Debug"
+      selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB"
+      selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB"
+      launchStyle="0"
+      useCustomWorkingDirectory="NO"
+      ignoresPersistentStateOnLaunch="NO"
+      debugDocumentVersioning="YES"
+      debugServiceExtension="internal"
+      allowLocationSimulation="YES">
+      <BuildableProductRunnable runnableDebuggingMode="0">
+         <BuildableReference
+            BuildableIdentifier="primary"
+            BlueprintIdentifier="34A04005BCAF206EEC990BD9"
+            BuildableName="AndreyPlanner.app"
+            BlueprintName="AndreyPlanner"
+            ReferencedContainer="container:AndreyPlanner.xcodeproj">
+         </BuildableReference>
+      </BuildableProductRunnable>
+   </LaunchAction>
+   <ProfileAction
+      buildConfiguration="Release"
+      shouldUseLaunchSchemeArgsEnv="YES"
+      savedToolIdentifier=""
+      useCustomWorkingDirectory="NO"
+      debugDocumentVersioning="YES">
+      <BuildableProductRunnable runnableDebuggingMode="0">
+         <BuildableReference
+            BuildableIdentifier="primary"
+            BlueprintIdentifier="34A04005BCAF206EEC990BD9"
+            BuildableName="AndreyPlanner.app"
+            BlueprintName="AndreyPlanner"
+            ReferencedContainer="container:AndreyPlanner.xcodeproj">
+         </BuildableReference>
+      </BuildableProductRunnable>
+   </ProfileAction>
+   <AnalyzeAction buildConfiguration="Debug"/>
+   <ArchiveAction buildConfiguration="Release" revealArchiveInOrganizer="YES"/>
 </Scheme>

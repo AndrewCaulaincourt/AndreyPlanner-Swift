@@ -143,13 +143,40 @@ enum PlannerLaunchConfiguration:Equatable,Sendable {
 }
 
 @MainActor final class PlannerAppDelegate:NSObject,NSApplicationDelegate {
-    weak var model:AppModel?
+    private weak var model:AppModel?
+    private var pendingDocumentURLs:[URL] = []
     private var terminationApproved = false
 
     func applicationDidFinishLaunching(_ notification:Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps:true)
         NSWindow.allowsAutomaticWindowTabbing = false
+    }
+    func application(_ application:NSApplication,open urls:[URL]) {
+        handleExternalDocumentURLs(urls)
+        application.activate(ignoringOtherApps:true)
+    }
+    func attach(model:AppModel) {
+        self.model = model
+        guard !pendingDocumentURLs.isEmpty else { return }
+        let urls = pendingDocumentURLs
+        pendingDocumentURLs.removeAll()
+        model.enqueueExternalProjectArchives(urls)
+    }
+    /// The system can deliver a document before SwiftUI has mounted the main
+    /// window. Keep those URLs in memory and hand them to AppModel only after
+    /// its startup/recovery state is available.
+    func handleExternalDocumentURLs(_ urls:[URL]) {
+        guard !urls.isEmpty else { return }
+        if let model {
+            model.enqueueExternalProjectArchives(urls)
+            return
+        }
+        for url in urls where !pendingDocumentURLs.contains(where:{
+            $0.standardizedFileURL == url.standardizedFileURL
+        }) {
+            pendingDocumentURLs.append(url)
+        }
     }
     func applicationShouldTerminate(_ sender:NSApplication) -> NSApplication.TerminateReply {
         if terminationApproved { return .terminateNow }
@@ -270,7 +297,7 @@ private final class PlannerWindowDelegateProxy:NSObject,NSWindowDelegate {
                 .environment(\.locale,Locale(identifier:"ru_RU"))
                 .frame(minWidth:900,minHeight:660)
                 .background(PlannerWindowCloseGuard().frame(width:0,height:0))
-                .onAppear { delegate.model = model }
+                .onAppear { delegate.attach(model:model) }
         }
         .defaultSize(width:1280,height:850)
         .windowStyle(.hiddenTitleBar)
@@ -294,9 +321,9 @@ private final class PlannerWindowDelegateProxy:NSObject,NSWindowDelegate {
                 Button("Помощник") { model.page = .assistant }.keyboardShortcut("4",modifiers:.command)
                     .disabled(!model.dataReady || model.editor != nil || model.showSettings)
                 Divider()
-                Button("Найти задачу") { model.showTaskSearch() }
+                Button("Глобальный поиск") { model.presentGlobalSearch() }
                     .keyboardShortcut("f",modifiers:.command)
-                    .disabled(!model.dataReady || model.editor != nil || model.showSettings)
+                    .disabled(!model.dataReady || model.editor != nil || model.showSettings || model.showGlobalSearch)
                 Button("Обновить данные") { model.perform { try model.reload() } }.keyboardShortcut("r",modifiers:.command)
                     .disabled(!model.dataReady || model.editor != nil || model.showSettings)
                 Divider()

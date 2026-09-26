@@ -160,6 +160,8 @@ struct ProjectNotesView:View {
                 self.selectedStageFilterID = nil
             }
         }
+        .onAppear(perform:openPendingSearchResult)
+        .onChange(of:model.pendingProjectContentRoute) { _ in openPendingSearchResult() }
     }
 
     private var notesToolbar:some View {
@@ -215,7 +217,7 @@ struct ProjectNotesView:View {
 
     private var searchField:some View {
         HStack(spacing:layout.scaled(8)) {
-            Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+            Image(systemName:"magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
             TextField("Найти в заметках",text:$search).textFieldStyle(.plain)
                 .plannerFont(size:12).accessibilityLabel("Поиск по заметкам проекта")
             if !search.isEmpty {
@@ -224,7 +226,7 @@ struct ProjectNotesView:View {
                 }.buttonStyle(.plain).accessibilityLabel("Очистить поиск")
             }
         }
-        .padding(.horizontal,layout.scaled(11)).frame(height:layout.scaled(38))
+        .padding(.horizontal,layout.scaled(11)).frame(minHeight:layout.scaled(38))
         .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:layout.scaled(10)))
         .overlay(RoundedRectangle(cornerRadius:layout.scaled(10)).strokeBorder(Color.primary.opacity(0.08)))
         .frame(minWidth:min(layout.scaled(280),max(180,availableWidth*0.34)),maxWidth:.infinity)
@@ -241,17 +243,17 @@ struct ProjectNotesView:View {
             Picker("Тип заметки",selection:$selectedFilter) {
                 ForEach(ProjectNoteFilter.allCases) { filter in Text(filter.rawValue).tag(filter) }
             }
-            .labelsHidden().frame(width:layout.scaled(150))
+            .labelsHidden().frame(minWidth:layout.scaled(150))
             Picker("Состояние заметки",selection:$selectedStatusFilter) {
                 ForEach(ProjectNoteStatusFilter.allCases) { filter in Text(filter.rawValue).tag(filter) }
             }
-            .labelsHidden().frame(width:layout.scaled(145))
+            .labelsHidden().frame(minWidth:layout.scaled(145))
             Picker("Этап",selection:$selectedStageFilterID) {
                 Text("Все этапы").tag(Optional<Int64>.none)
                 Text("Весь проект").tag(Optional<Int64>.some(0))
                 ForEach(stages) { stage in Text(stage.name).tag(Optional(stage.id)) }
             }
-            .labelsHidden().frame(width:layout.scaled(170)).disabled(stages.isEmpty)
+            .labelsHidden().frame(minWidth:layout.scaled(170)).disabled(stages.isEmpty)
             if selectedFilter != .all || selectedStatusFilter != .current ||
                 selectedStageFilterID != nil || !search.isEmpty {
                 Button { resetFilters() } label: {
@@ -299,6 +301,19 @@ struct ProjectNotesView:View {
     private func resetFilters() {
         search = ""; selectedFilter = .all; selectedStatusFilter = .current; selectedStageFilterID = nil
     }
+    private func openPendingSearchResult() {
+        guard let route = model.pendingProjectContentRoute,
+              route.projectName == project,route.destination == .notes,
+              let noteID = route.entityID,let note = allNotes.first(where:{ $0.id == noteID }) else {
+            return
+        }
+        search = ""
+        selectedFilter = .all
+        selectedStatusFilter = note.status == .archived ? .archived : .current
+        selectedStageFilterID = nil
+        editor = ProjectNoteEditorItem(note:note)
+        model.pendingProjectContentRoute = nil
+    }
     private func togglePin(_ note:ProjectNote) async {
         do { try await model.setProjectNotePinned(note,!note.is_pinned) }
         catch is CancellationError { return }
@@ -332,17 +347,14 @@ private struct ProjectNoteCard:View {
                 HStack(alignment:.top,spacing:layout.scaled(10)) {
                     IconTile(symbol:noteKindSymbol(note.kind),tint:noteKindTint(note.kind),size:34)
                     VStack(alignment:.leading,spacing:layout.scaled(5)) {
-                        HStack(spacing:layout.scaled(6)) {
-                            MetadataBadge(text:noteKindTitle(note.kind),color:noteKindTint(note.kind))
-                            MetadataBadge(text:noteStatusTitle(note.status),color:noteStatusTint(note.status))
-                            if note.is_pinned {
-                                Image(systemName:"pin.fill").plannerFont(size:9,weight:.semibold)
-                                    .foregroundStyle(.orange).accessibilityLabel("Закреплено")
-                            }
+                        ViewThatFits(in:.horizontal) {
+                            HStack(spacing:layout.scaled(6)) { noteBadges }
+                            VStack(alignment:.leading,spacing:layout.scaled(5)) { noteBadges }
                         }
                         Button(action:onEdit) {
                             Text(note.title).plannerFont(size:15,weight:.semibold).foregroundStyle(.primary)
-                                .multilineTextAlignment(.leading).lineLimit(2)
+                                .multilineTextAlignment(.leading).lineLimit(3)
+                                .fixedSize(horizontal:false,vertical:true)
                         }
                         .buttonStyle(.plain).help(note.title)
                         .accessibilityLabel("Открыть заметку \(note.title)")
@@ -364,6 +376,7 @@ private struct ProjectNoteCard:View {
                     } label: {
                         Image(systemName:"ellipsis").frame(width:layout.scaled(28),height:layout.scaled(28))
                     }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .disabled(actionsDisabled)
                         .accessibilityLabel("Действия с заметкой \(note.title)")
                 }
                 Button(action:onEdit) {
@@ -411,8 +424,17 @@ private struct ProjectNoteCard:View {
                 }
             }
         }
-        .disabled(actionsDisabled)
         .accessibilityElement(children:.contain)
+    }
+
+    @ViewBuilder private var noteBadges:some View {
+        MetadataBadge(text:noteKindTitle(note.kind),color:noteKindTint(note.kind))
+        MetadataBadge(text:noteStatusTitle(note.status),color:noteStatusTint(note.status))
+        if note.is_pinned {
+            Label("Закреплено",systemImage:"pin.fill")
+                .plannerFont(size:9,weight:.semibold)
+                .foregroundStyle(.orange)
+        }
     }
 
     @ViewBuilder private var structuredSummary:some View {
@@ -489,6 +511,7 @@ struct ProjectNoteEditorItem:Identifiable {
     @EnvironmentObject private var model:AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.plannerLayout) private var layout
+    @ScaledMetric(relativeTo:.body) private var textAreaHeightScale:CGFloat = 1
     let project:String
     let item:ProjectNoteEditorItem
 
@@ -529,16 +552,22 @@ struct ProjectNoteEditorItem:Identifiable {
         _originalPosition = State(initialValue:0)
     }
 
+    private var isReadOnly:Bool { model.projectRecord(named:project)?.isArchived == true }
+
     var body:some View {
         VStack(alignment:.leading,spacing:0) {
             editorHeader
             Divider()
             ScrollView {
                 VStack(alignment:.leading,spacing:layout.scaled(16)) {
-                    contentSection
-                    workflowSection
-                    kindSpecificSection
-                    organizationSection
+                    if isReadOnly { readOnlyNotice }
+                    Group {
+                        contentSection
+                        workflowSection
+                        kindSpecificSection
+                        organizationSection
+                    }
+                    .disabled(saving || isReadOnly)
                     Label("Заметка хранится локально внутри проекта. Удаление выбранного этапа не удалит её — исчезнет только связь.",systemImage:"lock")
                         .plannerFont(size:10).foregroundStyle(.secondary).lineSpacing(layout.scaled(3))
                         .padding(layout.scaled(11)).frame(maxWidth:.infinity,alignment:.leading)
@@ -556,7 +585,7 @@ struct ProjectNoteEditorItem:Identifiable {
                             .plannerFont(size:10).foregroundStyle(.orange).textSelection(.enabled)
                     }
                 }.padding(layout.scaled(22))
-            }.disabled(saving)
+            }
             Divider()
             editorFooter
         }
@@ -571,7 +600,7 @@ struct ProjectNoteEditorItem:Identifiable {
                 originalPosition = initial
                 didLoad = true
             }
-            focusedField = .title
+            if !isReadOnly { focusedField = .title }
             model.updateProjectEditorDirty(hasUnsavedChanges,editorID:item.id)
         }
         .onChange(of:preparedInput) { _ in error = nil }
@@ -587,7 +616,7 @@ struct ProjectNoteEditorItem:Identifiable {
             model.updateProjectEditorDirty(dirty,editorID:item.id)
         }
         .onDisappear { model.projectEditorDidDisappear(editorID:item.id) }
-        .interactiveDismissDisabled(hasUnsavedChanges || saving)
+        .interactiveDismissDisabled(!isReadOnly && (hasUnsavedChanges || saving))
         .onExitCommand(perform:requestDismiss)
         .confirmationDialog("Закрыть без сохранения?",isPresented:$confirmDiscard,titleVisibility:.visible) {
             Button("Сохранить") { save() }.disabled(!canSave)
@@ -598,13 +627,15 @@ struct ProjectNoteEditorItem:Identifiable {
 
     private var editorHeader:some View {
         HStack(spacing:layout.scaled(10)) {
-            IconTile(symbol:item.note == nil ? "note.text.badge.plus" : "square.and.pencil",
+            IconTile(symbol:isReadOnly ? "doc.text.magnifyingglass" : item.note == nil ? "note.text.badge.plus" : "square.and.pencil",
                      tint:noteKindTint(input.kind),size:38)
             VStack(alignment:.leading,spacing:layout.scaled(4)) {
-                Text(item.note == nil ? "Новая заметка" : "Изменить заметку")
+                Text(isReadOnly ? "Просмотр заметки" : item.note == nil ? "Новая заметка" : "Изменить заметку")
                     .plannerFont(size:20,weight:.semibold)
                     .accessibilityAddTraits(.isHeader)
-                Text("Контекст проекта: требование, решение, риск или итог встречи.")
+                Text(isReadOnly
+                     ? "Проект находится в архиве — содержание доступно без изменений."
+                     : "Контекст проекта: требование, решение, риск или итог встречи.")
                     .plannerFont(size:10).foregroundStyle(.secondary)
             }
             Spacer()
@@ -612,6 +643,14 @@ struct ProjectNoteEditorItem:Identifiable {
                 Image(systemName:"xmark.circle.fill").plannerFont(size:19).foregroundStyle(.secondary)
             }.buttonStyle(.plain).disabled(saving).accessibilityLabel("Закрыть редактор")
         }.padding(layout.scaled(22))
+    }
+
+    private var readOnlyNotice:some View {
+        Label("Режим просмотра: восстанови проект из архива, чтобы изменить заметку.",systemImage:"archivebox.fill")
+            .plannerFont(size:10,weight:.medium).foregroundStyle(.orange)
+            .padding(layout.scaled(11)).frame(maxWidth:.infinity,alignment:.leading)
+            .background(Color.orange.opacity(0.07),in:RoundedRectangle(cornerRadius:layout.scaled(9)))
+            .accessibilityLabel("Проект в архиве. Заметка доступна только для просмотра")
     }
 
     private var contentSection:some View {
@@ -840,7 +879,12 @@ struct ProjectNoteEditorItem:Identifiable {
                     .padding(layout.scaled(4)).focused($focusedField,equals:field)
                     .accessibilityLabel(title)
             }
-            .frame(maxWidth:.infinity,minHeight:height,maxHeight:height,alignment:.topLeading)
+            .frame(
+                maxWidth:.infinity,
+                minHeight:height*textAreaHeightScale,
+                maxHeight:height*textAreaHeightScale,
+                alignment:.topLeading
+            )
             .background(Color.primary.opacity(0.018),in:RoundedRectangle(cornerRadius:layout.scaled(9)))
             .overlay(RoundedRectangle(cornerRadius:layout.scaled(9)).strokeBorder(
                 textAreaBorderColor(field:field,validation:validation),
@@ -859,18 +903,29 @@ struct ProjectNoteEditorItem:Identifiable {
         return Color.primary.opacity(0.11)
     }
 
-    private var editorFooter:some View {
-        ViewThatFits(in:.horizontal) {
+    @ViewBuilder private var editorFooter:some View {
+        if isReadOnly {
             HStack(spacing:layout.scaled(10)) {
-                Text("Сохраняется только на этом Mac").plannerFont(size:10).foregroundStyle(.secondary)
+                Label("Проект в архиве · изменения отключены",systemImage:"lock.fill")
+                    .plannerFont(size:10).foregroundStyle(.secondary)
                 Spacer()
-                actionButtons
+                Button("Закрыть",action:requestDismiss)
+                    .buttonStyle(PlannerPrimaryStyle()).keyboardShortcut(.cancelAction)
             }
-            VStack(alignment:.leading,spacing:layout.scaled(11)) {
-                Text("Сохраняется только на этом Mac").plannerFont(size:10).foregroundStyle(.secondary)
-                HStack { Spacer(); actionButtons }
-            }
-        }.padding(layout.scaled(19))
+            .padding(layout.scaled(19))
+        } else {
+            ViewThatFits(in:.horizontal) {
+                HStack(spacing:layout.scaled(10)) {
+                    Text("Сохраняется только на этом Mac").plannerFont(size:10).foregroundStyle(.secondary)
+                    Spacer()
+                    actionButtons
+                }
+                VStack(alignment:.leading,spacing:layout.scaled(11)) {
+                    Text("Сохраняется только на этом Mac").plannerFont(size:10).foregroundStyle(.secondary)
+                    HStack { Spacer(); actionButtons }
+                }
+            }.padding(layout.scaled(19))
+        }
     }
 
     private var actionButtons:some View {

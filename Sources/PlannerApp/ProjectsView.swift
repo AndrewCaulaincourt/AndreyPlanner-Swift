@@ -21,7 +21,7 @@ import PlannerCore
                     )
                 }
             case .project(let project):
-                if model.projects.contains(project) {
+                if model.projectRecord(named:project) != nil {
                     ProjectDetailView(project:project).id(project)
                 } else {
                     MissingProjectContent(
@@ -37,10 +37,85 @@ import PlannerCore
     }
 }
 
+private enum ProjectListSort:String,CaseIterable,Identifiable {
+    case recent
+    case name
+    case deadline
+    case progress
+
+    var id:String { rawValue }
+    var title:String {
+        switch self {
+        case .recent:return "Недавно изменённые"
+        case .name:return "По названию"
+        case .deadline:return "По ближайшему сроку"
+        case .progress:return "По готовности"
+        }
+    }
+    var symbol:String {
+        switch self {
+        case .recent:return "clock"
+        case .name:return "textformat"
+        case .deadline:return "calendar"
+        case .progress:return "chart.bar.fill"
+        }
+    }
+}
+
+/// The project list treats an unfinished task deadline as real project work,
+/// rather than sorting only by the optional passport end date. Invalid dates
+/// and tasks hidden under an archived parent do not distort the ordering.
+func projectListNearestDeadline(projectName:String,project:PlannerProject?,
+                                tasks:[PlannerTask]) -> Date? {
+    let archivedParentIDs = Set(tasks.filter {
+        $0.project == projectName && $0.parent_task_id == nil && $0.status == "archived"
+    }.map(\.id))
+    var dates = tasks.filter { task in
+        guard task.project == projectName,task.status == "todo" else { return false }
+        guard let parentID = task.parent_task_id else { return true }
+        return !archivedParentIDs.contains(parentID)
+    }.compactMap { canonicalProjectDate($0.due_date) }
+    if let projectDate = project.flatMap({ canonicalProjectDate($0.planned_end_date) }) {
+        dates.append(projectDate)
+    }
+    return dates.min()
+}
+
+/// `projects.updated_at` intentionally represents project-owned metadata, but
+/// the list's "recent" ordering also needs to react to the task work users do
+/// most often. Planning timestamps are included because changing a workflow
+/// state, assignee or dependency need not rewrite the task row itself.
+func projectListLatestActivity(projectName:String,project:PlannerProject?,
+                               tasks:[PlannerTask],planning:[TaskPlanning]) -> Date? {
+    let projectTasks = tasks.filter { $0.project == projectName }
+    let taskIDs = Set(projectTasks.map(\.id))
+    var timestamps = [project?.created_at ?? "",project?.updated_at ?? ""]
+    for task in projectTasks {
+        timestamps.append(contentsOf:[task.created_at,task.updated_at,task.completed_at ?? ""])
+    }
+    for taskPlanning in planning where taskIDs.contains(taskPlanning.task_id) {
+        timestamps.append(contentsOf:[taskPlanning.created_at,taskPlanning.updated_at])
+    }
+    return timestamps.compactMap(PlannerClock.timestampDate).max()
+}
+
 @MainActor private struct ProjectsOverviewView:View {
     @EnvironmentObject private var model:AppModel
     @Environment(\.plannerLayout) private var layout
     @State private var projectEditor:ProjectEditorItem?
+    @State private var projectQuery = ""
+    @State private var archiveExpanded = true
+    @AppStorage("projectListSort") private var projectListSortRaw = ProjectListSort.recent.rawValue
+
+    private var selectedSort:ProjectListSort {
+        ProjectListSort(rawValue:projectListSortRaw) ?? .recent
+    }
+    private var visibleProjects:[ProjectSummary] {
+        sorted(model.projectSummaries.filter(matchesProjectSearch))
+    }
+    private var visibleArchivedProjects:[ProjectSummary] {
+        sorted(model.archivedProjectSummaries.filter(matchesProjectSearch))
+    }
 
     var body:some View {
         ScrollView {
@@ -57,12 +132,16 @@ import PlannerCore
                         .disabled(!model.dataReady || model.isSavingProject)
                 }
 
-                if model.projectSummaries.isEmpty {
+                projectSearchControls
+
+                if model.projectSummaries.isEmpty && projectQuery.isEmpty {
                     PlannerCard {
                         EmptyState(
-                            symbol:"folder.badge.plus",
-                            title:"Создай первый проект",
-                            text:"Определи цель и сроки, выбери структуру этапов, а задачи и материалы добавь после создания."
+                            symbol:model.archivedProjectRecords.isEmpty ? "folder.badge.plus" : "archivebox",
+                            title:model.archivedProjectRecords.isEmpty ? "Создай первый проект" : "Нет активных проектов",
+                            text:model.archivedProjectRecords.isEmpty
+                                ? "Определи цель и сроки, выбери структуру этапов, а задачи и материалы добавь после создания."
+                                : "Создай новый проект или восстанови нужный из архива ниже."
                         )
                         Button { projectEditor = ProjectEditorItem(project:nil) } label: {
                             Label("Создать проект",systemImage:"plus")
@@ -70,19 +149,34 @@ import PlannerCore
                             .buttonStyle(PlannerPrimaryStyle()).frame(maxWidth:.infinity)
                             .disabled(!model.dataReady || model.isSavingProject)
                     }
+                } else if visibleProjects.isEmpty {
+                    PlannerCard {
+                        EmptyState(
+                            symbol:"magnifyingglass",
+                            title:"Активные проекты не найдены",
+                            text:"Измени запрос или проверь архив проектов ниже."
+                        )
+                        Button("Очистить поиск") { projectQuery = "" }
+                            .buttonStyle(PlannerSecondaryStyle()).frame(maxWidth:.infinity)
+                    }
                 } else {
                     LazyVGrid(
                         columns:[GridItem(.adaptive(minimum:layout.scaled(285)),spacing:layout.scaled(14))],
                         spacing:layout.scaled(14)
                     ) {
-                        ForEach(model.projectSummaries) { summary in
+                        ForEach(visibleProjects) { summary in
                             ProjectOverviewCard(summary:summary)
                         }
                     }
                 }
 
+                if !model.archivedProjectRecords.isEmpty {
+                    archivedProjectsSection
+                }
+
                 HStack(alignment:.top,spacing:layout.scaled(10)) {
                     Image(systemName:"info.circle").plannerFont(size:12).foregroundStyle(PlannerTheme.blue)
+                        .accessibilityHidden(true)
                     Text("Проект объединяет верхнеуровневые задачи. Крупную задачу можно открыть и разложить на упорядоченные подзадачи; их прогресс считается отдельно и не искажает готовность проекта.")
                         .plannerFont(size:11).foregroundStyle(.secondary).lineSpacing(layout.scaled(4))
                 }
@@ -95,6 +189,136 @@ import PlannerCore
         }
         .sheet(item:$projectEditor) { item in
             ProjectEditorSheet(item:item).environmentObject(model)
+        }
+    }
+
+    private var projectSearchControls:some View {
+        ViewThatFits(in:.horizontal) {
+            HStack(spacing:layout.scaled(10)) { projectSearchField; projectSortMenu }
+            VStack(alignment:.leading,spacing:layout.scaled(10)) { projectSearchField; projectSortMenu }
+        }
+    }
+
+    private var projectSearchField:some View {
+        HStack(spacing:layout.scaled(8)) {
+            Image(systemName:"magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField("Название, цель или ответственный",text:$projectQuery)
+                .textFieldStyle(.plain).plannerFont(size:12)
+                .accessibilityLabel("Поиск проектов")
+            if !projectQuery.isEmpty {
+                Button { projectQuery = "" } label: {
+                    Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain).accessibilityLabel("Очистить поиск проектов")
+            }
+        }
+        .padding(.horizontal,layout.scaled(12)).frame(maxWidth:.infinity,minHeight:layout.scaled(38))
+        .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:layout.scaled(10)))
+        .overlay(RoundedRectangle(cornerRadius:layout.scaled(10)).strokeBorder(Color.primary.opacity(0.07)))
+    }
+
+    private var projectSortMenu:some View {
+        Menu {
+            Picker("Сортировка проектов",selection:$projectListSortRaw) {
+                ForEach(ProjectListSort.allCases) { option in
+                    Label(option.title,systemImage:option.symbol).tag(option.rawValue)
+                }
+            }
+        } label: {
+            Label(selectedSort.title,systemImage:"arrow.up.arrow.down")
+        }
+        .buttonStyle(PlannerSecondaryStyle()).fixedSize()
+        .accessibilityLabel("Сортировка проектов: \(selectedSort.title)")
+    }
+
+    private var archivedProjectsSection:some View {
+        PlannerCard(padding:0) {
+            DisclosureGroup(isExpanded:$archiveExpanded) {
+                VStack(alignment:.leading,spacing:layout.scaled(14)) {
+                    Divider()
+                    if visibleArchivedProjects.isEmpty {
+                        EmptyState(
+                            symbol:"magnifyingglass",
+                            title:"В архиве нет совпадений",
+                            text:"Архивные проекты сохранены целиком. Измени запрос, чтобы увидеть их."
+                        )
+                    } else {
+                        LazyVGrid(
+                            columns:[GridItem(.adaptive(minimum:layout.scaled(285)),spacing:layout.scaled(14))],
+                            spacing:layout.scaled(14)
+                        ) {
+                            ForEach(visibleArchivedProjects) { summary in
+                                ProjectOverviewCard(summary:summary)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal,layout.scaled(18)).padding(.bottom,layout.scaled(18))
+            } label: {
+                HStack(spacing:layout.scaled(10)) {
+                    IconTile(symbol:"archivebox.fill",tint:.gray,size:32)
+                    VStack(alignment:.leading,spacing:layout.scaled(3)) {
+                        Text("Архив проектов").plannerFont(size:14,weight:.semibold)
+                        Text("Скрыты из рабочих списков и планирования, данные сохранены полностью.")
+                            .plannerFont(size:10).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("\(model.archivedProjectRecords.count)")
+                        .plannerFont(size:11,weight:.semibold).foregroundStyle(.secondary)
+                        .padding(.horizontal,layout.scaled(8)).padding(.vertical,layout.scaled(4))
+                        .background(Color.primary.opacity(0.055),in:Capsule())
+                }
+                .padding(layout.scaled(18)).contentShape(Rectangle())
+            }
+            .tint(.secondary)
+        }
+    }
+
+    private func matchesProjectSearch(_ summary:ProjectSummary) -> Bool {
+        let query = projectQuery.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !query.isEmpty else { return true }
+        let project = model.projectRecord(named:summary.name)
+        return [summary.name,project?.goal ?? "",project?.definition_of_done ?? "",project?.owner ?? ""]
+            .contains { $0.localizedStandardContains(query) }
+    }
+
+    private func sorted(_ summaries:[ProjectSummary]) -> [ProjectSummary] {
+        let records = Dictionary(uniqueKeysWithValues:summaries.compactMap { summary in
+            model.projectRecord(named:summary.name).map { (summary.name,$0) }
+        })
+        let deadlineByProject = Dictionary(uniqueKeysWithValues:summaries.compactMap { summary in
+            projectListNearestDeadline(
+                projectName:summary.name,project:records[summary.name],tasks:model.tasks
+            ).map { (summary.name,$0) }
+        })
+        let activityByProject = Dictionary(uniqueKeysWithValues:summaries.compactMap { summary in
+            projectListLatestActivity(
+                projectName:summary.name,project:records[summary.name],tasks:model.tasks,
+                planning:model.projectPlanning(named:summary.name)?.task_planning ?? []
+            ).map { (summary.name,$0) }
+        })
+        return summaries.sorted { lhs,rhs in
+            switch selectedSort {
+            case .name:
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            case .recent:
+                switch (activityByProject[lhs.name],activityByProject[rhs.name]) {
+                case let (left?,right?) where left != right:return left > right
+                case (_?,nil):return true
+                case (nil,_?):return false
+                default:break
+                }
+            case .deadline:
+                switch (deadlineByProject[lhs.name],deadlineByProject[rhs.name]) {
+                case let (left?,right?) where left != right:return left < right
+                case (_?,nil):return true
+                case (nil,_?):return false
+                default:break
+                }
+            case .progress:
+                if lhs.progress != rhs.progress { return lhs.progress > rhs.progress }
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
     }
 }
@@ -118,7 +342,9 @@ import PlannerCore
                             HStack(spacing:layout.scaled(7)) {
                                 Text(projectCaption).plannerFont(size:11).foregroundStyle(.secondary)
                                     .lineLimit(1)
-                                if let state = projectState {
+                                if projectRecord?.isArchived == true {
+                                    MetadataBadge(text:"В архиве",color:.gray).fixedSize()
+                                } else if let state = projectState {
                                     MetadataBadge(text:projectStateTitle(state),color:projectStateTint(state))
                                         .fixedSize()
                                 }
@@ -147,9 +373,11 @@ import PlannerCore
         .accessibilityLabel("Проект \(summary.name). \(projectStateAccessibilityText) \(projectCaption). \(progressAccessibilityValue)")
     }
 
-    private var projectState:ProjectState? { model.projectRecord(named:summary.name)?.state }
+    private var projectRecord:PlannerProject? { model.projectRecord(named:summary.name) }
+    private var projectState:ProjectState? { projectRecord?.state }
     private var projectStateAccessibilityText:String {
-        projectState.map { "Состояние: \(projectStateTitle($0))." } ?? ""
+        if projectRecord?.isArchived == true { return "Проект в архиве." }
+        return projectState.map { "Состояние: \(projectStateTitle($0))." } ?? ""
     }
     private var projectCaption:String {
         if summary.plannedCount == 0 {
@@ -204,6 +432,8 @@ private enum ProjectCreationTemplate:String,CaseIterable,Identifiable {
     @EnvironmentObject private var model:AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.plannerLayout) private var layout
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @ScaledMetric(relativeTo:.body) private var textAreaHeightScale:CGFloat = 1
     let item:ProjectEditorItem
     @State private var input:ProjectInput
     @State private var includesPlannedStart:Bool
@@ -426,9 +656,10 @@ private enum ProjectCreationTemplate:String,CaseIterable,Identifiable {
         let tint = projectStateTint(state)
         return Button { input.state = state } label: {
             HStack(spacing:layout.scaled(7)) {
-                Image(systemName:projectStateSymbol(state)).plannerFont(size:11,weight:.semibold)
+                Image(systemName:selected && differentiateWithoutColor ? "checkmark.circle.fill" : projectStateSymbol(state))
+                    .plannerFont(size:11,weight:.semibold)
                 Text(projectStateTitle(state)).plannerFont(size:10,weight:selected ? .semibold : .medium)
-                    .lineLimit(1).minimumScaleFactor(0.85)
+                    .lineLimit(2).fixedSize(horizontal:false,vertical:true)
                 Spacer(minLength:0)
             }
             .foregroundStyle(selected ? tint : Color.secondary)
@@ -442,6 +673,7 @@ private enum ProjectCreationTemplate:String,CaseIterable,Identifiable {
         .buttonStyle(.plain)
         .accessibilityLabel(projectStateTitle(state))
         .accessibilityValue(selected ? "Выбрано" : "Доступно")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var accentSelector:some View {
@@ -601,7 +833,7 @@ private enum ProjectCreationTemplate:String,CaseIterable,Identifiable {
                     .focused($focusedField,equals:field)
                     .accessibilityLabel(title)
             }
-            .frame(height:layout.scaled(105))
+            .frame(height:layout.scaled(105)*textAreaHeightScale)
             .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:layout.scaled(9),style:.continuous))
             .overlay(RoundedRectangle(cornerRadius:layout.scaled(9),style:.continuous)
                 .strokeBorder(focusedField == field ? PlannerTheme.blue.opacity(0.65) : Color.primary.opacity(0.08),
@@ -1017,8 +1249,12 @@ private func projectTimelineEligibleTasks(_ tasks:[PlannerTask]) -> [PlannerTask
     @State private var stageToDelete:ProjectStage?
     @State private var projectEditor:ProjectEditorItem?
     @State private var expandedPassportFields:Set<String> = []
+    @State private var confirmProjectArchiving = false
+    @State private var confirmProjectDuplication = false
 
-    private var summary:ProjectSummary? { model.projectSummaries.first { $0.name == project } }
+    private var summary:ProjectSummary? {
+        model.projectRecord(named:project) == nil ? nil : model.projectSummary(named:project)
+    }
     private var projectRecord:PlannerProject? { model.projectRecord(named:project) }
     private var projectAccent:Color { model.projectTint(named:project) }
     private var dashboard:ProjectDashboardState { ProjectDashboardState(project:project,tasks:model.tasks,today:today) }
@@ -1084,22 +1320,34 @@ private func projectTimelineEligibleTasks(_ tasks:[PlannerTask]) -> [PlannerTask
 
     var body:some View {
         GeometryReader { geometry in
-            ScrollView {
-                VStack(alignment:.leading,spacing:layout.pageSectionSpacing) {
-                    projectHeader
-                    projectTabBar
-                    switch selectedTab {
-                    case .overview:
-                        overviewContent(availableWidth:geometry.size.width)
-                    case .plan:
-                        planContent(availableWidth:geometry.size.width)
-                    case .notes:
-                        ProjectNotesView(project:project,availableWidth:geometry.size.width)
-                    case .materials:
-                        ProjectMaterialsView(project:project,availableWidth:geometry.size.width)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment:.leading,spacing:layout.pageSectionSpacing) {
+                        projectHeader
+                        projectTabBar
+                        switch selectedTab {
+                        case .overview:
+                            overviewContent(availableWidth:geometry.size.width)
+                        case .plan:
+                            planContent(availableWidth:geometry.size.width)
+                        case .notes:
+                            ProjectNotesView(project:project,availableWidth:geometry.size.width)
+                        case .materials:
+                            ProjectMaterialsView(
+                                project:project,availableWidth:geometry.size.width,
+                                revealMaterial:{ materialID in
+                                    Task { @MainActor in
+                                        await Task.yield()
+                                        withAnimation(.easeInOut(duration:0.2)) {
+                                            proxy.scrollTo(projectMaterialScrollAnchor(materialID),anchor:.center)
+                                        }
+                                    }
+                                }
+                            )
+                        }
                     }
+                    .plannerPageLayout(layout)
                 }
-                .plannerPageLayout(layout)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for:.NSCalendarDayChanged)) { _ in
@@ -1108,6 +1356,8 @@ private func projectTimelineEligibleTasks(_ tasks:[PlannerTask]) -> [PlannerTask
         .onChange(of:scenePhase) { phase in
             if phase == .active { today = PlannerClock.day() }
         }
+        .onAppear(perform:applyPendingContentRoute)
+        .onChange(of:model.pendingProjectContentRoute) { _ in applyPendingContentRoute() }
         .sheet(item:$planningTask) { task in
             ProjectTaskPlanningSheet(taskID:task.id,project:project)
                 .environmentObject(model)
@@ -1140,6 +1390,26 @@ private func projectTimelineEligibleTasks(_ tasks:[PlannerTask]) -> [PlannerTask
                      ? "В этом этапе нет задач. Удаление изменит только структуру проекта."
                      : "В этапе \(count) \(taskWord(count)). После удаления они останутся в проекте и перейдут в раздел «Без этапа». Сроки и зависимости сохранятся.")
             }
+        }
+        .confirmationDialog(
+            "Переместить проект в архив?",
+            isPresented:$confirmProjectArchiving,
+            titleVisibility:.visible
+        ) {
+            Button("Переместить в архив",role:.destructive) { updateProjectArchiveState(true) }
+            Button("Отмена",role:.cancel) {}
+        } message: {
+            Text("Проект исчезнет из рабочих списков и планирования. Задачи, этапы, заметки, материалы и их статусы сохранятся; проект можно восстановить в любой момент.")
+        }
+        .confirmationDialog(
+            "Создать независимую копию проекта?",
+            isPresented:$confirmProjectDuplication,
+            titleVisibility:.visible
+        ) {
+            Button("Создать копию") { duplicateProject() }
+            Button("Отмена",role:.cancel) {}
+        } message: {
+            Text("Этапы, задачи, зависимости, заметки и связи с материалами будут перенесены в новый активный проект. Исходный проект и файлы останутся без изменений.")
         }
     }
 
@@ -1197,7 +1467,7 @@ private func projectTimelineEligibleTasks(_ tasks:[PlannerTask]) -> [PlannerTask
     private var newTaskButton:some View {
         Button { model.newTask(project:project) } label: { Label("Новая задача",systemImage:"plus") }
             .buttonStyle(PlannerPrimaryStyle()).fixedSize()
-            .disabled(!model.dataReady || model.isSavingProject)
+            .disabled(!model.dataReady || model.isSavingProject || projectRecord?.isArchived == true)
     }
 
     private var configureProjectButton:some View {
@@ -1205,24 +1475,59 @@ private func projectTimelineEligibleTasks(_ tasks:[PlannerTask]) -> [PlannerTask
             Label("Настроить",systemImage:"slider.horizontal.3")
         }
         .buttonStyle(PlannerSecondaryStyle()).fixedSize()
-        .disabled(!model.dataReady || model.isSavingProject)
+        .disabled(!model.dataReady || model.isSavingProject || projectRecord?.isArchived == true)
         .help("Настроить проект")
     }
 
     private var projectActionsMenu:some View {
         Menu {
-            Button(action:openProjectEditor) {
-                Label("Настроить проект",systemImage:"slider.horizontal.3")
-            }
-            Button { model.newTask(project:project) } label: {
-                Label("Новая задача",systemImage:"plus")
+            if projectRecord?.isArchived == true {
+                Button { confirmProjectDuplication = true } label: {
+                    Label("Создать копию…",systemImage:"doc.on.doc")
+                }
+                Divider()
+                Button { updateProjectArchiveState(false) } label: {
+                    Label("Восстановить из архива",systemImage:"arrow.uturn.backward.circle")
+                }
+            } else {
+                Button(action:openProjectEditor) {
+                    Label("Настроить проект",systemImage:"slider.horizontal.3")
+                }
+                Button { model.newTask(project:project) } label: {
+                    Label("Новая задача",systemImage:"plus")
+                }
+                Button { confirmProjectDuplication = true } label: {
+                    Label("Создать копию…",systemImage:"doc.on.doc")
+                }
+                Divider()
+                Button(role:.destructive) { confirmProjectArchiving = true } label: {
+                    Label("Переместить в архив",systemImage:"archivebox")
+                }
             }
         } label: {
             Label("Действия",systemImage:"ellipsis")
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden)
         .buttonStyle(PlannerSecondaryStyle()).fixedSize()
-        .disabled(!model.dataReady || model.isSavingProject)
+        .disabled(!model.dataReady || model.isSavingProject || model.isPlanningPending(project:project))
+    }
+
+    private func updateProjectArchiveState(_ archived:Bool) {
+        guard let record = projectRecord else { return }
+        Task {
+            do { _ = try await model.setProjectArchived(record,isArchived:archived) }
+            catch is CancellationError { return }
+            catch { model.alert = AppAlert(message:error.localizedDescription) }
+        }
+    }
+
+    private func duplicateProject() {
+        guard let record = projectRecord else { return }
+        Task {
+            do { _ = try await model.duplicateProject(record) }
+            catch is CancellationError { return }
+            catch { model.alert = AppAlert(message:error.localizedDescription) }
+        }
     }
 
     private func openProjectEditor() {
@@ -1234,8 +1539,12 @@ private func projectTimelineEligibleTasks(_ tasks:[PlannerTask]) -> [PlannerTask
     }
 
     @ViewBuilder private var headerBadges:some View {
-        MetadataBadge(text:projectStatusText,color:projectStatusColor).fixedSize()
-        MetadataBadge(text:nearestDeadlineText,color:nearestDeadlineColor).fixedSize()
+        if projectRecord?.isArchived == true {
+            MetadataBadge(text:"В архиве",color:.gray).fixedSize()
+        } else {
+            MetadataBadge(text:projectStatusText,color:projectStatusColor).fixedSize()
+            MetadataBadge(text:nearestDeadlineText,color:nearestDeadlineColor).fixedSize()
+        }
     }
 
     private var headerStageSummary:some View {
@@ -1445,6 +1754,7 @@ private func projectTimelineEligibleTasks(_ tasks:[PlannerTask]) -> [PlannerTask
                         .buttonStyle(.plain)
                         .accessibilityLabel(tabAccessibilityLabel(tab))
                         .accessibilityValue(selectedTab == tab ? "Выбрано" : "")
+                        .accessibilityAddTraits(selectedTab == tab ? .isSelected : [])
                     }
                 }.padding(.horizontal,layout.scaled(4))
             }
@@ -1554,7 +1864,7 @@ private func projectTimelineEligibleTasks(_ tasks:[PlannerTask]) -> [PlannerTask
 
             VStack(spacing:gap) {
                 ProjectOverviewNextStepsCard(
-                    tasks:state.nextSteps,today:today,
+                    project:project,tasks:state.nextSteps,today:today,
                     showAll:{ showProjectPlan() },
                     createTask:{ model.newTask(project:project) }
                 )
@@ -1597,7 +1907,7 @@ private func projectTimelineEligibleTasks(_ tasks:[PlannerTask]) -> [PlannerTask
             }.frame(width:leftWidth)
             VStack(spacing:gap) {
                 ProjectOverviewNextStepsCard(
-                    tasks:state.nextSteps,today:today,
+                    project:project,tasks:state.nextSteps,today:today,
                     showAll:{ showProjectPlan() },
                     createTask:{ model.newTask(project:project) }
                 )
@@ -1616,7 +1926,7 @@ private func projectTimelineEligibleTasks(_ tasks:[PlannerTask]) -> [PlannerTask
             projectPassport
             projectOverviewStatusCard(state)
             ProjectOverviewNextStepsCard(
-                tasks:state.nextSteps,today:today,
+                project:project,tasks:state.nextSteps,today:today,
                 showAll:{ showProjectPlan() },
                 createTask:{ model.newTask(project:project) }
             )
@@ -1726,7 +2036,7 @@ private func projectTimelineEligibleTasks(_ tasks:[PlannerTask]) -> [PlannerTask
                 Spacer(minLength:layout.scaled(8))
                 if let planText {
                     Text(planText).plannerFont(size:9,weight:.medium).foregroundStyle(projectAccent)
-                        .lineLimit(1).minimumScaleFactor(0.75)
+                        .lineLimit(2).fixedSize(horizontal:false,vertical:true)
                 }
             }
             VStack(alignment:.leading,spacing:layout.scaled(7)) {
@@ -1776,6 +2086,20 @@ private func projectTimelineEligibleTasks(_ tasks:[PlannerTask]) -> [PlannerTask
 
     private func selectProjectTab(_ tab:ProjectDetailTab) {
         withAnimation(.easeOut(duration:0.16)) { selectedTab = tab }
+    }
+
+    private func applyPendingContentRoute() {
+        guard let route = model.pendingProjectContentRoute,route.projectName == project else { return }
+        switch route.destination {
+        case .overview:
+            selectProjectTab(.overview)
+            model.pendingProjectContentRoute = nil
+        case .plan:
+            selectProjectTab(.plan)
+            model.pendingProjectContentRoute = nil
+        case .notes:selectProjectTab(.notes)
+        case .materials:selectProjectTab(.materials)
+        }
     }
 
     /// Overview links describe a fresh destination, so stale filters from a
@@ -2482,6 +2806,7 @@ private struct ProjectStageEditorItem:Identifiable {
     @EnvironmentObject private var model:AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.plannerLayout) private var layout
+    @ScaledMetric(relativeTo:.body) private var textAreaHeightScale:CGFloat = 1
     let project:String
     let item:ProjectStageEditorItem
     @State private var input:ProjectStageInput
@@ -2668,7 +2993,7 @@ private struct ProjectStageEditorItem:Identifiable {
                     .focused($focusedField,equals:field)
                     .accessibilityLabel(title)
             }
-            .frame(height:layout.scaled(105))
+            .frame(height:layout.scaled(105)*textAreaHeightScale)
             .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:layout.scaled(9),style:.continuous))
             .overlay(RoundedRectangle(cornerRadius:layout.scaled(9),style:.continuous)
                 .strokeBorder(focusedField == field ? PlannerTheme.blue.opacity(0.65) : Color.primary.opacity(0.08),
@@ -3107,6 +3432,7 @@ private struct ProjectStageEditorItem:Identifiable {
     @EnvironmentObject private var model:AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.plannerLayout) private var layout
+    @ScaledMetric(relativeTo:.body) private var textAreaHeightScale:CGFloat = 1
     let taskID:Int64
     let project:String
     @State private var editorID = UUID()
@@ -3373,7 +3699,7 @@ private struct ProjectStageEditorItem:Identifiable {
                             .plannerFont(size:11).scrollContentBackground(.hidden)
                             .padding(.horizontal,layout.scaled(5)).padding(.vertical,layout.scaled(4))
                     }
-                    .frame(height:layout.scaled(92))
+                    .frame(height:layout.scaled(92)*textAreaHeightScale)
                     .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:layout.scaled(9)))
                     .overlay(RoundedRectangle(cornerRadius:layout.scaled(9))
                         .strokeBorder(Color.primary.opacity(0.09)))
@@ -3433,6 +3759,9 @@ private struct ProjectStageEditorItem:Identifiable {
                                         in:Capsule())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Установить оставшееся время: \(PlannerTheme.duration(value))")
+                    .accessibilityValue(remainingMinutes == value ? "Выбрано" : "Не выбрано")
+                    .accessibilityAddTraits(remainingMinutes == value ? .isSelected : [])
                 }
             }
         }
@@ -3968,6 +4297,7 @@ private struct ProjectStageEditorItem:Identifiable {
 
 private struct ProjectScopeCard:View {
     @Environment(\.plannerLayout) private var layout
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     let scope:ProjectTaskScope
     let count:Int
     let isSelected:Bool
@@ -3992,6 +4322,11 @@ private struct ProjectScopeCard:View {
                             .lineLimit(1)
                     }
                     Spacer(minLength:0)
+                    if isSelected && differentiateWithoutColor {
+                        Image(systemName:"checkmark.circle.fill")
+                            .plannerFont(size:14,weight:.semibold).foregroundStyle(tint)
+                            .accessibilityHidden(true)
+                    }
                 }
             }
             .overlay(RoundedRectangle(cornerRadius:layout.scaled(21),style:.continuous)
@@ -4001,6 +4336,7 @@ private struct ProjectScopeCard:View {
         .buttonStyle(.plain)
         .accessibilityLabel("\(scope.rawValue): \(count)")
         .accessibilityValue(isSelected ? "Выбрано" : "")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private var symbol:String {
@@ -4329,6 +4665,7 @@ private struct PositionedProjectTimelineRow:Identifiable {
 @MainActor private struct ProjectTimelineTable:View {
     @EnvironmentObject private var model:AppModel
     @Environment(\.plannerLayout) private var layout
+    @ScaledMetric(relativeTo:.body) private var timelineTextScale:CGFloat = 1
     let tasks:[PlannerTask]
     let today:String
     let project:String
@@ -4383,9 +4720,9 @@ private struct PositionedProjectTimelineRow:Identifiable {
     var body:some View {
         let checkboxWidth = min(layout.scaled(46),56)
         let actionWidth = min(layout.scaled(44),54)
-        let headerHeight = layout.scaled(64)
-        let rowHeight = layout.scaled(66)
-        let sectionHeight = layout.scaled(74)
+        let headerHeight = layout.scaled(64)*timelineTextScale
+        let rowHeight = layout.scaled(66)*timelineTextScale
+        let sectionHeight = layout.scaled(74)*timelineTextScale
         let positionedRows = positioned(rows:rows,headerHeight:headerHeight,rowHeight:rowHeight,sectionHeight:sectionHeight)
         let totalHeight = positionedRows.last.map { $0.top+$0.height } ?? headerHeight
         if let window = ProjectTimelineWindow(dueDates:calendarDates,today:today,zoom:zoom) {
@@ -4519,9 +4856,9 @@ private struct PositionedProjectTimelineRow:Identifiable {
 
     private var baseDayWidth:CGFloat {
         switch zoom {
-        case .days:return layout.scaled(76)
-        case .weeks:return layout.scaled(24)
-        case .months:return layout.scaled(8)
+        case .days:return layout.scaled(76)*timelineTextScale
+        case .weeks:return layout.scaled(24)*timelineTextScale
+        case .months:return layout.scaled(8)*timelineTextScale
         }
     }
 
@@ -4764,7 +5101,11 @@ private struct ProjectTimelineUnassignedLabelRow:View {
             }
             .buttonStyle(.plain)
             .disabled(mutationUnavailable)
-            .accessibilityLabel(task.status == "done" ? "Вернуть задачу в работу" : "Отметить задачу выполненной")
+            .accessibilityLabel(
+                task.status == "done"
+                    ? "Вернуть задачу \(task.title) в работу"
+                    : "Отметить задачу \(task.title) выполненной"
+            )
 
             Button(action:onPlan) {
                 VStack(alignment:.leading,spacing:layout.scaled(3)) {
@@ -4806,16 +5147,22 @@ private struct ProjectTimelineUnassignedLabelRow:View {
 
             Menu {
                 Button("Настроить планирование…",action:onPlan)
+                    .disabled(mutationUnavailable)
                 Button("Открыть карточку") { model.showTaskDetails(task) }
                 Button("Изменить") { model.edit(task) }
+                    .disabled(mutationUnavailable)
                 if hasSchedule {
                     Divider()
                     Button("Сдвинуть на день раньше") { model.rescheduleTask(task,byDays:-1) }
+                        .disabled(mutationUnavailable)
                     Button("Сдвинуть на день позже") { model.rescheduleTask(task,byDays:1) }
+                        .disabled(mutationUnavailable)
                 }
                 Button(task.status == "done" ? "Вернуть в работу" : "Завершить") { model.toggle(task) }
+                    .disabled(mutationUnavailable)
                 Divider()
                 Button("В архив…",role:.destructive) { confirmArchive = true }
+                    .disabled(mutationUnavailable)
             } label: {
                 Image(systemName:"ellipsis").plannerFont(size:13)
                     .frame(width:actionWidth,height:rowHeight)
@@ -4823,7 +5170,6 @@ private struct ProjectTimelineUnassignedLabelRow:View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .frame(width:actionWidth,height:rowHeight)
-            .disabled(mutationUnavailable)
             .accessibilityLabel("Действия с задачей \(task.title)")
         }
         .frame(height:rowHeight)
@@ -4907,7 +5253,8 @@ private struct ProjectTimelineUnassignedLabelRow:View {
         }
     }
     private var mutationUnavailable:Bool {
-        !model.dataReady || model.isTaskFamilyMutationPending(task) || model.isPlanningPending(task:task)
+        !model.canMutatePlanning(task:task) ||
+            model.isTaskFamilyMutationPending(task) || model.isPlanningPending(task:task)
     }
 }
 
@@ -5009,7 +5356,6 @@ private struct ProjectTimelineAxisHeader:View {
                         .plannerFont(size:10,weight:.medium)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.7)
                         .frame(width:CGFloat(segment.dayCount)*dayWidth,height:height)
                 }
             }
@@ -5531,6 +5877,7 @@ private func projectTimelineRoundedPath(points:[CGPoint],cornerRadius:CGFloat) -
                             dayWidth:dayWidth,
                             blockedState:model.blockedState(for:task),
                             pending:model.isPlanningPending(task:task),
+                            readOnly:!model.canMutatePlanning(task:task),
                             onPlan:{ onPlanTask(task) }
                         )
                         .position(x:geometry.midX,y:positioned.centerY)
@@ -5623,6 +5970,7 @@ private struct ProjectTimelineStageBaseline:View {
     let dayWidth:CGFloat
     let blockedState:ProjectTaskBlockedState
     let pending:Bool
+    let readOnly:Bool
     let onPlan:()->Void
     @State private var previewDays = 0
     @State private var dragArmed = false
@@ -5661,30 +6009,30 @@ private struct ProjectTimelineStageBaseline:View {
         .help(scheduleHelpText)
         .accessibilityElement(children:.ignore)
         .accessibilityLabel(accessibilityLabel)
-        .accessibilityHint("Мышью удерживай элемент, затем тяни горизонтально. VoiceOver может сдвигать его действиями увеличить и уменьшить")
+        .accessibilityHint(scheduleAccessibilityHint)
         .accessibilityAction(named:"Настроить планирование",onPlan)
-        .accessibilityAction(named:"Сдвинуть на день раньше") {
-            guard !pending,kind != .startOnly else { return }
-            model.rescheduleTask(task,byDays:-1)
-        }
-        .accessibilityAction(named:"Сдвинуть на день позже") {
-            guard !pending,kind != .startOnly else { return }
-            model.rescheduleTask(task,byDays:1)
-        }
-        .accessibilityAdjustableAction { direction in
-            guard !pending,kind != .startOnly else { return }
-            switch direction {
-            case .increment:model.rescheduleTask(task,byDays:1)
-            case .decrement:model.rescheduleTask(task,byDays:-1)
-            @unknown default:break
-            }
-        }
+        .modifier(ProjectTimelineRescheduleAccessibility(
+            enabled:canReschedule,
+            earlier:{ model.rescheduleTask(task,byDays:-1) },
+            later:{ model.rescheduleTask(task,byDays:1) }
+        ))
+    }
+
+    private var canReschedule:Bool { !pending && !readOnly && kind != .startOnly }
+    private var scheduleAccessibilityHint:String {
+        if readOnly { return "Проект находится в архиве. Планирование доступно только для просмотра" }
+        if pending { return "Изменение планирования сохраняется. Дождись завершения" }
+        if kind == .startOnly { return "Открой планирование, чтобы задать полный интервал задачи" }
+        return "Мышью удерживай элемент, затем тяни горизонтально. VoiceOver может сдвигать его действиями увеличить и уменьшить"
     }
 
     private var intervalBar:some View {
-        HStack(spacing:layout.scaled(5)) {
+        ViewThatFits(in:.horizontal) {
+            HStack(spacing:layout.scaled(5)) {
+                Image(systemName:badgeState.symbol).plannerFont(size:8.5,weight:.semibold)
+                Text(badgeState.title).plannerFont(size:9.5,weight:.semibold).lineLimit(1)
+            }
             Image(systemName:badgeState.symbol).plannerFont(size:8.5,weight:.semibold)
-            Text(badgeState.title).plannerFont(size:9.5,weight:.semibold).lineLimit(1).minimumScaleFactor(0.82)
         }
         .foregroundStyle(color)
         .padding(.horizontal,layout.scaled(8))
@@ -5718,6 +6066,7 @@ private struct ProjectTimelineStageBaseline:View {
     }
 
     private var scheduleHelpText:String {
+        if readOnly { return "\(task.title) · \(badgeState.title). Проект в архиве: изменение сроков недоступно" }
         let action = kind == .startOnly
             ? "Открой планирование и укажи дату окончания"
             : "Удерживай, затем тяни горизонтально; обычное перетаскивание прокручивает календарь"
@@ -5728,7 +6077,7 @@ private struct ProjectTimelineStageBaseline:View {
         LongPressGesture(minimumDuration:0.32,maximumDistance:4)
             .sequenced(before:DragGesture(minimumDistance:0,coordinateSpace:.local))
             .onChanged { value in
-                guard !pending,kind != .startOnly else { return }
+                guard !pending,!readOnly,kind != .startOnly else { return }
                 switch value {
                 case .first(true):
                     dragArmed = true
@@ -5748,7 +6097,7 @@ private struct ProjectTimelineStageBaseline:View {
             }
             .onEnded { value in
                 var days = 0
-                if !pending,kind != .startOnly,dragAxis == .horizontal,
+                if !pending,!readOnly,kind != .startOnly,dragAxis == .horizontal,
                    case .second(true,let drag?) = value {
                     days = Int((drag.translation.width/dayWidth).rounded())
                 }
@@ -5786,6 +6135,29 @@ private struct ProjectTimelineStageBaseline:View {
             : kind == .deadline ? "Срок задачи"
             : kind == .startOnly ? "Дата начала" : "Интервал"
         return "\(kindText): \(task.title). Статус: \(badgeState.title)"
+    }
+}
+
+@MainActor private struct ProjectTimelineRescheduleAccessibility:ViewModifier {
+    let enabled:Bool
+    let earlier:()->Void
+    let later:()->Void
+
+    @ViewBuilder func body(content:Content) -> some View {
+        if enabled {
+            content
+                .accessibilityAction(named:"Сдвинуть на день раньше",earlier)
+                .accessibilityAction(named:"Сдвинуть на день позже",later)
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment:later()
+                    case .decrement:earlier()
+                    @unknown default:break
+                    }
+                }
+        } else {
+            content
+        }
     }
 }
 
@@ -5900,7 +6272,7 @@ private struct ProjectOverviewMetricCard:View {
                         Text(title).plannerFont(size:10,weight:.semibold)
                         HStack(alignment:.firstTextBaseline,spacing:layout.scaled(9)) {
                             Text(value).plannerFont(size:19,weight:.semibold)
-                                .lineLimit(1).minimumScaleFactor(0.7)
+                                .lineLimit(2).fixedSize(horizontal:false,vertical:true)
                             Text(caption).plannerFont(size:9).foregroundStyle(.secondary)
                                 .lineLimit(2).fixedSize(horizontal:false,vertical:true)
                         }
@@ -6051,6 +6423,7 @@ private struct ProjectOverviewStageTrack:View {
 @MainActor private struct ProjectOverviewNextStepsCard:View {
     @EnvironmentObject private var model:AppModel
     @Environment(\.plannerLayout) private var layout
+    let project:String
     let tasks:[PlannerTask]
     let today:String
     let showAll:()->Void
@@ -6075,7 +6448,7 @@ private struct ProjectOverviewStageTrack:View {
                             .lineSpacing(layout.scaled(3))
                         Button("Добавить задачу",action:createTask)
                             .buttonStyle(PlannerSecondaryStyle())
-                            .disabled(!model.dataReady || model.isSavingTask)
+                            .disabled(!model.canMutatePlanning(project:project) || model.isSavingTask)
                     }
                     .padding(.vertical,layout.scaled(5))
                 } else {
@@ -6105,7 +6478,7 @@ private struct ProjectOverviewStageTrack:View {
                     .frame(width:layout.scaled(24),height:layout.scaled(36))
             }
             .buttonStyle(.plain)
-            .disabled(!model.dataReady || model.isTaskFamilyMutationPending(task))
+            .disabled(mutationUnavailable(task))
             .accessibilityLabel("Завершить задачу \(task.title)")
 
             Button { model.showTaskDetails(task) } label: {
@@ -6126,14 +6499,15 @@ private struct ProjectOverviewStageTrack:View {
             Menu {
                 Button("Открыть",systemImage:"arrow.right") { model.showTaskDetails(task) }
                 Button("Изменить",systemImage:"pencil") { model.edit(task) }
+                    .disabled(mutationUnavailable(task))
                 Button("Завершить",systemImage:"checkmark") { model.toggle(task) }
+                    .disabled(mutationUnavailable(task))
             } label: {
                 Image(systemName:"ellipsis")
                     .plannerFont(size:12,weight:.semibold)
                     .frame(width:layout.scaled(28),height:layout.scaled(32))
             }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .disabled(!model.dataReady || model.isTaskFamilyMutationPending(task))
             .accessibilityLabel("Действия с задачей \(task.title)")
         }
         .padding(.vertical,layout.scaled(7))
@@ -6144,6 +6518,9 @@ private struct ProjectOverviewStageTrack:View {
         case .past,.today,.invalidDeadline:return .orange
         case .soon,.later,.withoutDeadline:return .secondary
         }
+    }
+    private func mutationUnavailable(_ task:PlannerTask) -> Bool {
+        !model.canMutatePlanning(task:task) || model.isTaskFamilyMutationPending(task)
     }
 }
 
@@ -6830,7 +7207,12 @@ private struct ProjectLegendRow:View {
                     .foregroundStyle(task.status == "done" ? Color.green : Color.secondary.opacity(0.55))
                     .frame(width:layout.scaled(40),height:layout.scaled(40))
             }.buttonStyle(.plain)
-                .accessibilityLabel(task.status == "done" ? "Вернуть задачу в работу" : "Отметить задачу выполненной")
+                .disabled(mutationUnavailable)
+                .accessibilityLabel(
+                    task.status == "done"
+                        ? "Вернуть задачу \(task.title) в работу"
+                        : "Отметить задачу \(task.title) выполненной"
+                )
             Button { model.showTaskDetails(task) } label: {
                 HStack(alignment:.center,spacing:layout.scaled(12)) {
                     VStack(alignment:.leading,spacing:layout.scaled(6)) {
@@ -6854,16 +7236,18 @@ private struct ProjectLegendRow:View {
             Menu {
                 Button("Открыть карточку") { model.showTaskDetails(task) }
                 Button("Изменить") { model.edit(task) }
+                    .disabled(mutationUnavailable)
                 Button(task.status == "done" ? "Вернуть в работу" : "Завершить") { model.toggle(task) }
+                    .disabled(mutationUnavailable)
                 Divider()
                 Button("В архив…",role:.destructive) { confirmArchive = true }
+                    .disabled(mutationUnavailable)
             } label: {
                 Image(systemName:"ellipsis").plannerFont(size:15)
                     .frame(width:layout.scaled(40),height:layout.scaled(40))
             }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel("Действия с задачей \(task.title)")
         }.padding(.horizontal,layout.scaled(20)).padding(.vertical,layout.scaled(14))
-            .disabled(!model.dataReady || model.isTaskFamilyMutationPending(task))
             .confirmationDialog("Переместить задачу в архив?",isPresented:$confirmArchive,titleVisibility:.visible) {
                 Button("Переместить в архив",role:.destructive) { model.archive(task) }
                 Button("Отмена",role:.cancel) {}
@@ -6886,6 +7270,13 @@ private struct ProjectLegendRow:View {
     private var deadlineLabel:String {
         projectDueLabel(task,today:PlannerClock.day())
     }
+    private var mutationUnavailable:Bool {
+        !model.canMutatePlanning(task:task) || model.isTaskFamilyMutationPending(task)
+    }
+}
+
+func projectMaterialScrollAnchor(_ materialID:Int64) -> String {
+    "project-material-\(materialID)"
 }
 
 @MainActor private struct ProjectMaterialsView:View {
@@ -6893,11 +7284,14 @@ private struct ProjectLegendRow:View {
     @Environment(\.plannerLayout) private var layout
     let project:String
     let availableWidth:CGFloat
+    let revealMaterial:(Int64)->Void
     @State private var isDropTargeted = false
     @State private var materialToRemove:ProjectMaterial?
+    @State private var highlightedMaterialID:Int64?
 
     private var materials:[ProjectMaterial] { model.materials(in:project) }
     private var operationPending:Bool { model.isProjectMaterialOperationPending(project:project) }
+    private var mutationsBlocked:Bool { !model.canMutatePlanning(project:project) }
     private var totalBytes:Int64 {
         materials.reduce(0) { total,material in
             let (sum,overflow) = total.addingReportingOverflow(max(0,material.byte_size))
@@ -6962,6 +7356,8 @@ private struct ProjectLegendRow:View {
         } message: {
             Text("Связь с проектом будет удалена. Оригинальный файл останется на своём месте и не изменится.")
         }
+        .onAppear(perform:applyPendingMaterialRoute)
+        .onChange(of:model.pendingProjectContentRoute) { _ in applyPendingMaterialRoute() }
     }
 
     private var materialsHeader:some View {
@@ -7026,7 +7422,7 @@ private struct ProjectLegendRow:View {
             }
         }
         .buttonStyle(PlannerPrimaryStyle())
-        .disabled(!model.dataReady || operationPending)
+        .disabled(!model.dataReady || operationPending || mutationsBlocked)
         .accessibilityHint("Открывает окно выбора одного или нескольких файлов")
     }
 
@@ -7058,7 +7454,7 @@ private struct ProjectLegendRow:View {
                         Button { model.chooseProjectMaterials(for:project) } label: {
                             Label("Выбрать файлы",systemImage:"plus")
                         }
-                        .disabled(!model.dataReady || operationPending)
+                        .disabled(!model.dataReady || operationPending || mutationsBlocked)
                     }
                     .padding(.horizontal,layout.scaled(22)).padding(.vertical,layout.scaled(36))
                     .frame(maxWidth:.infinity)
@@ -7069,8 +7465,10 @@ private struct ProjectLegendRow:View {
                                 material:material,
                                 availability:model.projectMaterialAvailability(for:material),
                                 operationPending:operationPending,
+                                isHighlighted:highlightedMaterialID == material.id,
                                 requestRemoval:{ materialToRemove = material }
                             )
+                            .id(projectMaterialScrollAnchor(material.id))
                             if material.id != materials.last?.id {
                                 Divider().padding(.leading,layout.scaled(72))
                             }
@@ -7088,11 +7486,11 @@ private struct ProjectLegendRow:View {
             dropCardContent
         }
         .dropDestination(for:URL.self) { urls,_ in
-            guard model.dataReady, !operationPending, !urls.isEmpty else { return false }
+            guard model.dataReady,!mutationsBlocked,!operationPending,!urls.isEmpty else { return false }
             model.attachProjectFiles(urls,to:project)
             return true
         } isTargeted: { targeted in
-            isDropTargeted = targeted && model.dataReady && !operationPending
+            isDropTargeted = targeted && model.dataReady && !mutationsBlocked && !operationPending
         }
         .accessibilityElement(children:.contain)
         .accessibilityLabel("Добавление файлов в проект \(project)")
@@ -7116,7 +7514,7 @@ private struct ProjectLegendRow:View {
             Button { model.chooseProjectMaterials(for:project) } label: {
                 Label("Выбрать файлы…",systemImage:"folder")
             }
-            .disabled(!model.dataReady || operationPending)
+            .disabled(!model.dataReady || operationPending || mutationsBlocked)
         }
         .padding(layout.scaled(22))
         .frame(maxWidth:.infinity,minHeight:layout.scaled(180))
@@ -7156,6 +7554,16 @@ private struct ProjectLegendRow:View {
     private func byteSizeLabel(_ bytes:Int64) -> String {
         ByteCountFormatter.string(fromByteCount:max(0,bytes),countStyle:.file)
     }
+
+    private func applyPendingMaterialRoute() {
+        guard let route = model.pendingProjectContentRoute,
+              route.projectName == project,route.destination == .materials,
+              let materialID = route.entityID,
+              materials.contains(where:{ $0.id == materialID }) else { return }
+        highlightedMaterialID = materialID
+        model.pendingProjectContentRoute = nil
+        revealMaterial(materialID)
+    }
 }
 
 @MainActor private struct ProjectMaterialRow:View {
@@ -7164,7 +7572,11 @@ private struct ProjectLegendRow:View {
     let material:ProjectMaterial
     let availability:ProjectMaterialAvailability
     let operationPending:Bool
+    let isHighlighted:Bool
     let requestRemoval:()->Void
+    private var mutationsBlocked:Bool {
+        model.projectRecords.first(where:{ $0.id == material.project_id })?.isArchived == true
+    }
 
     var body:some View {
         ViewThatFits(in:.horizontal) {
@@ -7193,7 +7605,8 @@ private struct ProjectLegendRow:View {
             }
         }
         .padding(.horizontal,layout.scaled(18)).padding(.vertical,layout.scaled(13))
-        .background(statusTint.opacity(availability == .available ? 0 : 0.035))
+        .background(isHighlighted ? PlannerTheme.blue.opacity(0.07) :
+                    statusTint.opacity(availability == .available ? 0 : 0.035))
         .accessibilityElement(children:.contain)
     }
 
@@ -7244,9 +7657,13 @@ private struct ProjectLegendRow:View {
                 .disabled(true)
                 .accessibilityLabel("Проверяется доступность файла \(material.display_name)")
         case .missing,.permissionDenied,.invalidBookmark:
-            Button("Найти файл…") { model.relinkProjectMaterial(material) }
-                .disabled(operationPending)
-                .accessibilityLabel("Найти заново файл \(material.display_name)")
+            if mutationsBlocked {
+                Text("Недоступен").plannerFont(size:10,weight:.medium).foregroundStyle(.secondary)
+            } else {
+                Button("Найти файл…") { model.relinkProjectMaterial(material) }
+                    .disabled(operationPending)
+                    .accessibilityLabel("Найти заново файл \(material.display_name)")
+            }
         }
     }
 
@@ -7257,9 +7674,11 @@ private struct ProjectLegendRow:View {
                 Button("Показать в Finder") { model.revealProjectMaterial(material) }
                 Divider()
             }
-            Button("Найти файл заново…") { model.relinkProjectMaterial(material) }
-            Divider()
-            Button("Удалить из проекта…",role:.destructive,action:requestRemoval)
+            if !mutationsBlocked {
+                Button("Найти файл заново…") { model.relinkProjectMaterial(material) }
+                Divider()
+                Button("Удалить из проекта…",role:.destructive,action:requestRemoval)
+            }
         } label: {
             Image(systemName:"ellipsis")
                 .plannerFont(size:14,weight:.semibold)
@@ -7421,25 +7840,25 @@ private struct ProjectLegendRow:View {
                 Button { model.edit(task) } label: {
                     Label("Изменить",systemImage:"pencil")
                 }.buttonStyle(PlannerSecondaryStyle())
-                    .disabled(!model.dataReady || familyArchived || model.isTaskFamilyMutationPending(task))
+                    .disabled(mutationUnavailable)
                 Button { model.restore(task) } label: {
                     Label("Восстановить",systemImage:"arrow.uturn.backward")
                 }.buttonStyle(PlannerPrimaryStyle())
-                    .disabled(!model.dataReady || familyArchived || model.isTaskFamilyMutationPending(task))
+                    .disabled(mutationUnavailable)
             } else {
                 Button { showPlanning = true } label: {
                     Label("Планирование",systemImage:"calendar.badge.clock")
                 }
                 .buttonStyle(PlannerSecondaryStyle())
-                .disabled(!model.canMutatePlanning(task:task) || familyArchived)
+                .disabled(mutationUnavailable)
                 Button { model.toggle(task) } label: {
                     Label(task.status == "done" ? "Вернуть в работу" : "Завершить",
                           systemImage:task.status == "done" ? "arrow.uturn.backward" : "checkmark")
                 }.buttonStyle(PlannerSecondaryStyle())
-                    .disabled(!model.dataReady || familyArchived || model.isTaskFamilyMutationPending(task))
+                    .disabled(mutationUnavailable)
                 Button { model.edit(task) } label: { Label("Изменить",systemImage:"pencil") }
                     .buttonStyle(PlannerPrimaryStyle())
-                    .disabled(!model.dataReady || familyArchived || model.isTaskFamilyMutationPending(task))
+                    .disabled(mutationUnavailable)
             }
         }
     }
@@ -7478,7 +7897,7 @@ private struct ProjectLegendRow:View {
                         Spacer()
                         Button("Настроить") { showPlanning = true }
                             .buttonStyle(.bordered).controlSize(.small)
-                            .disabled(!model.canMutatePlanning(task:task) || familyArchived)
+                            .disabled(mutationUnavailable)
                     }
                     informationRow(
                         "Тип работы",value:workItemKindTitle(taskPlanning.kind),
@@ -7673,6 +8092,9 @@ private struct ProjectLegendRow:View {
     }
     private var backHelp:String { model.parent(of:task) == nil ? "Назад к проекту" : "Назад к родительской задаче" }
     private var familyArchived:Bool { model.parent(of:task)?.status == "archived" }
+    private var mutationUnavailable:Bool {
+        !model.canMutatePlanning(task:task) || familyArchived || model.isTaskFamilyMutationPending(task)
+    }
     private func timestampLabel(_ timestamp:String) -> String {
         guard !timestamp.isEmpty else { return "—" }
         guard let date = PlannerClock.timestampDate(timestamp) else { return timestamp }
@@ -7690,7 +8112,10 @@ private struct ProjectLegendRow:View {
     private var children:[PlannerTask] { model.subtasks(of:task) }
     private var archived:[PlannerTask] { model.archivedSubtasks(of:task) }
     private var progress:TaskProgress { model.subtaskProgress(of:task) }
-    private var canAdd:Bool { task.status == "todo" && model.dataReady && !model.isTaskFamilyMutationPending(task) }
+    private var canAdd:Bool {
+        task.status == "todo" && model.canMutatePlanning(task:task) && !model.isTaskFamilyMutationPending(task)
+    }
+    private var isReadOnlyProject:Bool { model.projectRecord(named:task.project)?.isArchived == true }
     private var allDone:Bool { progress.total > 0 && progress.completed == progress.total }
 
     var body:some View {
@@ -7809,7 +8234,9 @@ private struct ProjectLegendRow:View {
             EmptyState(
                 symbol:task.status == "todo" ? "square.stack.3d.up" : "checkmark.square",
                 title:archived.isEmpty ? "Подзадач пока нет" : "Активных подзадач нет",
-                text:task.status == "todo"
+                text:isReadOnlyProject
+                    ? "Проект находится в архиве. Подзадачи доступны только для просмотра."
+                    : task.status == "todo"
                     ? "Добавь первый конкретный шаг. Его срок и оценка будут учитываться отдельно."
                     : task.status == "done"
                         ? "Чтобы добавить шаги, сначала верни задачу в работу."
@@ -7848,21 +8275,29 @@ private struct ProjectLegendRow:View {
     private var completeParentButton:some View {
         Button { model.toggle(task) } label: { Label("Завершить задачу",systemImage:"checkmark") }
             .buttonStyle(PlannerPrimaryStyle())
-            .disabled(!model.dataReady || model.isTaskFamilyMutationPending(task))
+            .disabled(!model.canMutatePlanning(task:task) || model.isTaskFamilyMutationPending(task))
     }
 
     private func archivedRow(_ child:PlannerTask) -> some View {
         HStack(spacing:layout.scaled(11)) {
             Image(systemName:"archivebox").plannerFont(size:13).foregroundStyle(.secondary)
                 .frame(width:layout.scaled(32),height:layout.scaled(32))
-            Text(child.title).plannerFont(size:11).foregroundStyle(.secondary).lineLimit(2)
+            Button { model.showTaskDetails(child) } label: {
+                Text(child.title).plannerFont(size:11).foregroundStyle(.secondary)
+                    .lineLimit(2).multilineTextAlignment(.leading)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+            }
+            .buttonStyle(.plain)
+            .help("Открыть подзадачу")
             Spacer()
             Button("Изменить") { model.edit(child) }
                 .buttonStyle(.bordered).controlSize(.small)
-                .disabled(task.status == "archived" || !model.dataReady || model.isTaskFamilyMutationPending(child))
+                .disabled(task.status == "archived" || !model.canMutatePlanning(task:child) ||
+                    model.isTaskFamilyMutationPending(child))
             Button("Восстановить") { model.restore(child) }
                 .buttonStyle(.bordered).controlSize(.small)
-                .disabled(task.status == "archived" || !model.dataReady || model.isTaskFamilyMutationPending(child))
+                .disabled(task.status == "archived" || !model.canMutatePlanning(task:child) ||
+                    model.isTaskFamilyMutationPending(child))
         }
         .padding(.horizontal,layout.scaled(2)).padding(.vertical,layout.scaled(7))
     }
@@ -7878,7 +8313,7 @@ private struct ProjectLegendRow:View {
     @State private var confirmArchive = false
 
     private var unavailable:Bool {
-        parentArchived || !model.dataReady || model.isTaskFamilyMutationPending(child)
+        parentArchived || !model.canMutatePlanning(task:child) || model.isTaskFamilyMutationPending(child)
     }
 
     var body:some View {
@@ -7910,17 +8345,17 @@ private struct ProjectLegendRow:View {
 
             Menu {
                 Button("Открыть карточку") { model.showTaskDetails(child) }
-                Button("Изменить") { model.edit(child) }.disabled(parentArchived)
+                Button("Изменить") { model.edit(child) }.disabled(unavailable)
                 Divider()
-                Button("Переместить выше") { model.moveSubtask(child,direction:-1) }.disabled(index == 0 || parentArchived)
-                Button("Переместить ниже") { model.moveSubtask(child,direction:1) }.disabled(index+1 == count || parentArchived)
+                Button("Переместить выше") { model.moveSubtask(child,direction:-1) }.disabled(index == 0 || unavailable)
+                Button("Переместить ниже") { model.moveSubtask(child,direction:1) }.disabled(index+1 == count || unavailable)
                 Divider()
-                Button("В архив…",role:.destructive) { confirmArchive = true }.disabled(parentArchived)
+                Button("В архив…",role:.destructive) { confirmArchive = true }.disabled(unavailable)
             } label: {
                 Image(systemName:"ellipsis").plannerFont(size:14)
                     .frame(width:layout.scaled(40),height:layout.scaled(40))
             }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(unavailable)
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .accessibilityLabel("Действия с подзадачей \(child.title)")
         }
         .padding(.horizontal,layout.scaled(16)).padding(.vertical,layout.scaled(9))
@@ -7932,10 +8367,10 @@ private struct ProjectLegendRow:View {
             Text("Подзадача исчезнет из прогресса, но её можно будет восстановить.")
         }
         .accessibilityAction(named:"Переместить выше") {
-            if index > 0, !parentArchived { model.moveSubtask(child,direction:-1) }
+            if index > 0, !unavailable { model.moveSubtask(child,direction:-1) }
         }
         .accessibilityAction(named:"Переместить ниже") {
-            if index+1 < count, !parentArchived { model.moveSubtask(child,direction:1) }
+            if index+1 < count, !unavailable { model.moveSubtask(child,direction:1) }
         }
     }
 
@@ -8019,8 +8454,9 @@ private struct ProjectMetricCard:View {
                 IconTile(symbol:symbol,tint:tint,size:37)
                 VStack(alignment:.leading,spacing:layout.scaled(4)) {
                     Text(title).plannerFont(size:11).foregroundStyle(.secondary)
-                    Text(value).plannerFont(size:20,weight:.semibold).lineLimit(1).minimumScaleFactor(0.7)
-                    Text(caption).plannerFont(size:10).foregroundStyle(.secondary).lineLimit(1)
+                    Text(value).plannerFont(size:20,weight:.semibold)
+                        .lineLimit(2).fixedSize(horizontal:false,vertical:true)
+                    Text(caption).plannerFont(size:10).foregroundStyle(.secondary).lineLimit(2)
                 }
             }
         }

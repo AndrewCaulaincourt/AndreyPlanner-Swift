@@ -6,6 +6,7 @@ import PlannerCore
 @MainActor struct AssistantView:View {
     @EnvironmentObject private var model:AppModel
     @Environment(\.plannerLayout) private var layout
+    @ScaledMetric(relativeTo:.body) private var composerHeightScale:CGFloat = 1
     var body:some View {
         VStack(alignment:.leading,spacing:0) {
             PlannerPageHeader(
@@ -41,6 +42,8 @@ import PlannerCore
                                         Text("Задачи пока не добавлены.").plannerFont(size:10).foregroundStyle(.secondary)
                                     }
                                 }.padding(layout.scaled(14))
+                                    .accessibilityElement(children:.combine)
+                                    .accessibilityLabel("Помощник готовит предложение. Задачи пока не добавлены")
                             }
                             Color.clear.frame(height:1).id("chat-bottom")
                         }.padding(.vertical,layout.scaled(12)).padding(.horizontal,layout.scaled(2))
@@ -68,11 +71,14 @@ import PlannerCore
         PlannerCard(padding:14) {
             VStack(spacing:layout.scaled(10)) {
                 TextEditor(text:$model.composer).plannerFont(size:13).scrollContentBackground(.hidden)
-                    .frame(height:layout.scaled(80)).accessibilityLabel("Сообщение помощнику")
+                    .frame(height:layout.scaled(80)*composerHeightScale)
+                    .accessibilityLabel("Сообщение помощнику")
+                    .accessibilityHint("Введи запрос. Команда плюс Return отправляет сообщение")
                     .overlay(alignment:.topLeading) {
                         if model.composer.isEmpty {
                             Text("Например: есть два часа. Нужно подготовиться к занятиям и проверить звук в MindFlow.")
                                 .plannerFont(size:13).foregroundStyle(.tertiary).padding(.top,layout.scaled(1)).padding(.leading,layout.scaled(5)).allowsHitTesting(false)
+                                .accessibilityHidden(true)
                         }
                     }
                 Divider()
@@ -103,7 +109,11 @@ import PlannerCore
             if isUser { Spacer(minLength:layout.scaled(70)) }
             VStack(alignment:.leading,spacing:layout.scaled(11)) {
                 HStack(spacing:layout.scaled(8)) {
-                    if !isUser { Image(systemName:message.role == "notice" ? "info.circle" : "sparkles").plannerFont(size:13).foregroundStyle(message.role == "notice" ? Color.orange : .purple) }
+                    if !isUser {
+                        Image(systemName:message.role == "notice" ? "info.circle" : "sparkles")
+                            .plannerFont(size:13).foregroundStyle(message.role == "notice" ? Color.orange : .purple)
+                            .accessibilityHidden(true)
+                    }
                     Text(isUser ? "Ты" : message.role == "notice" ? "Сообщение приложения" : "Помощник")
                         .plannerFont(size:11,weight:.semibold)
                     if let date = PlannerClock.timestampDate(message.created_at) {
@@ -125,6 +135,14 @@ import PlannerCore
             .background(isUser ? PlannerTheme.blue.opacity(0.075) : Color.clear,in:RoundedRectangle(cornerRadius:layout.scaled(16),style:.continuous))
             if !isUser { Spacer(minLength:0) }
         }
+        .accessibilityElement(children:.contain)
+        .accessibilityLabel(messageAccessibilityLabel)
+    }
+
+    private var messageAccessibilityLabel:String {
+        let author = isUser ? "Ты" : message.role == "notice" ? "Сообщение приложения" : "Помощник"
+        guard let date = PlannerClock.timestampDate(message.created_at) else { return author }
+        return "\(author), \(PlannerTheme.dateLabel(date,format:"HH:mm"))"
     }
 }
 @MainActor struct DraftCardView:View {
@@ -148,6 +166,18 @@ import PlannerCore
                         .plannerFont(size:11).foregroundStyle(draft.status == "saved" ? Color.green : Color.secondary)
                 }
             }
-        }.opacity(draft.status == "pending" ? 1 : 0.65)
+        }
+        .opacity(draft.status == "pending" ? 1 : 0.65)
+        .accessibilityElement(children:.contain)
+        .accessibilityLabel("Предложение задачи: \(draft.task.title)")
+        .accessibilityValue(draftAccessibilityStatus)
+    }
+
+    private var draftAccessibilityStatus:String {
+        switch draft.status {
+        case "saved":return "Добавлено в задачи"
+        case "discarded":return "Черновик отклонён"
+        default:return "Ожидает решения"
+        }
     }
 }

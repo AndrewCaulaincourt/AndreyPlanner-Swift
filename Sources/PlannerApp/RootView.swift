@@ -11,6 +11,7 @@ import PlannerCore
     @AppStorage("reduceMotion") private var reduceMotion = false
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     var body:some View {
         GeometryReader { viewport in
             let metrics = PlannerLayoutMetrics(viewport:viewport.size)
@@ -49,11 +50,18 @@ import PlannerCore
                     Label(toast,systemImage:"checkmark.circle.fill")
                         .plannerFont(size:12,weight:.medium)
                         .padding(.horizontal,metrics.scaled(20)).padding(.vertical,metrics.scaled(13))
-                        .background(.regularMaterial,in:Capsule())
+                        .background(
+                            (reduceTransparency || systemReduceTransparency)
+                                ? AnyShapeStyle(Color(nsColor:.windowBackgroundColor))
+                                : AnyShapeStyle(.regularMaterial),
+                            in:Capsule()
+                        )
                         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
                         .shadow(color:.black.opacity(0.1),radius:metrics.scaled(16),y:metrics.scaled(5))
                         .padding(.bottom,metrics.scaled(22)).allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                        .accessibilityElement(children:.combine)
+                        .accessibilityLabel("Готово: \(toast)")
+                        .accessibilitySortPriority(100)
                 }
             }
             .toolbar {
@@ -96,12 +104,23 @@ import PlannerCore
         .transaction { if reduceMotion || systemReduceMotion { $0.animation = nil; $0.disablesAnimations = true } }
         .sheet(item:$model.editor) { item in TaskEditorView(item:item).environmentObject(model) }
         .sheet(isPresented:$model.showSettings) { SettingsView().environmentObject(model) }
+        .sheet(isPresented:$model.showGlobalSearch) {
+            GlobalSearchSheet(
+                index:model.makeGlobalSearchIndex(),
+                onSelect:{ model.openGlobalSearchAction($0) },
+                onDismiss:{ model.showGlobalSearch = false }
+            )
+            .environmentObject(model)
+        }
         .alert(item:$model.alert) { alert in
             Alert(title:Text("Планировщик"),message:Text(alert.message),dismissButton:.default(Text("Понятно")))
         }
+        .overlay {
+            if !model.showSettings { DataRecoveryOverlay().environmentObject(model) }
+        }
         .task { if model.store != nil, model.startupError == nil { await model.checkHealth() } }
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
-            if model.store != nil, model.startupError == nil { model.perform { try model.reload() } }
+            model.applicationDidBecomeActive()
         }
     }
     private func startupLoading(metrics:PlannerLayoutMetrics) -> some View {
@@ -130,18 +149,19 @@ import PlannerCore
                 }
             }.padding(.horizontal,metrics.scaled(20)).padding(.top,metrics.scaled(22)).padding(.bottom,metrics.scaled(26))
             Button {
-                model.showTaskSearch()
+                model.presentGlobalSearch()
             } label: {
-                HStack(spacing:metrics.scaled(8)) { Image(systemName:"magnifyingglass"); Text("Найти задачу"); Spacer(); Text("⌘F").foregroundStyle(.tertiary) }
+                HStack(spacing:metrics.scaled(8)) { Image(systemName:"magnifyingglass"); Text("Поиск по всему"); Spacer(); Text("⌘F").foregroundStyle(.tertiary) }
                     .plannerFont(size:11).foregroundStyle(.secondary).padding(metrics.scaled(10))
                     .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:metrics.scaled(9)))
                     .overlay(RoundedRectangle(cornerRadius:metrics.scaled(9)).strokeBorder(Color.primary.opacity(0.06)))
             }.buttonStyle(.plain).padding(.horizontal,metrics.scaled(17)).padding(.bottom,metrics.scaled(22))
-                .disabled(!model.dataReady)
+                .disabled(!model.dataReady || model.showGlobalSearch)
             ScrollView {
                 VStack(alignment:.leading,spacing:metrics.scaled(6)) {
                     Text("Моё пространство").plannerFont(size:11,weight:.semibold).foregroundStyle(.secondary)
                         .padding(.horizontal,metrics.scaled(13)).padding(.bottom,metrics.scaled(5))
+                        .accessibilityAddTraits(.isHeader)
                     ForEach(PlannerPage.allCases) { page in
                         Button {
                             if page == .tasks { model.showTasks() }
@@ -152,6 +172,11 @@ import PlannerCore
                                 IconTile(symbol:page.symbol,tint:page.tint,size:26)
                                 Text(page.title).plannerFont(size:12,weight:model.page == page ? .semibold : .regular)
                                 Spacer()
+                                if model.page == page && differentiateWithoutColor {
+                                    Image(systemName:"checkmark")
+                                        .plannerFont(size:9,weight:.bold)
+                                        .accessibilityHidden(true)
+                                }
                                 if page == .tasks {
                                     Text("\(model.activeTasks.count)").plannerFont(size:11).foregroundStyle(.secondary)
                                 } else if page == .projects {
@@ -161,7 +186,11 @@ import PlannerCore
                                 .background(model.page == page ? Color(nsColor:.controlBackgroundColor) : Color.clear,
                                             in:RoundedRectangle(cornerRadius:metrics.scaled(11),style:.continuous))
                                 .contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityAddTraits(model.page == page ? .isSelected : [])
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(page.title)
+                        .accessibilityValue(model.page == page ? "Выбрано" : "Не выбрано")
+                        .accessibilityAddTraits(model.page == page ? .isSelected : [])
                             .disabled(!model.dataReady)
                     }
                 }.padding(.horizontal,metrics.scaled(12))
@@ -225,17 +254,25 @@ import PlannerCore
                     ? "База открыта в режиме восстановления. Можно сохранить исходную копию или экспортировать необработанные записи; приложение не заменяет файл пустой базой."
                     : "Исходная база не заменена пустой. Закрой старую версию и проверь доступ к папке данных.")
                 .plannerFont(size:12).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            HStack(spacing:metrics.scaled(8)) {
-                Button("Открыть папку данных") { model.revealData() }
-                if canRecover {
-                    Button("Экспорт JSON…") { model.exportData() }
-                    Button("Копия базы…") { model.backupData() }
-                }
-                Button("Повторить") { model.openStore() }
-                    .buttonStyle(PlannerPrimaryStyle())
-                    .disabled(model.hasRecoveryProtectedDraft)
+            ViewThatFits(in:.horizontal) {
+                HStack(spacing:metrics.scaled(8)) { recoveryActions(canRecover:canRecover) }
+                VStack(spacing:metrics.scaled(8)) { recoveryActions(canRecover:canRecover) }
             }
-        }.padding(metrics.scaled(40)).frame(maxWidth:metrics.scaled(600))
+        }.padding(metrics.scaled(40)).frame(maxWidth:metrics.scaled(680))
+    }
+    @ViewBuilder private func recoveryActions(canRecover:Bool) -> some View {
+        Button("Открыть папку данных") { model.revealData() }
+        if canRecover {
+            Menu("Сохранить повреждённые данные") {
+                Button("Экспорт JSON…") { model.exportData() }
+                Button("Копия базы…") { model.backupData() }
+            }
+        }
+        Button("Восстановить из копии…") { model.chooseSQLiteRestore() }
+            .buttonStyle(PlannerPrimaryStyle())
+            .disabled(model.isOpeningStore || model.recoveryActivity.isBusy || model.hasRecoveryProtectedDraft)
+        Button("Повторить открытие") { model.openStore() }
+            .disabled(model.hasRecoveryProtectedDraft || model.recoveryActivity.isBusy)
     }
     private func protectedDraftRecoveryNotice(_ error:String,metrics:PlannerLayoutMetrics) -> some View {
         HStack(alignment:.top,spacing:metrics.scaled(12)) {
@@ -254,7 +291,12 @@ import PlannerCore
         }
         .padding(.horizontal,metrics.scaled(17)).padding(.vertical,metrics.scaled(13))
         .frame(maxWidth:metrics.scaled(680),alignment:.leading)
-        .background(.regularMaterial,in:RoundedRectangle(cornerRadius:metrics.scaled(13),style:.continuous))
+        .background(
+            (reduceTransparency || systemReduceTransparency)
+                ? AnyShapeStyle(Color(nsColor:.windowBackgroundColor))
+                : AnyShapeStyle(.regularMaterial),
+            in:RoundedRectangle(cornerRadius:metrics.scaled(13),style:.continuous)
+        )
         .overlay(RoundedRectangle(cornerRadius:metrics.scaled(13),style:.continuous)
             .strokeBorder(Color.orange.opacity(0.22)))
         .shadow(color:.black.opacity(0.1),radius:metrics.scaled(16),y:metrics.scaled(5))

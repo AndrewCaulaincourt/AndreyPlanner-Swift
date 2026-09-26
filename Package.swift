@@ -14,7 +14,11 @@ var targets: [Target] = [
 #if os(macOS)
 products.append(.executable(name: "AndreyPlannerApp", targets: ["PlannerApp"]))
 targets.append(.executableTarget(name: "PlannerApp", dependencies: ["PlannerCore"]))
-targets.append(.testTarget(name: "PlannerAppTests", dependencies: ["PlannerApp", "PlannerCore", "CSQLite"]))
+targets.append(.testTarget(
+    name: "PlannerAppTests",
+    dependencies: ["PlannerApp", "PlannerCore", "CSQLite"],
+    resources: [.copy("__Snapshots__")]
+))
 #endif
 let package = Package(
     name: "AndreyPlanner", platforms: [.macOS(.v13)],
