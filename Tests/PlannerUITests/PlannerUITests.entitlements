@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	The production app is never pointed at this location. UI tests create one
+	private, random directory per test under /private/tmp and pass its database
+	through the fail-closed --qa-database launch argument.
+	-->
+	<key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
+	<array>
+		<string>/private/tmp/</string>
+		<string>/tmp/</string>
+	</array>
+</dict>
+</plist>

@@ -4,9 +4,987 @@ public enum PlannerError: Error, LocalizedError, Equatable {
     case invalid(String)
     case storage(String)
     case model(String)
+    case authorizationDenied(ProjectAuthorizationDecision)
     public var errorDescription: String? {
-        switch self { case .invalid(let s), .storage(let s), .model(let s): return s }
+        switch self {
+        case .invalid(let s), .storage(let s), .model(let s): return s
+        case .authorizationDenied(let decision):
+            return decision.reason ?? "Недостаточно прав для выполнения действия."
+        }
     }
+}
+
+/// Stable identity for every new collaboration entity. Legacy planning rows
+/// retain their integer identifiers; workspaces, members and memberships use
+/// UUIDs so their identity remains valid when a future sync layer remaps local
+/// storage or merges records created on different devices.
+public struct TeamEntityID: RawRepresentable, Codable, Hashable, Comparable, Sendable {
+    public let rawValue: UUID
+    public init(rawValue: UUID) { self.rawValue = rawValue }
+    public init() { rawValue = UUID() }
+    public init?(storageValue: String) {
+        guard let value = UUID(uuidString:storageValue) else { return nil }
+        rawValue = value
+    }
+    public var storageValue: String { rawValue.uuidString.lowercased() }
+    public static func < (lhs:TeamEntityID,rhs:TeamEntityID) -> Bool {
+        lhs.storageValue < rhs.storageValue
+    }
+    public init(from decoder:Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let value = try container.decode(String.self)
+        guard let identifier = TeamEntityID(storageValue:value) else {
+            throw DecodingError.dataCorruptedError(
+                in:container,debugDescription:"Ожидался корректный UUID командной сущности."
+            )
+        }
+        self = identifier
+    }
+    public func encode(to encoder:Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(storageValue)
+    }
+}
+
+/// Local-first revision metadata. `version` is monotonically increased by
+/// every accepted mutation and is deliberately separate from SQLite's schema
+/// version; a future synchronizer can therefore compare individual records.
+public struct VersionedRecordMetadata: Codable, Equatable, Sendable {
+    public var createdAt: String
+    public var updatedAt: String
+    public var version: Int64
+    public var archivedAt: String?
+    public init(createdAt:String = PlannerClock.now(),updatedAt:String? = nil,
+                version:Int64 = 1,archivedAt:String? = nil) {
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
+        self.version = version
+        self.archivedAt = archivedAt
+    }
+    public var isArchived: Bool { archivedAt != nil }
+    public func validated() throws -> VersionedRecordMetadata {
+        guard version >= 1 else {
+            throw PlannerError.invalid("Версия записи должна быть положительной.")
+        }
+        guard let created = PlannerClock.timestampDate(createdAt),
+              let updated = PlannerClock.timestampDate(updatedAt),updated >= created else {
+            throw PlannerError.invalid("Временные метки командной записи некорректны.")
+        }
+        if let archivedAt {
+            guard let archived = PlannerClock.timestampDate(archivedAt),
+                  archived >= created,archived <= updated else {
+                throw PlannerError.invalid("Дата архивации командной записи некорректна.")
+            }
+        }
+        return self
+    }
+    public func touched(at timestamp:String = PlannerClock.now()) throws -> VersionedRecordMetadata {
+        let current = try validated()
+        guard let changed = PlannerClock.timestampDate(timestamp),
+              let previous = PlannerClock.timestampDate(current.updatedAt),changed >= previous else {
+            throw PlannerError.invalid("Новое изменение не может предшествовать предыдущему.")
+        }
+        guard current.version < Int64.max else {
+            throw PlannerError.invalid("Версия записи вышла за допустимый диапазон.")
+        }
+        var value = current
+        value.updatedAt = timestamp
+        value.version += 1
+        return value
+    }
+    public func archived(at timestamp:String = PlannerClock.now()) throws -> VersionedRecordMetadata {
+        var value = try touched(at:timestamp)
+        value.archivedAt = timestamp
+        return value
+    }
+    public func restored(at timestamp:String = PlannerClock.now()) throws -> VersionedRecordMetadata {
+        var value = try touched(at:timestamp)
+        value.archivedAt = nil
+        return value
+    }
+}
+
+public struct TeamWorkspace: Codable, Identifiable, Equatable, Sendable {
+    public var id: TeamEntityID
+    public var name: String
+    public var metadata: VersionedRecordMetadata
+    public init(id:TeamEntityID = TeamEntityID(),name:String,
+                metadata:VersionedRecordMetadata = VersionedRecordMetadata()) {
+        self.id = id
+        self.name = name
+        self.metadata = metadata
+    }
+    public func validated() throws -> TeamWorkspace {
+        var value = self
+        value.name = try Validation.text(name,name:"Рабочее пространство",limit:80,required:true)
+        value.metadata = try metadata.validated()
+        return value
+    }
+}
+
+public struct TeamMember: Codable, Identifiable, Equatable, Sendable {
+    public var id: TeamEntityID
+    public var workspaceID: TeamEntityID
+    public var displayName: String
+    public var jobTitle: String
+    public var email: String
+    public var phone: String
+    public var contactNote: String
+    public var accent: ProjectAccent
+    public var avatarData: Data?
+    public var metadata: VersionedRecordMetadata
+    public init(id:TeamEntityID = TeamEntityID(),workspaceID:TeamEntityID,
+                displayName:String,jobTitle:String = "",email:String = "",phone:String = "",
+                contactNote:String = "",accent:ProjectAccent = .automatic,
+                avatarData:Data? = nil,
+                metadata:VersionedRecordMetadata = VersionedRecordMetadata()) {
+        self.id = id
+        self.workspaceID = workspaceID
+        self.displayName = displayName
+        self.jobTitle = jobTitle
+        self.email = email
+        self.phone = phone
+        self.contactNote = contactNote
+        self.accent = accent
+        self.avatarData = avatarData
+        self.metadata = metadata
+    }
+    public func validated() throws -> TeamMember {
+        var value = self
+        value.displayName = try Validation.text(
+            displayName,name:"Участник",limit:120,required:true
+        )
+        value.jobTitle = try Validation.text(jobTitle,name:"Должность",limit:120)
+        value.email = try Validation.text(email,name:"Электронная почта",limit:254)
+        value.phone = try Validation.text(phone,name:"Телефон",limit:50)
+        value.contactNote = try Validation.text(contactNote,name:"Контакты",limit:500)
+        if let avatarData {
+            guard !avatarData.isEmpty,avatarData.count <= 2 * 1024 * 1024 else {
+                throw PlannerError.invalid("Аватар должен занимать от 1 байта до 2 МБ.")
+            }
+        }
+        value.metadata = try metadata.validated()
+        return value
+    }
+    public var isActive: Bool { !metadata.isArchived }
+    public var input: TeamMemberInput {
+        TeamMemberInput(
+            displayName:displayName,jobTitle:jobTitle,email:email,phone:phone,
+            contactNote:contactNote,accent:accent,avatarData:avatarData
+        )
+    }
+}
+
+public struct TeamMemberInput: Codable, Equatable, Sendable {
+    public var displayName: String
+    public var jobTitle: String
+    public var email: String
+    public var phone: String
+    public var contactNote: String
+    public var accent: ProjectAccent
+    public var avatarData: Data?
+    public init(displayName:String = "",jobTitle:String = "",email:String = "",
+                phone:String = "",contactNote:String = "",
+                accent:ProjectAccent = .automatic,avatarData:Data? = nil) {
+        self.displayName = displayName
+        self.jobTitle = jobTitle
+        self.email = email
+        self.phone = phone
+        self.contactNote = contactNote
+        self.accent = accent
+        self.avatarData = avatarData
+    }
+    public func validated() throws -> TeamMemberInput {
+        let checked = try TeamMember(
+            workspaceID:TeamEntityID(),displayName:displayName,jobTitle:jobTitle,email:email,
+            phone:phone,contactNote:contactNote,accent:accent,avatarData:avatarData
+        ).validated()
+        return checked.input
+    }
+}
+
+/// Product role inside one project. It describes authority; it does not
+/// replace the concrete responsibility for a project, stage or task.
+public enum ProjectMembershipRole: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case owner
+    case manager
+    case member
+    case viewer
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .owner:return "Владелец"
+        case .manager:return "Руководитель"
+        case .member:return "Участник"
+        case .viewer:return "Наблюдатель"
+        }
+    }
+}
+
+/// The local principal on whose behalf a store mutation is performed.
+///
+/// `localAdministrator` preserves the single-user local-first workflow and is
+/// deliberately explicit: it is not inferred from a profile name or a project
+/// membership. A member principal always receives its current role from the
+/// database at authorization time. Maintenance/system authority is kept
+/// internal to PlannerCore and is never exposed as a public bypass.
+public enum ProjectAuthorizationPrincipal: Equatable, Hashable, Sendable {
+    case localAdministrator
+    case member(TeamEntityID)
+}
+
+/// Stable domain actions shared by Core, the UI and a future server-side
+/// authorizer. Releases currently use project stages and therefore share
+/// `manageProjectStages`.
+public enum ProjectAuthorizationAction: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case viewProject
+    case createProject
+    case editProjectSettings
+    case manageProjectLifecycle
+    case manageProjectTeam
+    case manageProjectOwnership
+    case manageProjectStages
+    case manageTaskAssignments
+    case editProjectContent
+    case editProjectTasks
+    case editTaskPlanning
+    case duplicateProject
+    case manageWorkspaceMembers
+    case manageWorkspaceData
+    public var id: String { rawValue }
+}
+
+/// Machine-readable denial causes. UI may use the localized `reason` carried
+/// by `ProjectAuthorizationDecision`, while integrations should branch on this
+/// value instead of parsing user-facing text.
+public enum ProjectAuthorizationReasonCode: String, Codable, Equatable, Hashable, Sendable {
+    case actorNotFound
+    case actorInactive
+    case projectNotFound
+    case projectArchived
+    case membershipMissing
+    case membershipInactive
+    case insufficientRole
+    case administratorRequired
+}
+
+public struct ProjectAuthorizationDecision: Equatable, Sendable {
+    public var action: ProjectAuthorizationAction
+    public var principal: ProjectAuthorizationPrincipal
+    public var projectID: Int64?
+    public var role: ProjectMembershipRole?
+    public var isAllowed: Bool
+    public var reasonCode: ProjectAuthorizationReasonCode?
+    public var reason: String?
+    public init(action:ProjectAuthorizationAction,principal:ProjectAuthorizationPrincipal,
+                projectID:Int64?,role:ProjectMembershipRole? = nil,isAllowed:Bool,
+                reasonCode:ProjectAuthorizationReasonCode? = nil,reason:String? = nil) {
+        self.action = action
+        self.principal = principal
+        self.projectID = projectID
+        self.role = role
+        self.isAllowed = isAllowed
+        self.reasonCode = reasonCode
+        self.reason = reason
+    }
+}
+
+public enum ProjectAuditActorKind: String, Codable, Equatable, Hashable, Sendable {
+    case localAdministrator
+    case member
+    case system
+}
+
+/// Compatibility representation for callers written against schema v13.
+/// Schema v14 stores and transports the richer `ActivityLogEntry`; the legacy
+/// API projects those entries into this shape without creating a second row.
+public struct ProjectAuditEvent: Codable, Identifiable, Equatable, Sendable {
+    public var id: TeamEntityID
+    public var workspaceID: TeamEntityID
+    public var projectID: Int64?
+    public var actorMemberID: TeamEntityID?
+    public var actorKind: ProjectAuditActorKind
+    public var action: ProjectAuthorizationAction
+    public var targetKind: String
+    public var targetID: String?
+    public var occurredAt: String
+    public var detailsJSON: String
+    public init(id:TeamEntityID = TeamEntityID(),workspaceID:TeamEntityID,projectID:Int64?,
+                actorMemberID:TeamEntityID?,actorKind:ProjectAuditActorKind,
+                action:ProjectAuthorizationAction,targetKind:String,targetID:String? = nil,
+                occurredAt:String = PlannerClock.now(),detailsJSON:String = "{}") {
+        self.id = id
+        self.workspaceID = workspaceID
+        self.projectID = projectID
+        self.actorMemberID = actorMemberID
+        self.actorKind = actorKind
+        self.action = action
+        self.targetKind = targetKind
+        self.targetID = targetID
+        self.occurredAt = occurredAt
+        self.detailsJSON = detailsJSON
+    }
+}
+
+/// Origin of a persisted activity event. The value describes the process that
+/// initiated the mutation rather than the actor type: an imported event may
+/// still retain a human author snapshot without granting that author access in
+/// the destination workspace.
+public enum ActivityLogSource: String, Codable, CaseIterable, Hashable, Sendable {
+    case localUser
+    case automation
+    case importProcess
+    case recovery
+    case migration
+    case system
+}
+
+/// Stable entity vocabulary used by project feeds and entity histories. It is
+/// intentionally independent from localized UI labels.
+public enum ActivityLogEntityKind: String, Codable, CaseIterable, Hashable, Sendable {
+    case workspace
+    case project
+    case teamMember
+    case projectMember
+    case stage
+    case stageCollection
+    case sprint
+    case release
+    case task
+    case taskDependency
+    case note
+    case noteCollection
+    case material
+    case materialCollection
+    case comment
+    case dayPlan
+    case message
+    case draft
+}
+
+/// Domain meaning of an activity event. Authorization remains available in
+/// `authorizationAction`, while this value is suitable for a human activity
+/// feed and filters.
+public enum ActivityLogAction: String, Codable, CaseIterable, Hashable, Sendable {
+    case created
+    case updated
+    case archived
+    case restored
+    case deleted
+    case reordered
+    case moved
+    case duplicated
+    case imported
+    case activated
+    case deactivated
+    case statusChanged
+    case assigneeChanged
+    case deadlineChanged
+    case priorityChanged
+    case stageChanged
+    case sprintChanged
+    case releaseChanged
+    case dependencyAdded
+    case dependencyRemoved
+    case blocked
+    case unblocked
+    case commentAdded
+    case commentUpdated
+    case commentDeleted
+    case materialAdded
+    case materialUpdated
+    case materialRemoved
+    case membershipChanged
+    case ownershipChanged
+    case planSaved
+    case planDeleted
+}
+
+/// A deliberately small and presentation-safe field delta. Values are capped
+/// and redacted before persistence; file paths, bookmarks, credentials and
+/// free-form document bodies never enter this structure.
+public struct ActivityFieldChange: Codable, Equatable, Hashable, Sendable {
+    public var oldValue: String?
+    public var newValue: String?
+    public init(oldValue:String? = nil,newValue:String? = nil) {
+        self.oldValue = oldValue
+        self.newValue = newValue
+    }
+}
+
+public struct ActivityLogEntry: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public var id: TeamEntityID
+    public var workspaceID: TeamEntityID
+    public var projectID: Int64?
+    public var actorMemberID: TeamEntityID?
+    public var actorDisplayName: String
+    public var actorKind: ProjectAuditActorKind
+    public var authorizationAction: ProjectAuthorizationAction
+    public var entityKind: ActivityLogEntityKind
+    public var entityID: String?
+    public var action: ActivityLogAction
+    public var source: ActivityLogSource
+    public var occurredAt: String
+    public var changedFieldsJSON: String
+    public var correlationID: TeamEntityID?
+    public init(id:TeamEntityID = TeamEntityID(),workspaceID:TeamEntityID,projectID:Int64?,
+                actorMemberID:TeamEntityID?,actorDisplayName:String,
+                actorKind:ProjectAuditActorKind,
+                authorizationAction:ProjectAuthorizationAction,
+                entityKind:ActivityLogEntityKind,entityID:String? = nil,
+                action:ActivityLogAction,source:ActivityLogSource,
+                occurredAt:String = PlannerClock.now(),changedFieldsJSON:String = "{}",
+                correlationID:TeamEntityID? = nil) {
+        self.id = id
+        self.workspaceID = workspaceID
+        self.projectID = projectID
+        self.actorMemberID = actorMemberID
+        self.actorDisplayName = actorDisplayName
+        self.actorKind = actorKind
+        self.authorizationAction = authorizationAction
+        self.entityKind = entityKind
+        self.entityID = entityID
+        self.action = action
+        self.source = source
+        self.occurredAt = occurredAt
+        self.changedFieldsJSON = changedFieldsJSON
+        self.correlationID = correlationID
+    }
+    public var changedFields: [String:ActivityFieldChange] {
+        guard let data = changedFieldsJSON.data(using:.utf8) else { return [:] }
+        return (try? JSONDecoder().decode([String:ActivityFieldChange].self,from:data)) ?? [:]
+    }
+}
+
+public struct ActivityLogCursor: Codable, Equatable, Hashable, Sendable {
+    public var occurredAt: String
+    public var id: TeamEntityID
+    /// SQLite insertion sequence disambiguates entries produced in the same
+    /// clock tick. A legacy nil sequence is resolved from this exact event in
+    /// the requested filtered scope; missing or foreign cursors fail closed.
+    public var sequence: Int64?
+    public init(occurredAt:String,id:TeamEntityID,sequence:Int64? = nil) {
+        self.occurredAt = occurredAt
+        self.id = id
+        self.sequence = sequence
+    }
+}
+
+public struct ActivityLogFilter: Codable, Equatable, Hashable, Sendable {
+    public var actorMemberID: TeamEntityID?
+    public var actions: Set<ActivityLogAction>
+    public var entityKinds: Set<ActivityLogEntityKind>
+    public var sources: Set<ActivityLogSource>
+    public var fromOccurredAt: String?
+    public var throughOccurredAt: String?
+    public init(actorMemberID:TeamEntityID? = nil,
+                actions:Set<ActivityLogAction> = [],
+                entityKinds:Set<ActivityLogEntityKind> = [],
+                sources:Set<ActivityLogSource> = [],
+                fromOccurredAt:String? = nil,throughOccurredAt:String? = nil) {
+        self.actorMemberID = actorMemberID
+        self.actions = actions
+        self.entityKinds = entityKinds
+        self.sources = sources
+        self.fromOccurredAt = fromOccurredAt
+        self.throughOccurredAt = throughOccurredAt
+    }
+}
+
+public struct ActivityLogPage: Codable, Equatable, Sendable {
+    public var entries: [ActivityLogEntry]
+    public var nextCursor: ActivityLogCursor?
+    public init(entries:[ActivityLogEntry],nextCursor:ActivityLogCursor?) {
+        self.entries = entries
+        self.nextCursor = nextCursor
+    }
+}
+
+/// A first-class project discussion item. Comments may belong to the project
+/// itself or to one task; the author name is snapshotted so history remains
+/// readable after a member is deactivated. Bodies never enter `activity_log`.
+public struct ProjectCommentInput: Codable, Equatable, Sendable {
+    public var body: String
+    public var taskID: Int64?
+    public var parentCommentID: TeamEntityID?
+    public var mentionedMemberIDs: [TeamEntityID]
+    public var memberLinkIDs: [TeamEntityID]
+    public var taskLinkIDs: [Int64]
+    public var stageLinkIDs: [Int64]
+    public var materialLinkIDs: [Int64]
+    public init(body:String = "",taskID:Int64? = nil,
+                parentCommentID:TeamEntityID? = nil,
+                mentionedMemberIDs:[TeamEntityID] = [],
+                memberLinkIDs:[TeamEntityID] = [],taskLinkIDs:[Int64] = [],
+                stageLinkIDs:[Int64] = [],materialLinkIDs:[Int64] = []) {
+        self.body = body
+        self.taskID = taskID
+        self.parentCommentID = parentCommentID
+        self.mentionedMemberIDs = mentionedMemberIDs
+        self.memberLinkIDs = memberLinkIDs
+        self.taskLinkIDs = taskLinkIDs
+        self.stageLinkIDs = stageLinkIDs
+        self.materialLinkIDs = materialLinkIDs
+    }
+    public func validated() throws -> ProjectCommentInput {
+        var value = self
+        value.body = try Validation.text(
+            body,name:"Комментарий",limit:4_000,required:true
+        )
+        if let taskID,taskID <= 0 {
+            throw PlannerError.invalid("Комментарий связан с некорректной задачей.")
+        }
+        func unique<T:Hashable>(_ values:[T],name:String,limit:Int = 100) throws -> [T] {
+            guard values.count <= limit,Set(values).count == values.count else {
+                throw PlannerError.invalid("\(name) содержат повторения или превышают допустимый размер.")
+            }
+            return values
+        }
+        value.mentionedMemberIDs = try unique(mentionedMemberIDs,name:"Упоминания")
+        value.memberLinkIDs = try unique(memberLinkIDs,name:"Ссылки на участников")
+        value.taskLinkIDs = try unique(taskLinkIDs,name:"Ссылки на задачи")
+        value.stageLinkIDs = try unique(stageLinkIDs,name:"Ссылки на этапы")
+        value.materialLinkIDs = try unique(materialLinkIDs,name:"Ссылки на материалы")
+        guard (value.taskLinkIDs + value.stageLinkIDs + value.materialLinkIDs)
+            .allSatisfy({ $0 > 0 }) else {
+            throw PlannerError.invalid("Комментарий содержит некорректную ссылку.")
+        }
+        return value
+    }
+}
+
+public struct ProjectComment: Codable, Identifiable, Equatable, Sendable {
+    public var id: TeamEntityID
+    public var projectID: Int64
+    public var taskID: Int64?
+    public var parentCommentID: TeamEntityID?
+    public var authorMemberID: TeamEntityID?
+    public var authorDisplayName: String
+    public var body: String
+    public var mentionedMemberIDs: [TeamEntityID]
+    public var memberLinkIDs: [TeamEntityID]
+    public var taskLinkIDs: [Int64]
+    public var stageLinkIDs: [Int64]
+    public var materialLinkIDs: [Int64]
+    public var createdAt: String
+    public var updatedAt: String
+    public var editedAt: String?
+    public var deletedAt: String?
+    public var version: Int64
+    public init(id:TeamEntityID = TeamEntityID(),projectID:Int64,taskID:Int64? = nil,
+                parentCommentID:TeamEntityID? = nil,
+                authorMemberID:TeamEntityID? = nil,authorDisplayName:String,
+                body:String,mentionedMemberIDs:[TeamEntityID] = [],
+                memberLinkIDs:[TeamEntityID] = [],taskLinkIDs:[Int64] = [],
+                stageLinkIDs:[Int64] = [],materialLinkIDs:[Int64] = [],
+                createdAt:String,updatedAt:String,editedAt:String? = nil,
+                deletedAt:String? = nil,version:Int64 = 1) {
+        self.id = id
+        self.projectID = projectID
+        self.taskID = taskID
+        self.parentCommentID = parentCommentID
+        self.authorMemberID = authorMemberID
+        self.authorDisplayName = authorDisplayName
+        self.body = body
+        self.mentionedMemberIDs = mentionedMemberIDs
+        self.memberLinkIDs = memberLinkIDs
+        self.taskLinkIDs = taskLinkIDs
+        self.stageLinkIDs = stageLinkIDs
+        self.materialLinkIDs = materialLinkIDs
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.editedAt = editedAt
+        self.deletedAt = deletedAt
+        self.version = version
+    }
+    public var isEdited: Bool { editedAt != nil }
+    public var isDeleted: Bool { deletedAt != nil }
+    public var input: ProjectCommentInput {
+        ProjectCommentInput(
+            body:body,taskID:taskID,parentCommentID:parentCommentID,
+            mentionedMemberIDs:mentionedMemberIDs,memberLinkIDs:memberLinkIDs,
+            taskLinkIDs:taskLinkIDs,stageLinkIDs:stageLinkIDs,
+            materialLinkIDs:materialLinkIDs
+        )
+    }
+}
+
+/// Project-level and task-level discussions share one API while retaining a
+/// stable, hashable identity for navigation and per-principal read state.
+public struct ProjectDiscussionScope: Codable, Equatable, Hashable, Sendable {
+    public var projectID: Int64
+    public var taskID: Int64?
+    public init(projectID:Int64,taskID:Int64? = nil) {
+        self.projectID = projectID
+        self.taskID = taskID
+    }
+}
+
+public struct ProjectDiscussionState: Codable, Equatable, Sendable {
+    public var scope: ProjectDiscussionScope
+    public var memberID: TeamEntityID?
+    public var isWatching: Bool
+    public var lastReadAt: String?
+    public var lastReadCommentID: TeamEntityID?
+    public var unreadCount: Int
+    public init(scope:ProjectDiscussionScope,memberID:TeamEntityID? = nil,
+                isWatching:Bool = false,lastReadAt:String? = nil,
+                lastReadCommentID:TeamEntityID? = nil,unreadCount:Int = 0) {
+        self.scope = scope
+        self.memberID = memberID
+        self.isWatching = isWatching
+        self.lastReadAt = lastReadAt
+        self.lastReadCommentID = lastReadCommentID
+        self.unreadCount = unreadCount
+    }
+}
+
+public struct ProjectCommentSearchResult: Codable, Equatable, Sendable {
+    public var comment: ProjectComment
+    public var snippet: String
+    public init(comment:ProjectComment,snippet:String) {
+        self.comment = comment
+        self.snippet = snippet
+    }
+}
+
+public enum ProjectSprintState: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case planned
+    case active
+    case completed
+    case archived
+    public var id: String { rawValue }
+}
+
+public struct ProjectSprintInput: Codable, Equatable, Sendable {
+    public var name: String
+    public var goal: String
+    public var state: ProjectSprintState
+    public var startDate: String
+    public var endDate: String
+    public init(name:String = "",goal:String = "",state:ProjectSprintState = .planned,
+                startDate:String = "",endDate:String = "") {
+        self.name = name
+        self.goal = goal
+        self.state = state
+        self.startDate = startDate
+        self.endDate = endDate
+    }
+    public func validated() throws -> ProjectSprintInput {
+        var value = self
+        value.name = try Validation.text(name,name:"Спринт",limit:80,required:true)
+        value.goal = try Validation.text(goal,name:"Цель спринта",limit:1_000)
+        value.startDate = try Validation.day(startDate,optional:true)
+        value.endDate = try Validation.day(endDate,optional:true)
+        if !value.startDate.isEmpty,!value.endDate.isEmpty,value.startDate > value.endDate {
+            throw PlannerError.invalid("Начало спринта не может быть позже окончания.")
+        }
+        return value
+    }
+}
+
+public struct ProjectSprint: Codable, Identifiable, Equatable, Sendable {
+    public var id: TeamEntityID
+    public var projectID: Int64
+    public var input: ProjectSprintInput
+    /// Lifecycle state restored when an archived sprint is reactivated.
+    /// It is present only while `input.state == .archived`.
+    public var archivedPreviousState: ProjectSprintState?
+    public var position: Int
+    public var createdAt: String
+    public var updatedAt: String
+    public var version: Int64
+    public init(id:TeamEntityID = TeamEntityID(),projectID:Int64,input:ProjectSprintInput,
+                archivedPreviousState:ProjectSprintState? = nil,position:Int,
+                createdAt:String,updatedAt:String,version:Int64 = 1) {
+        self.id = id
+        self.projectID = projectID
+        self.input = input
+        self.archivedPreviousState = archivedPreviousState
+        self.position = position
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.version = version
+    }
+    public var name:String { input.name }
+    public var goal:String { input.goal }
+    public var state:ProjectSprintState { input.state }
+    public var startDate:String { input.startDate }
+    public var endDate:String { input.endDate }
+}
+
+public struct TaskSprintAssignment: Codable, Equatable, Sendable {
+    public var taskID: Int64
+    public var sprintID: TeamEntityID
+    public var createdAt: String
+    public var updatedAt: String
+    public init(taskID:Int64,sprintID:TeamEntityID,createdAt:String,updatedAt:String) {
+        self.taskID = taskID
+        self.sprintID = sprintID
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct ProjectMembership: Codable, Identifiable, Equatable, Sendable {
+    public var id: TeamEntityID
+    public var workspaceID: TeamEntityID
+    public var projectID: Int64
+    public var memberID: TeamEntityID
+    public var role: ProjectMembershipRole
+    public var metadata: VersionedRecordMetadata
+    public init(id:TeamEntityID = TeamEntityID(),workspaceID:TeamEntityID,projectID:Int64,
+                memberID:TeamEntityID,role:ProjectMembershipRole,
+                metadata:VersionedRecordMetadata = VersionedRecordMetadata()) {
+        self.id = id
+        self.workspaceID = workspaceID
+        self.projectID = projectID
+        self.memberID = memberID
+        self.role = role
+        self.metadata = metadata
+    }
+    public func validated() throws -> ProjectMembership {
+        guard projectID > 0 else {
+            throw PlannerError.invalid("Участие должно относиться к существующему проекту.")
+        }
+        var value = self
+        value.metadata = try metadata.validated()
+        return value
+    }
+}
+
+public struct ProjectTeamScope: Codable, Equatable, Sendable {
+    public var projectID: Int64
+    public var workspaceID: TeamEntityID
+    public var metadata: VersionedRecordMetadata
+    public init(projectID:Int64,workspaceID:TeamEntityID,
+                metadata:VersionedRecordMetadata = VersionedRecordMetadata()) {
+        self.projectID = projectID
+        self.workspaceID = workspaceID
+        self.metadata = metadata
+    }
+    public func validated() throws -> ProjectTeamScope {
+        guard projectID > 0 else {
+            throw PlannerError.invalid("Команда должна относиться к существующему проекту.")
+        }
+        var value = self
+        value.metadata = try metadata.validated()
+        return value
+    }
+}
+
+/// Responsibility is intentionally independent from project permissions.
+/// Owner/manager grant authority, while these values identify accountable and
+/// informed people for concrete work.
+public enum TeamResponsibilityKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case projectOwner
+    case stageOwner
+    case primaryAssignee
+    case collaborator
+    case watcher
+    case noteOwner
+    case meetingParticipant
+    public var id: String { rawValue }
+    public var isAccountable: Bool {
+        self == .projectOwner || self == .stageOwner || self == .primaryAssignee || self == .noteOwner
+    }
+}
+
+public enum TeamAssignmentTargetKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case project
+    case stage
+    case task
+    case note
+    public var id: String { rawValue }
+}
+
+public struct ProjectTeamAssignment: Codable, Identifiable, Equatable, Sendable {
+    public var id: TeamEntityID
+    public var projectID: Int64
+    public var targetKind: TeamAssignmentTargetKind
+    public var targetID: Int64
+    public var memberID: TeamEntityID
+    public var responsibility: TeamResponsibilityKind
+    public var metadata: VersionedRecordMetadata
+    public init(id:TeamEntityID = TeamEntityID(),projectID:Int64,
+                targetKind:TeamAssignmentTargetKind,targetID:Int64,
+                memberID:TeamEntityID,responsibility:TeamResponsibilityKind,
+                metadata:VersionedRecordMetadata = VersionedRecordMetadata()) {
+        self.id = id
+        self.projectID = projectID
+        self.targetKind = targetKind
+        self.targetID = targetID
+        self.memberID = memberID
+        self.responsibility = responsibility
+        self.metadata = metadata
+    }
+    public func validated() throws -> ProjectTeamAssignment {
+        guard projectID > 0,targetID > 0 else {
+            throw PlannerError.invalid("Назначение должно ссылаться на существующий объект проекта.")
+        }
+        let allowed:Bool
+        switch (targetKind,responsibility) {
+        case (.project,.projectOwner),(.stage,.stageOwner),(.task,.primaryAssignee),
+             (.task,.collaborator),(.task,.watcher),(.note,.noteOwner),
+             (.note,.meetingParticipant):
+            allowed = true
+        default:
+            allowed = false
+        }
+        guard allowed,targetKind != .project || targetID == projectID else {
+            throw PlannerError.invalid("Роль не соответствует объекту назначения.")
+        }
+        var value = self
+        value.metadata = try metadata.validated()
+        return value
+    }
+    public var isActive: Bool { !metadata.isArchived }
+}
+
+public struct TeamDirectory: Codable, Equatable, Sendable {
+    public var workspaces: [TeamWorkspace]
+    public var members: [TeamMember]
+    public var projectScopes: [ProjectTeamScope]
+    public var memberships: [ProjectMembership]
+    public var assignments: [ProjectTeamAssignment]
+    public init(workspaces:[TeamWorkspace] = [],members:[TeamMember] = [],
+                projectScopes:[ProjectTeamScope] = [],memberships:[ProjectMembership] = [],
+                assignments:[ProjectTeamAssignment] = []) {
+        self.workspaces = workspaces
+        self.members = members
+        self.projectScopes = projectScopes
+        self.memberships = memberships
+        self.assignments = assignments
+    }
+}
+
+/// The complete result of an editor save which changes both project content
+/// and its typed team links. Both snapshots are produced by the same SQLite
+/// transaction, so the application can publish them without an intermediate
+/// half-saved state.
+public struct ProjectTeamEditorMutation: Equatable, Sendable {
+    public var planning: ProjectPlanning
+    public var teamDirectory: TeamDirectory
+    public init(planning:ProjectPlanning,teamDirectory:TeamDirectory) {
+        self.planning = planning
+        self.teamDirectory = teamDirectory
+    }
+}
+
+public struct TeamMemberImpact: Codable, Equatable, Sendable {
+    public var memberID: TeamEntityID
+    public var activeProjectIDs: [Int64]
+    public var projectOwnerCount: Int
+    public var stageOwnerCount: Int
+    public var primaryAssigneeCount: Int
+    public var collaboratorCount: Int
+    public var watcherCount: Int
+    public var noteOwnerCount: Int
+    public var meetingParticipantCount: Int
+    public init(memberID:TeamEntityID,activeProjectIDs:[Int64] = [],projectOwnerCount:Int = 0,
+                stageOwnerCount:Int = 0,primaryAssigneeCount:Int = 0,
+                collaboratorCount:Int = 0,watcherCount:Int = 0,noteOwnerCount:Int = 0,
+                meetingParticipantCount:Int = 0) {
+        self.memberID = memberID
+        self.activeProjectIDs = activeProjectIDs.sorted()
+        self.projectOwnerCount = projectOwnerCount
+        self.stageOwnerCount = stageOwnerCount
+        self.primaryAssigneeCount = primaryAssigneeCount
+        self.collaboratorCount = collaboratorCount
+        self.watcherCount = watcherCount
+        self.noteOwnerCount = noteOwnerCount
+        self.meetingParticipantCount = meetingParticipantCount
+    }
+    public var activeAssignmentCount:Int {
+        projectOwnerCount + stageOwnerCount + primaryAssigneeCount + collaboratorCount +
+        watcherCount + noteOwnerCount + meetingParticipantCount
+    }
+}
+
+/// Read-only impact shown before a soft merge. The source UUID remains in
+/// archived history; only active work and memberships move to the survivor.
+public struct TeamMemberMergePreview: Equatable, Sendable {
+    public var sourceID: TeamEntityID
+    public var survivorID: TeamEntityID
+    public var activeProjectCount: Int
+    public var activeMembershipCount: Int
+    public var activeAssignmentCount: Int
+    public var ownerTransferCount: Int
+    public init(sourceID:TeamEntityID,survivorID:TeamEntityID,
+                activeProjectCount:Int,activeMembershipCount:Int,
+                activeAssignmentCount:Int,ownerTransferCount:Int) {
+        self.sourceID = sourceID
+        self.survivorID = survivorID
+        self.activeProjectCount = activeProjectCount
+        self.activeMembershipCount = activeMembershipCount
+        self.activeAssignmentCount = activeAssignmentCount
+        self.ownerTransferCount = ownerTransferCount
+    }
+}
+
+public struct TeamMemberMergeResult: Equatable, Sendable {
+    public var preview: TeamMemberMergePreview
+    public var directory: TeamDirectory
+    public init(preview:TeamMemberMergePreview,directory:TeamDirectory) {
+        self.preview = preview
+        self.directory = directory
+    }
+}
+
+/// The optional scalar makes multiple primary assignees unrepresentable.
+/// Watching is an orthogonal subscription and may coexist with a work role.
+public struct TaskTeamAssignment: Codable, Equatable, Sendable {
+    public var primaryAssigneeID: TeamEntityID?
+    public var collaboratorIDs: [TeamEntityID]
+    public var watcherIDs: [TeamEntityID]
+    public init(primaryAssigneeID:TeamEntityID? = nil,collaboratorIDs:[TeamEntityID] = [],
+                watcherIDs:[TeamEntityID] = []) {
+        self.primaryAssigneeID = primaryAssigneeID
+        self.collaboratorIDs = collaboratorIDs
+        self.watcherIDs = watcherIDs
+    }
+    public func validated() throws -> TaskTeamAssignment {
+        func canonical(_ values:[TeamEntityID],name:String) throws -> [TeamEntityID] {
+            guard Set(values).count == values.count else {
+                throw PlannerError.invalid("Список \(name) не должен содержать повторов.")
+            }
+            return values.sorted()
+        }
+        var value = self
+        value.collaboratorIDs = try canonical(collaboratorIDs,name:"соисполнителей")
+        value.watcherIDs = try canonical(watcherIDs,name:"наблюдателей")
+        let collaborators = Set(value.collaboratorIDs)
+        guard primaryAssigneeID.map({ !collaborators.contains($0) }) ?? true else {
+            throw PlannerError.invalid(
+                "Основной исполнитель не должен повторяться среди соисполнителей."
+            )
+        }
+        return value
+    }
+}
+
+public enum TeamRemovalDecision: String, Codable, Equatable, Sendable {
+    case hardDelete
+    case archive
+}
+
+/// Referenced records are archived so history and future sync identities stay
+/// intact. Only records which have never participated in persisted work may be
+/// physically removed.
+public enum TeamRecordLifecyclePolicy {
+    public static func removalDecision(hasPersistedReferences:Bool) -> TeamRemovalDecision {
+        hasPersistedReferences ? .archive : .hardDelete
+    }
+    public static let restorePreservesIdentity = true
+}
+
+/// Capabilities of the first team architecture release. This is an executable
+/// product boundary, not a claim that a local SQLite file is multi-user.
+public enum TeamCollaborationScope {
+    public static let isLocalFirst = true
+    public static let supportsOfflineWrites = true
+    public static let supportsSimultaneousRemoteEditing = false
+    public static let requiresStableIdentifiersForNewEntities = true
 }
 
 // Keep snake_case on disk: the Python 0.1/0.2 database remains compatible.
@@ -619,13 +1597,29 @@ public enum ProjectWorkflowState: String, Codable, CaseIterable, Identifiable, S
 /// A concise task state shown in task editors and on the project timeline.
 /// It is derived from the persisted task status, workflow state and blockers;
 /// the database deliberately keeps those richer sources separate.
-public enum TaskExecutionStatus: String, CaseIterable, Identifiable, Sendable {
+public enum TaskExecutionStatus: String, Codable, CaseIterable, Identifiable, Sendable {
     case inProgress
     case testing
     case blocked
     case completed
     case archived
     public var id: String { rawValue }
+}
+
+/// The three axes are intentionally orthogonal. Execution is the concise
+/// user-facing state, workflow is the detailed team process, and sprint
+/// membership only groups work in time; assigning a sprint never completes or
+/// moves a task through the workflow.
+public struct TaskPlanningDimensions: Codable, Equatable, Sendable {
+    public var executionStatus: TaskExecutionStatus
+    public var workflowState: ProjectWorkflowState
+    public var sprintID: TeamEntityID?
+    public init(executionStatus:TaskExecutionStatus,workflowState:ProjectWorkflowState,
+                sprintID:TeamEntityID? = nil) {
+        self.executionStatus = executionStatus
+        self.workflowState = workflowState
+        self.sprintID = sprintID
+    }
 }
 
 /// A typed command for changing the concise task state without exposing the
@@ -831,15 +1825,33 @@ public struct PlannerStoreSnapshot: Codable, Equatable, Sendable {
     public var tasks: [PlannerTask]
     public var messages: [ChatMessage]
     public var day_plan: DayPlan?
+    public var team_directory: TeamDirectory
     public init(projects: [PlannerProject], project_materials: [ProjectMaterial],
                 project_planning: [ProjectPlanning], tasks: [PlannerTask],
-                messages: [ChatMessage], day_plan: DayPlan?) {
+                messages: [ChatMessage], day_plan: DayPlan?,
+                team_directory:TeamDirectory = TeamDirectory()) {
         self.projects = projects
         self.project_materials = project_materials
         self.project_planning = project_planning
         self.tasks = tasks
         self.messages = messages
         self.day_plan = day_plan
+        self.team_directory = team_directory
+    }
+
+
+    private enum CodingKeys:String,CodingKey {
+        case projects,project_materials,project_planning,tasks,messages,day_plan,team_directory
+    }
+    public init(from decoder:Decoder) throws {
+        let values = try decoder.container(keyedBy:CodingKeys.self)
+        projects = try values.decode([PlannerProject].self,forKey:.projects)
+        project_materials = try values.decode([ProjectMaterial].self,forKey:.project_materials)
+        project_planning = try values.decode([ProjectPlanning].self,forKey:.project_planning)
+        tasks = try values.decode([PlannerTask].self,forKey:.tasks)
+        messages = try values.decode([ChatMessage].self,forKey:.messages)
+        day_plan = try values.decodeIfPresent(DayPlan.self,forKey:.day_plan)
+        team_directory = try values.decodeIfPresent(TeamDirectory.self,forKey:.team_directory) ?? TeamDirectory()
     }
 }
 
@@ -987,7 +1999,16 @@ public struct ModelHealth: Equatable, Sendable {
     }
 }
 public enum PlannerClock {
-    public static func now() -> String { ISO8601DateFormatter().string(from: Date()) }
+    /// Canonical persisted instant used by SQLite, JSON and portable archives.
+    /// A fixed UTC representation is important because activity pagination uses
+    /// the timestamp's lexical order before falling back to SQLite row order.
+    public static func timestamp(_ date:Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT:0)
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from:date)
+    }
+    public static func now() -> String { timestamp(Date()) }
     public static func day(_ date: Date = Date()) -> String {
         let f = DateFormatter(); f.calendar = Calendar(identifier: .gregorian)
         f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = .current
@@ -1008,5 +2029,14 @@ public enum PlannerClock {
         if let date = f.date(from: timestamp) { return date }
         f.formatOptions.insert(.withFractionalSeconds)
         return f.date(from: timestamp)
+    }
+    /// Parses any supported ISO-8601 instant and returns the one persisted UTC
+    /// spelling. Import paths may use this to normalize legacy input exactly
+    /// once, while current-format validators can require `isCanonicalTimestamp`.
+    public static func canonicalTimestamp(_ value:String) -> String? {
+        timestampDate(value).map(timestamp)
+    }
+    public static func isCanonicalTimestamp(_ value:String) -> Bool {
+        canonicalTimestamp(value) == value
     }
 }

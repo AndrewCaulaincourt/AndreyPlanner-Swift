@@ -2,14 +2,14 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
     <key>CFBundleDevelopmentRegion</key><string>ru</string>
-    <key>CFBundleLocalizations</key><array><string>ru</string><string>en</string></array>
+    <key>CFBundleLocalizations</key><array><string>ru</string></array>
     <key>CFBundleExecutable</key><string>AndreyPlannerApp</string>
     <key>CFBundleIdentifier</key><string>local.andrey.planner.debug</string>
     <key>CFBundleName</key><string>AndreyPlanner</string>
-    <key>CFBundleDisplayName</key><string>Планировщик Андрея · Debug</string>
+    <key>CFBundleDisplayName</key><string>Планировщик · Debug</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.6.0</string>
-    <key>CFBundleVersion</key><string>8</string>
+    <key>CFBundleShortVersionString</key><string>0.7.0</string>
+    <key>CFBundleVersion</key><string>9</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSMultipleInstancesProhibited</key><false/>
@@ -19,5 +19,5 @@
     <key>NSAppTransportSecurity</key><dict>
         <key>NSAllowsLocalNetworking</key><true/>
     </dict>
-    <key>NSHumanReadableCopyright</key><string>Планировщик Андрея. Изолированная Debug-сборка.</string>
+    <key>NSHumanReadableCopyright</key><string>Планировщик. Изолированная Debug-сборка.</string>
 </dict></plist>

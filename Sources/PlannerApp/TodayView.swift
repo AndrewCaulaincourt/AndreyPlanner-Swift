@@ -8,6 +8,7 @@ import PlannerCore
     @Environment(\.plannerLayout) private var layout
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @ScaledMetric(relativeTo:.body) private var editorHeightScale:CGFloat = 1
+    @AppStorage(PlannerProfilePreferences.displayNameKey) private var profileDisplayName = ""
     @State private var confirmReplace = false
     @State private var confirmClear = false
     @State private var advanced = false
@@ -42,11 +43,12 @@ import PlannerCore
         .onChange(of:model.planSettings.focus) { focusText = String($0) }
         .onChange(of:model.planSettings.pause) { pauseText = String($0) }
         .confirmationDialog("Пересобрать план выбранного дня?",isPresented:$confirmReplace,titleVisibility:.visible) {
-            Button("Пересобрать план") { model.savePlan() }
+            Button("Пересобрать план") { model.savePlan() }.disabled(planAuthorizationReason != nil)
             Button("Отмена",role:.cancel) {}
         } message: { Text("Текущий план будет заменён. Задачи и отметки выполнения сохранятся.") }
         .confirmationDialog("Очистить план этого дня?",isPresented:$confirmClear,titleVisibility:.visible) {
             Button("Очистить план",role:.destructive) { model.clearPlan() }
+                .disabled(clearPlanAuthorizationReason != nil)
             Button("Отмена",role:.cancel) {}
         } message: { Text("Удалится только расписание, не задачи.") }
     }
@@ -60,11 +62,17 @@ import PlannerCore
     private var heading:some View {
         PlannerPageHeader(
             kicker:PlannerTheme.dateLabel(model.selectedDate,format:"EEEE, d MMMM").capitalized,
-            title:"Твой день, Андрей.",
-            subtitle:"Понятный план. В твоём ритме."
+            title:PlannerUserProfile(
+                displayName:profileDisplayName,role:"",
+                workspaceName:PlannerProfilePreferences.defaultWorkspaceName
+            ).todayTitle,
+            subtitle:"Понятный план в рабочем ритме."
         ) {
             Button { model.newTask() } label: { Label("Новая задача",systemImage:"plus") }
-                .buttonStyle(PlannerPrimaryStyle()).disabled(!model.dataReady)
+                .buttonStyle(PlannerPrimaryStyle())
+                .disabled(!model.dataReady || newTaskAuthorizationReason != nil)
+                .help(newTaskAuthorizationReason ?? "Создать задачу")
+                .accessibilityHint(newTaskAuthorizationReason ?? "Открывает редактор новой задачи")
         }
     }
     private func stat(_ title:String,value:String,caption:String,symbol:String,tint:Color) -> some View {
@@ -148,7 +156,9 @@ import PlannerCore
                             .plannerFont(size:11).foregroundStyle(.secondary).lineSpacing(layout.scaled(4)).padding(.top,layout.scaled(8))
                     }.plannerFont(size:11).foregroundStyle(.secondary)
                     Button("Очистить план дня") { confirmClear = true }.buttonStyle(.plain).plannerFont(size:11).foregroundStyle(.secondary)
-                        .disabled(model.isSavingPlan || model.isReloading)
+                        .disabled(model.isSavingPlan || model.isReloading || clearPlanAuthorizationReason != nil)
+                        .help(clearPlanAuthorizationReason ?? "Удаляет расписание выбранного дня, не задачи")
+                        .accessibilityHint(clearPlanAuthorizationReason ?? "Удаляет только расписание выбранного дня")
                 } else {
                     EmptyState(symbol:"calendar.badge.clock",title:"День ещё не расписан",text:"Добавь задачи и выбери свободное время. Для перерывов тоже останется место.")
                 }
@@ -244,6 +254,13 @@ import PlannerCore
                                 .plannerFont(size:11).foregroundStyle(.secondary).lineSpacing(layout.scaled(4))
                         }.padding(.top,layout.scaled(12))
                     }.plannerFont(size:11).foregroundStyle(.secondary)
+                    if let planAuthorizationReason {
+                        Label(planAuthorizationReason,systemImage:"lock.fill")
+                            .plannerFont(size:10,weight:.medium).foregroundStyle(.orange)
+                            .padding(layout.scaled(10)).frame(maxWidth:.infinity,alignment:.leading)
+                            .background(Color.orange.opacity(0.07),in:RoundedRectangle(cornerRadius:layout.scaled(9)))
+                            .accessibilityLabel("Изменение плана недоступно. \(planAuthorizationReason)")
+                    }
                     Button {
                         submitPlan()
                     } label: {
@@ -255,7 +272,10 @@ import PlannerCore
                             else { Text(model.plan == nil ? "Составить план" : "Пересобрать план"); Image(systemName:"arrow.right") }
                             Spacer()
                         }
-                    }.buttonStyle(PlannerPrimaryStyle()).disabled(model.isReloading || model.isSavingPlan)
+                    }.buttonStyle(PlannerPrimaryStyle())
+                        .disabled(model.isReloading || model.isSavingPlan || planAuthorizationReason != nil)
+                        .help(planAuthorizationReason ?? (model.plan == nil ? "Составить план" : "Пересобрать план"))
+                        .accessibilityHint(planAuthorizationReason ?? "Сохраняет расписание выбранного дня")
                     Text("С перерывами и без пересечений.").plannerFont(size:11).foregroundStyle(.secondary).frame(maxWidth:.infinity)
                 }.textFieldStyle(.roundedBorder)
             }.disabled(model.isReloading || model.isSavingPlan)
@@ -293,6 +313,30 @@ import PlannerCore
             }.buttonStyle(.plain)
         }
     }
+    private var newTaskAuthorizationReason:String? {
+        let project = model.suggestedProjectForNewTask
+        if let record = model.projectRecord(named:project) {
+            return model.authorizationReason(for:.editProjectTasks,projectID:record.id)
+        }
+        return model.authorizationReason(for:.createProject)
+    }
+    private var planAuthorizationReason:String? {
+        let project = model.planSettings.project.trimmingCharacters(in:.whitespacesAndNewlines)
+        if project.isEmpty { return model.authorizationReason(for:.manageWorkspaceData) }
+        guard let record = model.projectRecord(named:project) else {
+            return "Выбранный проект больше не найден."
+        }
+        return model.authorizationReason(for:.editTaskPlanning,projectID:record.id)
+    }
+    private var clearPlanAuthorizationReason:String? {
+        guard let plan = model.plan else { return planAuthorizationReason }
+        let project = plan.project.trimmingCharacters(in:.whitespacesAndNewlines)
+        if project.isEmpty { return model.authorizationReason(for:.manageWorkspaceData) }
+        guard let record = model.projectRecord(named:project) else {
+            return "Проект сохранённого плана больше не найден."
+        }
+        return model.authorizationReason(for:.editTaskPlanning,projectID:record.id)
+    }
 }
 
 @MainActor struct TimelineBlockView:View {
@@ -301,6 +345,10 @@ import PlannerCore
     let block:PlanBlock
     let task:PlannerTask?
     private var tint:Color { block.kind == "work" ? model.projectTint(named:block.project ?? "") : .secondary }
+    private var mutationAuthorizationReason:String? {
+        guard let task,let projectID = model.projectRecord(named:task.project)?.id else { return nil }
+        return model.authorizationReason(for:.editProjectTasks,projectID:projectID)
+    }
     var body:some View {
         HStack(alignment:.top,spacing:layout.scaled(13)) {
             VStack(alignment:.leading,spacing:layout.scaled(6)) {
@@ -322,7 +370,9 @@ import PlannerCore
                                 .plannerFont(size:11).foregroundStyle(tint)
                         }
                         .buttonStyle(.plain)
-                        .disabled(model.isTaskFamilyMutationPending(task))
+                        .disabled(model.isTaskFamilyMutationPending(task) || mutationAuthorizationReason != nil)
+                        .help(mutationAuthorizationReason ?? "Изменить состояние задачи")
+                        .accessibilityHint(mutationAuthorizationReason ?? "Изменяет состояние задачи")
                         .accessibilityLabel(
                             task.status == "done"
                                 ? "Вернуть задачу \(task.title) в работу"

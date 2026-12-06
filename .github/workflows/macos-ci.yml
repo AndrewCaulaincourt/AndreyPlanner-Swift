@@ -14,9 +14,9 @@ concurrency:
 
 jobs:
   test:
-    name: Swift, Xcode and visual regressions
+    name: Tests, packaged app and Finder smoke
     runs-on: macos-15
-    timeout-minutes: 35
+    timeout-minutes: 45
     env:
       CLANG_MODULE_CACHE_PATH: ${{ runner.temp }}/clang-module-cache
       SWIFTPM_MODULECACHE_OVERRIDE: ${{ runner.temp }}/swiftpm-module-cache
@@ -35,6 +35,38 @@ jobs:
           set -euo pipefail
           plutil -lint AndreyPlanner.xcodeproj/project.pbxproj
           xcodebuild -list -project AndreyPlanner.xcodeproj
+
+      - name: Verify v5 migration, restore and rollback
+        run: |
+          set -euo pipefail
+          swift test \
+            --scratch-path "${RUNNER_TEMP}/swift-test" \
+            --filter StoreTests/testV5MigrationAddsProjectKnowledgeWithoutChangingExistingStages \
+            -Xswiftc -warnings-as-errors
+          swift test \
+            --scratch-path "${RUNNER_TEMP}/swift-test" \
+            --filter StoreTests/testSQLiteRestoreInspectsAndMigratesV5CandidateWithoutMutatingSource \
+            -Xswiftc -warnings-as-errors
+          swift test \
+            --scratch-path "${RUNNER_TEMP}/swift-test" \
+            --filter StoreTests/testSQLiteRestoreRollsBackAfterDeterministicPostReplaceFailure \
+            -Xswiftc -warnings-as-errors
+
+      - name: Verify direct v14 to v15 migration and rollback
+        run: |
+          set -euo pipefail
+          swift test \
+            --scratch-path "${RUNNER_TEMP}/swift-test" \
+            --filter ActivityLogCommentsSprintsTests/testDirectV14ToV15MigrationBacksUpIsIdempotentAndRollsBackOnMarkerFailure \
+            -Xswiftc -warnings-as-errors
+
+      - name: Verify v15 to v16 discussions migration and legacy marker backup
+        run: |
+          set -euo pipefail
+          swift test \
+            --scratch-path "${RUNNER_TEMP}/swift-test" \
+            --filter ProjectDiscussionsCoreTests/testJSONV16RoundTripAndMandatoryV15MigrationWithOldMarker \
+            -Xswiftc -warnings-as-errors
 
       - name: Run complete SwiftPM suite with warnings as errors
         run: |
@@ -55,20 +87,57 @@ jobs:
             -resultBundlePath "${RUNNER_TEMP}/AndreyPlannerTests.xcresult" \
             SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
 
-      - name: Verify strict release build
+      - name: Run sequential E2E, accessibility and UI performance tests
         run: |
           set -euo pipefail
-          swift build \
-            --scratch-path "${RUNNER_TEMP}/swift-release" \
-            -c release \
-            --product AndreyPlannerApp \
-            -Xswiftc -warnings-as-errors
+          sudo /usr/sbin/DevToolsSecurity -enable
+          xcodebuild test \
+            -project AndreyPlanner.xcodeproj \
+            -scheme AndreyPlanner-UITests \
+            -configuration Debug \
+            -destination 'platform=macOS' \
+            -derivedDataPath "${RUNNER_TEMP}/xcode-ui-derived" \
+            -resultBundlePath "${RUNNER_TEMP}/AndreyPlannerUITests.xcresult" \
+            -parallel-testing-enabled NO \
+            -enableCodeCoverage NO \
+            ENABLE_CODE_COVERAGE=NO \
+            CLANG_ENABLE_CODE_COVERAGE=NO \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+
+      - name: Build hardened universal Release application bundle
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project AndreyPlanner.xcodeproj \
+            -scheme AndreyPlanner \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "${RUNNER_TEMP}/xcode-release" \
+            ARCHS='arm64 x86_64' \
+            ONLY_ACTIVE_ARCH=NO \
+            ENABLE_CODE_COVERAGE=NO \
+            CLANG_ENABLE_CODE_COVERAGE=NO \
+            DEAD_CODE_STRIPPING=YES \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+          release_app="${RUNNER_TEMP}/xcode-release/Build/Products/Release/AndreyPlanner.app"
+          test -d "$release_app"
+          test -x "$release_app/Contents/MacOS/AndreyPlannerApp"
+          plutil -lint "$release_app/Contents/Info.plist"
+          codesign --verify --strict --verbose=2 "$release_app"
+          printf 'ANDREYPLANNER_RELEASE_APP=%s\n' "$release_app" >> "$GITHUB_ENV"
+
+      - name: Install and launch through Finder services
+        run: |
+          set -euo pipefail
+          bash Scripts/ci-app-smoke.sh "$ANDREYPLANNER_RELEASE_APP"
 
       - name: Upload Xcode diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: AndreyPlannerTests-xcresult
-          path: ${{ runner.temp }}/AndreyPlannerTests.xcresult
+          name: AndreyPlanner-Xcode-xcresults
+          path: |
+            ${{ runner.temp }}/AndreyPlannerTests.xcresult
+            ${{ runner.temp }}/AndreyPlannerUITests.xcresult
           if-no-files-found: ignore
           retention-days: 7

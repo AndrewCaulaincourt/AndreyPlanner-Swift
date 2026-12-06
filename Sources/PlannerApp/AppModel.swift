@@ -52,12 +52,44 @@ enum ProjectContentDestination:String,Equatable,Sendable {
     case plan
     case notes
     case materials
+    case discussions
 }
 
 struct ProjectContentRoute:Equatable,Sendable {
     let projectName:String
     let destination:ProjectContentDestination
     let entityID:Int64?
+    let commentID:TeamEntityID?
+    let taskID:Int64?
+
+    init(projectName:String,destination:ProjectContentDestination,
+         entityID:Int64? = nil,commentID:TeamEntityID? = nil,taskID:Int64? = nil) {
+        self.projectName = projectName
+        self.destination = destination
+        self.entityID = entityID
+        self.commentID = commentID
+        self.taskID = taskID
+    }
+}
+
+/// An immutable UI-facing projection of a project's discussion data. It is
+/// deliberately separate from notes and assistant messages: comments have
+/// their own identity, read state and lifecycle in PlannerCore.
+struct ProjectDiscussionSnapshot:Equatable,Sendable {
+    let projectID:Int64
+    var comments:[ProjectComment]
+    var state:ProjectDiscussionState
+
+    init(projectID:Int64,comments:[ProjectComment],state:ProjectDiscussionState) {
+        self.projectID = projectID
+        self.comments = comments.sorted(by:Self.commentComesBefore)
+        self.state = state
+    }
+
+    private static func commentComesBefore(_ lhs:ProjectComment,_ rhs:ProjectComment) -> Bool {
+        if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+        return lhs.id.storageValue < rhs.id.storageValue
+    }
 }
 
 struct ProjectSummary:Identifiable,Equatable,Sendable {
@@ -85,9 +117,10 @@ enum ProjectOverviewChangeKind:String,Equatable,Sendable {
 }
 
 /// A truthful, actor-free description of the latest persisted change to one
-/// project entity. The store does not currently expose an activity journal in
-/// its snapshot, so the overview deliberately reports only what its timestamps
-/// can prove instead of inventing an author or a detailed event description.
+/// project entity. The core keeps a separate authorization audit journal, but
+/// that journal is not part of the overview snapshot yet. Until the overview
+/// has an explicit audit-event projection, it reports only what entity
+/// timestamps can prove instead of inventing an author or event description.
 struct ProjectOverviewChange:Identifiable,Equatable,Sendable {
     let kind:ProjectOverviewChangeKind
     let sourceID:Int64
@@ -108,7 +141,8 @@ func canonicalProjectPersonName(_ value:String) -> String {
 }
 
 private enum ProjectOverviewWorkloadKey:Hashable {
-    case assigned(String)
+    case member(TeamEntityID)
+    case legacy(String)
     case unassigned
 }
 
@@ -116,14 +150,31 @@ private enum ProjectOverviewWorkloadKey:Hashable {
 /// assignee stays explicit so the overview can expose work that still needs an
 /// owner instead of silently hiding it from a team summary.
 struct ProjectOverviewWorkload:Identifiable,Equatable,Sendable {
+    let memberID:TeamEntityID?
     let assignee:String?
     let taskCount:Int
     let remainingMinutes:Int
 
+    init(memberID:TeamEntityID? = nil,assignee:String?,taskCount:Int,remainingMinutes:Int) {
+        self.memberID = memberID
+        self.assignee = assignee
+        self.taskCount = taskCount
+        self.remainingMinutes = remainingMinutes
+    }
+
     var id:String {
-        if let assignee { return "assigned:\(canonicalProjectPersonName(assignee))" }
+        if let memberID { return "member:\(memberID.rawValue.uuidString)" }
+        if let assignee { return "legacy:\(canonicalProjectPersonName(assignee))" }
         return "unassigned"
     }
+}
+
+/// Stable, typed task-list filtering. Names are deliberately not used as
+/// identifiers: two people in one workspace may have the same display name.
+enum TeamMemberFilterSelection:Hashable,Sendable {
+    case all
+    case unassigned
+    case member(TeamEntityID)
 }
 
 /// An immutable projection of the data needed by the selected-project
@@ -149,7 +200,8 @@ struct ProjectOverviewState:Equatable,Sendable {
     init(projectName:String,project:PlannerProject?,summary:ProjectSummary,
          stages:[ProjectStage],notes:[ProjectNote],materials:[ProjectMaterial],
          tasks:[PlannerTask],taskPlanning:[TaskPlanning],
-         actionableTasks:[PlannerTask],readyTasks:[PlannerTask]) {
+         actionableTasks:[PlannerTask],readyTasks:[PlannerTask],
+         teamDirectory:TeamDirectory = TeamDirectory()) {
         self.projectName = projectName
         self.project = project
         self.summary = summary
@@ -179,13 +231,18 @@ struct ProjectOverviewState:Equatable,Sendable {
             projectOwner:project?.owner ?? "",
             stages:self.stages,
             taskPlanning:matchingPlanning,
-            notes:self.notes
+            notes:self.notes,
+            projectID:projectID,
+            teamDirectory:teamDirectory
         )
 
         self.actionableTasks = Self.orderedTasks(actionableTasks.filter {
             $0.project == projectName && $0.status == "todo"
         })
-        workloads = Self.workloads(tasks:self.actionableTasks,taskPlanning:matchingPlanning)
+        workloads = Self.workloads(
+            tasks:self.actionableTasks,taskPlanning:matchingPlanning,
+            projectID:projectID,teamDirectory:teamDirectory
+        )
         let actionableIDs = Set(self.actionableTasks.map(\.id))
         self.readyTasks = Self.orderedTasks(readyTasks.filter {
             $0.project == projectName && $0.status == "todo" && actionableIDs.contains($0.id)
@@ -201,10 +258,64 @@ struct ProjectOverviewState:Equatable,Sendable {
     }
 
     private static func responsibleNames(projectOwner:String,stages:[ProjectStage],
-                                         taskPlanning:[TaskPlanning],notes:[ProjectNote]) -> [String] {
+                                         taskPlanning:[TaskPlanning],notes:[ProjectNote],
+                                         projectID:Int64?,teamDirectory:TeamDirectory) -> [String] {
         var result:[String] = []
         var canonical:Set<String> = []
-        let candidates = [projectOwner] + stages.map(\.owner) + taskPlanning.map(\.assignee) + notes.map(\.owner)
+        let members = Dictionary(uniqueKeysWithValues:teamDirectory.members.map { ($0.id,$0) })
+        let allAssignments = teamDirectory.assignments.filter {
+            projectID == nil || $0.projectID == projectID
+        }
+        func displayName(_ memberID:TeamEntityID) -> String? {
+            guard let member = members[memberID] else { return nil }
+            return member.isActive ? member.displayName : "\(member.displayName) (неактивен)"
+        }
+        func assignments(_ targetKind:TeamAssignmentTargetKind,_ targetID:Int64,
+                         _ responsibilities:Set<TeamResponsibilityKind>) -> [ProjectTeamAssignment] {
+            allAssignments.filter {
+                $0.isActive && $0.targetKind == targetKind && $0.targetID == targetID &&
+                responsibilities.contains($0.responsibility)
+            }.sorted { $0.id < $1.id }
+        }
+        func hasTypedHistory(_ targetKind:TeamAssignmentTargetKind,_ targetID:Int64,
+                             _ responsibilities:Set<TeamResponsibilityKind>) -> Bool {
+            allAssignments.contains {
+                $0.targetKind == targetKind && $0.targetID == targetID &&
+                responsibilities.contains($0.responsibility)
+            }
+        }
+
+        var candidates:[String] = []
+        if let projectID {
+            let typed = assignments(.project,projectID,[.projectOwner])
+            candidates += hasTypedHistory(.project,projectID,[.projectOwner]) ?
+                typed.compactMap { displayName($0.memberID) } : [projectOwner]
+        } else {
+            candidates.append(projectOwner)
+        }
+        for stage in stages {
+            let typed = assignments(.stage,stage.id,[.stageOwner])
+            candidates += hasTypedHistory(.stage,stage.id,[.stageOwner]) ?
+                typed.compactMap { displayName($0.memberID) } : [stage.owner]
+        }
+        for planning in taskPlanning {
+            let allTyped = assignments(
+                .task,planning.task_id,[.primaryAssignee,.collaborator,.watcher]
+            )
+            let hasTyped = hasTypedHistory(
+                .task,planning.task_id,[.primaryAssignee,.collaborator,.watcher]
+            )
+            candidates += hasTyped ? allTyped.filter {
+                $0.responsibility == .primaryAssignee || $0.responsibility == .collaborator
+            }.compactMap { displayName($0.memberID) } : [planning.assignee]
+        }
+        for note in notes {
+            let allTyped = assignments(.note,note.id,[.noteOwner,.meetingParticipant])
+            let hasTyped = hasTypedHistory(.note,note.id,[.noteOwner,.meetingParticipant])
+            candidates += hasTyped ? allTyped.filter {
+                $0.responsibility == .noteOwner
+            }.compactMap { displayName($0.memberID) } : [note.owner]
+        }
         for candidate in candidates {
             let display = candidate.trimmingCharacters(in:.whitespacesAndNewlines)
             guard !display.isEmpty else { continue }
@@ -215,28 +326,56 @@ struct ProjectOverviewState:Equatable,Sendable {
         return result
     }
 
-    private static func workloads(tasks:[PlannerTask],taskPlanning:[TaskPlanning])
+    private static func workloads(tasks:[PlannerTask],taskPlanning:[TaskPlanning],
+                                  projectID:Int64?,teamDirectory:TeamDirectory)
         -> [ProjectOverviewWorkload] {
         var planningByTask:[Int64:TaskPlanning] = [:]
         for planning in taskPlanning { planningByTask[planning.task_id] = planning }
+        let members = Dictionary(uniqueKeysWithValues:teamDirectory.members.map { ($0.id,$0) })
+        let allTaskAssignments = teamDirectory.assignments.filter {
+            $0.targetKind == .task &&
+            (projectID == nil || $0.projectID == projectID) &&
+            [.primaryAssignee,.collaborator,.watcher].contains($0.responsibility)
+        }
+        let assignmentsByTask = Dictionary(grouping:allTaskAssignments.filter(\.isActive),by:\.targetID)
+        let typedTaskIDs = Set(allTaskAssignments.map(\.targetID))
         var grouped:[ProjectOverviewWorkloadKey:(
-            assignee:String?,taskCount:Int,remainingMinutes:Int
+            memberID:TeamEntityID?,assignee:String?,taskCount:Int,remainingMinutes:Int
         )] = [:]
         for task in tasks {
-            let rawAssignee = planningByTask[task.id]?.assignee ?? ""
-            let display = rawAssignee.trimmingCharacters(in:.whitespacesAndNewlines)
-            let assignee:String? = display.isEmpty ? nil : display
-            let key:ProjectOverviewWorkloadKey = assignee.map {
-                .assigned(canonicalProjectPersonName($0))
-            } ?? .unassigned
-            let current = grouped[key] ?? (assignee,0,0)
+            let typed = assignmentsByTask[task.id,default:[]]
+            let primaryID = typed.first(where:{ $0.responsibility == .primaryAssignee })?.memberID
+            let member = primaryID.flatMap { members[$0] }
+            let legacy = planningByTask[task.id]?.assignee
+                .trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
+            let memberID:TeamEntityID?
+            let assignee:String?
+            let key:ProjectOverviewWorkloadKey
+            if typedTaskIDs.contains(task.id) {
+                memberID = primaryID
+                assignee = member.map {
+                    $0.isActive ? $0.displayName : "\($0.displayName) (неактивен)"
+                }
+                key = primaryID.map(ProjectOverviewWorkloadKey.member) ?? .unassigned
+            } else if !legacy.isEmpty {
+                memberID = nil
+                assignee = legacy
+                key = .legacy(canonicalProjectPersonName(legacy))
+            } else {
+                memberID = nil
+                assignee = nil
+                key = .unassigned
+            }
+            let current = grouped[key] ?? (memberID,assignee,0,0)
             grouped[key] = (
-                current.assignee,current.taskCount+1,current.remainingMinutes+task.minutes
+                current.memberID,current.assignee,current.taskCount+1,
+                current.remainingMinutes+task.minutes
             )
         }
         return grouped.values.map {
             ProjectOverviewWorkload(
-                assignee:$0.assignee,taskCount:$0.taskCount,remainingMinutes:$0.remainingMinutes
+                memberID:$0.memberID,assignee:$0.assignee,
+                taskCount:$0.taskCount,remainingMinutes:$0.remainingMinutes
             )
         }.sorted { lhs,rhs in
             if (lhs.assignee == nil) != (rhs.assignee == nil) { return lhs.assignee != nil }
@@ -849,6 +988,7 @@ struct AppProjectArchivePreview:Identifiable,Equatable,Sendable {
     let taskCount:Int
     let noteCount:Int
     let materialCount:Int
+    let teamMembers:[AppProjectArchiveTeamMemberPreview]
 
     init(id:UUID = UUID(),sourceURL:URL,manifest:PortableProjectArchiveManifest) {
         self.id = id
@@ -859,7 +999,28 @@ struct AppProjectArchivePreview:Identifiable,Equatable,Sendable {
         taskCount = manifest.record.tasks.count
         noteCount = manifest.record.notes.count
         materialCount = manifest.record.materials.count
+        teamMembers = (manifest.record.team?.members ?? []).map {
+            AppProjectArchiveTeamMemberPreview(
+                ref:$0.ref,displayName:$0.display_name,accent:$0.accent,
+                sourceRole:$0.source_role
+            )
+        }
     }
+}
+
+struct AppProjectArchiveTeamMemberPreview:Identifiable,Equatable,Sendable {
+    let ref:Int
+    let displayName:String
+    let accent:ProjectAccent
+    let sourceRole:ProjectMembershipRole
+    var id:Int { ref }
+}
+
+/// A deliberate import choice keyed by the archive-local member reference.
+/// Display names never participate in identity resolution.
+enum AppProjectArchiveTeamMemberChoice:Hashable,Sendable {
+    case createNew
+    case existing(TeamEntityID)
 }
 
 struct AppProjectArchiveReport:Identifiable,Equatable,Sendable {
@@ -886,9 +1047,60 @@ struct StoreSnapshot:Sendable {
     let tasks:[PlannerTask]
     let messages:[ChatMessage]
     let plan:DayPlan?
+    let teamDirectory:TeamDirectory
+    let discussions:[Int64:ProjectDiscussionSnapshot]
+}
+
+/// The selected local actor is a device preference, not project data. Keeping
+/// the choice under the database identifier prevents an imported or alternate
+/// database from accidentally inheriting another workspace's member UUID.
+private struct ProjectAuthorizationSelectionStore:@unchecked Sendable {
+    private static let keyPrefix = "authorization.principal.database."
+    private static let administratorValue = "local-administrator"
+    let defaults:UserDefaults
+
+    func principal(databaseIdentifier:String) -> ProjectAuthorizationPrincipal {
+        guard let raw = defaults.string(forKey:Self.keyPrefix+databaseIdentifier) else {
+            return .localAdministrator
+        }
+        if raw == Self.administratorValue { return .localAdministrator }
+        if raw.hasPrefix("member:"),
+           let memberID = TeamEntityID(storageValue:String(raw.dropFirst("member:".count))) {
+            return .member(memberID)
+        }
+        return .localAdministrator
+    }
+
+    func save(_ principal:ProjectAuthorizationPrincipal,databaseIdentifier:String) {
+        let raw:String
+        switch principal {
+        case .localAdministrator:raw = Self.administratorValue
+        case .member(let memberID):raw = "member:\(memberID.storageValue)"
+        }
+        defaults.set(raw,forKey:Self.keyPrefix+databaseIdentifier)
+    }
+}
+
+private struct TeamMutationOutput<Value:Sendable>:Sendable {
+    let value:Value
+    let directory:TeamDirectory
+}
+private struct DiscussionMutationOutput<Value:Sendable>:Sendable {
+    let value:Value
+    let comments:[ProjectComment]
+    let states:[ProjectDiscussionState]
+    let project:PlannerProject
+}
+private struct ProjectDuplicateMutationOutput:Sendable {
+    let value:PortableProjectImportResult
+    let directory:TeamDirectory
+    let comments:[ProjectComment]
+    let state:ProjectDiscussionState
 }
 private struct OpenedStore:Sendable {
     let store:PlannerStore
+    let databaseIdentifier:String
+    let authorizationPrincipal:ProjectAuthorizationPrincipal
     let backupURL:URL?
     let snapshot:StoreSnapshot?
     let snapshotError:String?
@@ -896,10 +1108,16 @@ private struct OpenedStore:Sendable {
 private struct RecoveredStore<Value:Sendable>:Sendable {
     let value:Value
     let snapshot:StoreSnapshot
+    let databaseIdentifier:String
+    let authorizationPrincipal:ProjectAuthorizationPrincipal
 }
 private struct ChatStart:Sendable {
     let history:[ChatMessage]
     let tasks:[PlannerTask]
+}
+private struct AuthorizationPrincipalSwitch:Sendable {
+    let principal:ProjectAuthorizationPrincipal
+    let snapshot:StoreSnapshot
 }
 
 enum PlannerTerminationDecision:Equatable,Sendable {
@@ -1280,25 +1498,43 @@ private actor StoreWorker {
     private func requireSession(_ session:Int) throws {
         guard session == activeSession else { throw CancellationError() }
     }
-    func open(session:Int,url:URL,day:String,factory:AppStoreFactory,loader:AppSnapshotLoader) throws -> OpenedStore {
+    func open(session:Int,url:URL,day:String,factory:AppStoreFactory,loader:AppSnapshotLoader,
+              authorizationSelections:ProjectAuthorizationSelectionStore) throws -> OpenedStore {
         try requireSession(session)
         try Task.checkCancellation()
         do {
             let candidate = try factory(url)
             do {
+                let databaseIdentifier = try candidate.databaseIdentifier()
+                let principal = authorizationSelections.principal(
+                    databaseIdentifier:databaseIdentifier
+                )
+                candidate.setAuthorizationPrincipal(principal)
                 let snapshot = try loader(candidate,day)
                 try Task.checkCancellation()
                 try requireSession(session)
                 writesAllowed = true
-                return OpenedStore(store:candidate,backupURL:candidate.initialBackupURL,snapshot:snapshot,snapshotError:nil)
+                return OpenedStore(
+                    store:candidate,databaseIdentifier:databaseIdentifier,
+                    authorizationPrincipal:principal,backupURL:candidate.initialBackupURL,
+                    snapshot:snapshot,snapshotError:nil
+                )
             } catch is CancellationError {
                 if session == activeSession { writesAllowed = false }
                 throw CancellationError()
             } catch {
                 try requireSession(session)
                 writesAllowed = false
-                return OpenedStore(store:candidate,backupURL:candidate.initialBackupURL,
-                                   snapshot:nil,snapshotError:error.localizedDescription)
+                let databaseIdentifier = (try? candidate.databaseIdentifier()) ?? ""
+                let principal = databaseIdentifier.isEmpty
+                    ? ProjectAuthorizationPrincipal.localAdministrator
+                    : authorizationSelections.principal(databaseIdentifier:databaseIdentifier)
+                candidate.setAuthorizationPrincipal(principal)
+                return OpenedStore(
+                    store:candidate,databaseIdentifier:databaseIdentifier,
+                    authorizationPrincipal:principal,backupURL:candidate.initialBackupURL,
+                    snapshot:nil,snapshotError:error.localizedDescription
+                )
             }
         } catch {
             if session == activeSession { writesAllowed = false }
@@ -1328,20 +1564,49 @@ private actor StoreWorker {
         try Task.checkCancellation()
         return try operation()
     }
-    func write<T:Sendable>(session:Int,_ operation:@Sendable () throws -> T) throws -> T {
+    func switchAuthorizationPrincipal(
+        session:Int,store:PlannerStore,principal:ProjectAuthorizationPrincipal,
+        day:String,loader:@Sendable (PlannerStore,String) throws -> StoreSnapshot
+    ) throws -> AuthorizationPrincipalSwitch {
+        try requireSession(session)
+        guard writesAllowed else {
+            throw PlannerError.storage("Данные сейчас доступны только для восстановления.")
+        }
+        try Task.checkCancellation()
+        do {
+            // Snapshot under the requested actor first. The scoped Core lock
+            // restores the previous actor if loading fails, so neither the
+            // persisted choice nor the visible data can become half-switched.
+            let snapshot = try store.withAuthorizationPrincipal(principal) {
+                try loader(store,day)
+            }
+            try Task.checkCancellation()
+            try requireSession(session)
+            store.setAuthorizationPrincipal(principal)
+            return AuthorizationPrincipalSwitch(principal:principal,snapshot:snapshot)
+        } catch {
+            if session == activeSession,isPersistentStoreFailure(error) { writesAllowed = false }
+            throw error
+        }
+    }
+    func write<T:Sendable>(session:Int,store:PlannerStore,
+                           principal:ProjectAuthorizationPrincipal,
+                           _ operation:@Sendable () throws -> T) throws -> T {
         try requireSession(session)
         guard writesAllowed else { throw PlannerError.storage("Данные сейчас доступны только для восстановления.") }
         try Task.checkCancellation()
-        do { return try operation() }
+        do { return try store.withAuthorizationPrincipal(principal,operation:operation) }
         catch {
             if session == activeSession, isPersistentStoreFailure(error) { writesAllowed = false }
             throw error
         }
     }
-    func writeEvenIfCancelled<T:Sendable>(session:Int,_ operation:@Sendable () throws -> T) throws -> T {
+    func writeEvenIfCancelled<T:Sendable>(session:Int,store:PlannerStore,
+                                          principal:ProjectAuthorizationPrincipal,
+                                          _ operation:@Sendable () throws -> T) throws -> T {
         try requireSession(session)
         guard writesAllowed else { throw PlannerError.storage("Данные сейчас доступны только для восстановления.") }
-        do { return try operation() }
+        do { return try store.withAuthorizationPrincipal(principal,operation:operation) }
         catch {
             if session == activeSession, isPersistentStoreFailure(error) { writesAllowed = false }
             throw error
@@ -1350,17 +1615,26 @@ private actor StoreWorker {
     /// Destructive recovery is the sole operation allowed to release the
     /// recovery write latch. The fresh snapshot is loaded before writes are
     /// enabled again, so a partially readable replacement never becomes live.
-    func recover<T:Sendable>(session:Int,
+    func recover<T:Sendable>(session:Int,store:PlannerStore,
+                             authorizationSelections:ProjectAuthorizationSelectionStore,
                              operation:@Sendable () throws -> T,
                              snapshot:@Sendable () throws -> StoreSnapshot) throws -> RecoveredStore<T> {
         try requireSession(session)
         writesAllowed = false
         do {
             let value = try operation()
+            let databaseIdentifier = try store.databaseIdentifier()
+            let principal = authorizationSelections.principal(
+                databaseIdentifier:databaseIdentifier
+            )
+            store.setAuthorizationPrincipal(principal)
             let loaded = try snapshot()
             try requireSession(session)
             writesAllowed = true
-            return RecoveredStore(value:value,snapshot:loaded)
+            return RecoveredStore(
+                value:value,snapshot:loaded,databaseIdentifier:databaseIdentifier,
+                authorizationPrincipal:principal
+            )
         } catch {
             if session == activeSession { writesAllowed = false }
             throw error
@@ -1373,20 +1647,28 @@ private actor StoreWorker {
     @Published var projectRecords:[PlannerProject] = []
     @Published var projectMaterials:[ProjectMaterial] = []
     @Published private(set) var projectPlannings:[ProjectPlanning] = []
+    @Published private(set) var projectDiscussionSnapshots:[Int64:ProjectDiscussionSnapshot] = [:]
+    @Published private(set) var projectDiscussionStates:[ProjectDiscussionScope:ProjectDiscussionState] = [:]
     @Published private(set) var projectMaterialAvailabilityByID:[Int64:ProjectMaterialAvailability] = [:]
     @Published var tasks:[PlannerTask] = []
     @Published var messages:[ChatMessage] = []
     @Published var plan:DayPlan?
+    @Published private(set) var teamDirectory = TeamDirectory()
+    @Published private(set) var currentAuthorizationPrincipal:ProjectAuthorizationPrincipal = .localAdministrator
+    @Published private(set) var authorizationDatabaseIdentifier:String?
     @Published var selectedDate = Date()
     @Published var planSettings:PlanSettings
     @Published var taskStatus:TaskExecutionStatus = .inProgress
     @Published var projectFilter = ""
+    @Published var taskAssigneeFilter:TeamMemberFilterSelection = .all
+    @Published var taskWatcherFilter:TeamMemberFilterSelection = .all
     @Published var projectPath:[ProjectRoute] = []
     @Published var search = ""
     @Published var showGlobalSearch = false
     @Published var pendingProjectContentRoute:ProjectContentRoute?
     @Published var editor:TaskEditorItem?
     @Published var showSettings = false
+    @Published var showOnboarding = false
     @Published var alert:AppAlert?
     @Published var startupError:String?
     /// Set only when a store which has already produced a valid snapshot
@@ -1406,6 +1688,8 @@ private actor StoreWorker {
     @Published private(set) var projectArchiveActivity:AppProjectArchiveActivity = .idle
     @Published var projectArchivePreview:AppProjectArchivePreview?
     @Published var projectArchiveImportName = ""
+    @Published private(set) var projectArchiveTeamWorkspaceID:TeamEntityID?
+    @Published private(set) var projectArchiveTeamMemberChoices:[Int:AppProjectArchiveTeamMemberChoice] = [:]
     @Published var projectArchiveReport:AppProjectArchiveReport?
     @Published var projectArchiveExportProjectID:Int64?
     @Published private(set) var store:PlannerStore?
@@ -1423,6 +1707,8 @@ private actor StoreWorker {
     @Published private(set) var pendingPlanningProjectIDs:Set<Int64> = []
     @Published private(set) var pendingPlanningTaskIDs:Set<Int64> = []
     @Published private(set) var pendingProjectNoteIDs:Set<Int64> = []
+    @Published private(set) var pendingDiscussionScopes:Set<ProjectDiscussionScope> = []
+    @Published private(set) var pendingDiscussionCommentIDs:Set<TeamEntityID> = []
     @Published private(set) var pendingFileOperations = 0
     private let storeURL:URL
     private let storeFactory:AppStoreFactory
@@ -1432,6 +1718,7 @@ private actor StoreWorker {
     private let recoverySourceClient:AppRecoverySourceClient
     private let materialFileClient:ProjectMaterialFileClient
     private let projectArchiveFileClient:PortableProjectArchiveFileClient
+    private let authorizationSelections:ProjectAuthorizationSelectionStore
     private let storeWorker = StoreWorker()
     private var generation:Task<Void,Never>?
     private var toastTask:Task<Void,Never>?
@@ -1446,6 +1733,7 @@ private actor StoreWorker {
     private var reloadRequest = 0
     private var storeSession = 0
     private var planningMutationTokens:Set<UUID> = []
+    private var discussionMutationTokens:Set<UUID> = []
     private var dirtyTaskEditorID:UUID?
     private var dirtyProjectEditorIDs:Set<UUID> = []
     private var openProjectEditorIDs:Set<UUID> = []
@@ -1468,6 +1756,7 @@ private actor StoreWorker {
          snapshotLoader:@escaping AppSnapshotLoader = { try AppModel.loadSnapshot(from:$0,day:$1) },
          materialFileClient:ProjectMaterialFileClient = .live,
          projectArchiveFileClient:PortableProjectArchiveFileClient = .live,
+         authorizationDefaults:UserDefaults = .standard,
          automaticallyOpen:Bool = true) {
         self.storeURL = storeURL
         self.client = client
@@ -1477,6 +1766,7 @@ private actor StoreWorker {
         self.snapshotLoader = snapshotLoader
         self.materialFileClient = materialFileClient
         self.projectArchiveFileClient = projectArchiveFileClient
+        authorizationSelections = ProjectAuthorizationSelectionStore(defaults:authorizationDefaults)
         let now = Date()
         let start = min(((Calendar.current.component(.hour,from:now)*60+Calendar.current.component(.minute,from:now)+14)/15)*15,1320)
         planSettings = PlanSettings(day:PlannerClock.day(now),start:Validation.hhmm(start),end:Validation.hhmm(min(start+120,1439)))
@@ -1664,6 +1954,13 @@ private actor StoreWorker {
         let explicitlyBrowsingArchivedProject = selectedStatus == .archived && projectFilter == task.project
         guard !belongsToArchivedProject || explicitlyBrowsingArchivedProject else { return false }
         guard projectFilter.isEmpty || task.project == projectFilter else { return false }
+        let familyIDs = [task.id] + childrenByParentID[task.id,default:[]].map(\.id)
+        guard taskFamilyMatchesTeamFilter(
+            familyIDs,selection:taskAssigneeFilter,
+            responsibilities:[.primaryAssignee,.collaborator]
+        ),taskFamilyMatchesTeamFilter(
+            familyIDs,selection:taskWatcherFilter,responsibilities:[.watcher]
+        ) else { return false }
         guard !search.isEmpty else { return true }
         if [task.title,task.project,task.result].contains(where:{
             $0.localizedCaseInsensitiveContains(search)
@@ -1673,6 +1970,22 @@ private actor StoreWorker {
             return [child.title,child.result].contains {
                 $0.localizedCaseInsensitiveContains(search)
             }
+        }
+    }
+    private func taskFamilyMatchesTeamFilter(
+        _ taskIDs:[Int64],selection:TeamMemberFilterSelection,
+        responsibilities:Set<TeamResponsibilityKind>
+    ) -> Bool {
+        guard selection != .all else { return true }
+        let ids = Set(taskIDs)
+        let matching = teamDirectory.assignments.filter {
+            $0.isActive && $0.targetKind == .task && ids.contains($0.targetID) &&
+            responsibilities.contains($0.responsibility)
+        }
+        switch selection {
+        case .all:return true
+        case .unassigned:return matching.isEmpty
+        case .member(let memberID):return matching.contains { $0.memberID == memberID }
         }
     }
     var completedForSelectedDay:Int {
@@ -1847,6 +2160,54 @@ private actor StoreWorker {
             return (lhs.position,lhs.id) < (rhs.position,rhs.id)
         }
     }
+    func projectDiscussionSnapshot(projectID:Int64) -> ProjectDiscussionSnapshot? {
+        projectDiscussionSnapshots[projectID]
+    }
+    func projectDiscussionSnapshot(project:String) -> ProjectDiscussionSnapshot? {
+        guard let projectID = projectRecord(named:project)?.id else { return nil }
+        return projectDiscussionSnapshot(projectID:projectID)
+    }
+    func projectComments(projectID:Int64,taskID:Int64? = nil,
+                         includeDeleted:Bool = true) -> [ProjectComment] {
+        let comments = projectDiscussionSnapshots[projectID]?.comments ?? []
+        return comments.filter { comment in
+            (taskID == nil || comment.taskID == taskID) && (includeDeleted || !comment.isDeleted)
+        }
+    }
+    func projectDiscussionState(projectID:Int64,taskID:Int64? = nil) -> ProjectDiscussionState? {
+        projectDiscussionStates[ProjectDiscussionScope(projectID:projectID,taskID:taskID)]
+    }
+    func projectDiscussionUnreadCount(projectID:Int64,taskID:Int64? = nil) -> Int {
+        projectDiscussionState(projectID:projectID,taskID:taskID)?.unreadCount ?? 0
+    }
+    func isProjectDiscussionPending(projectID:Int64,taskID:Int64? = nil) -> Bool {
+        pendingDiscussionScopes.contains(ProjectDiscussionScope(projectID:projectID,taskID:taskID))
+    }
+    func isAnyProjectDiscussionPending(projectID:Int64) -> Bool {
+        pendingDiscussionScopes.contains { $0.projectID == projectID }
+    }
+    func isProjectCommentPending(_ commentID:TeamEntityID) -> Bool {
+        pendingDiscussionCommentIDs.contains(commentID)
+    }
+    func canEditProjectComment(_ comment:ProjectComment) -> Bool {
+        projectCommentEditReason(comment) == nil
+    }
+    func projectCommentEditReason(_ comment:ProjectComment) -> String? {
+        guard !comment.isDeleted else { return "Удалённый комментарий сначала нужно восстановить." }
+        guard let project = projectRecords.first(where:{ $0.id == comment.projectID }) else {
+            return "Проект больше не найден."
+        }
+        if project.isArchived { return "Архивный проект доступен только для чтения." }
+        if let reason = authorizationReason(for:.editProjectContent,projectID:comment.projectID) {
+            return reason
+        }
+        switch currentAuthorizationPrincipal {
+        case .localAdministrator:
+            return comment.authorMemberID == nil ? nil : "Изменять можно только собственные комментарии."
+        case .member(let memberID):
+            return comment.authorMemberID == memberID ? nil : "Изменять можно только собственные комментарии."
+        }
+    }
     func projectOverviewState(named project:String,
                               today:String = PlannerClock.day()) -> ProjectOverviewState {
         let record = projectRecord(named:project)
@@ -1868,8 +2229,273 @@ private actor StoreWorker {
             tasks:tasks,
             taskPlanning:planning?.task_planning ?? [],
             actionableTasks:projectActionableTasks,
-            readyTasks:readyTasks
+            readyTasks:readyTasks,
+            teamDirectory:teamDirectory
         )
+    }
+
+    // MARK: - Local team directory
+
+    var currentAuthorizationPrincipalTitle:String {
+        switch currentAuthorizationPrincipal {
+        case .localAdministrator:return "Локальный администратор этого Mac"
+        case .member(let memberID):
+            guard let member = teamMember(id:memberID) else { return "Участник больше недоступен" }
+            return member.isActive ? member.displayName : "\(member.displayName) · деактивирован"
+        }
+    }
+
+    var canSwitchAuthorizationPrincipal:Bool {
+        dataReady && pendingStoreMutations == 0 && pendingFileOperations == 0 &&
+            materialResolutionTasks.isEmpty && !isSavingTask && !isSavingProject &&
+            !isSavingPlan && !isChatBusy && !isOpeningStore && !isReloading &&
+            editor == nil && openProjectEditorIDs.isEmpty &&
+            recoveryActivity == .idle && recoveryPreview == nil && recoveryReport == nil &&
+            projectArchiveActivity == .idle && projectArchivePreview == nil &&
+            projectArchiveReport == nil
+    }
+
+    func setCurrentAuthorizationPrincipal(_ principal:ProjectAuthorizationPrincipal) async throws {
+        guard dataReady,let store,let databaseIdentifier = authorizationDatabaseIdentifier else {
+            throw PlannerError.storage("Дождись завершения открытия локальных данных.")
+        }
+        guard canSwitchAuthorizationPrincipal else {
+            throw PlannerError.invalid(
+                "Дождись завершения текущего сохранения, проверки файла или восстановления данных."
+            )
+        }
+        let session = storeSession
+        let day = selectedDay
+        let switched = try await storeWorker.switchAuthorizationPrincipal(
+            session:session,store:store,principal:principal,day:day,loader:snapshotLoader
+        )
+        guard storeSession == session,self.store === store else { throw CancellationError() }
+        authorizationSelections.save(switched.principal,databaseIdentifier:databaseIdentifier)
+        currentAuthorizationPrincipal = switched.principal
+        apply(switched.snapshot,day:day,resetForm:false)
+        notify("Локальная роль переключена: \(currentAuthorizationPrincipalTitle)")
+    }
+
+    func authorizationDecision(
+        for action:ProjectAuthorizationAction,projectID:Int64? = nil
+    ) -> ProjectAuthorizationDecision {
+        // A failed startup deliberately has no open store, but the local
+        // administrator must still be able to inspect and restore a verified
+        // SQLite backup. Member roles are database-backed and therefore cannot
+        // be asserted while that database is unavailable.
+        if store == nil,action == .manageWorkspaceData {
+            let allowed = currentAuthorizationPrincipal == .localAdministrator
+            return ProjectAuthorizationDecision(
+                action:action,principal:currentAuthorizationPrincipal,projectID:projectID,
+                isAllowed:allowed,
+                reasonCode:allowed ? nil : .administratorRequired,
+                reason:allowed ? nil :
+                    "Восстановление без открытой базы доступно только локальному администратору."
+            )
+        }
+        guard let store,dataReady else {
+            return ProjectAuthorizationDecision(
+                action:action,principal:currentAuthorizationPrincipal,projectID:projectID,
+                isAllowed:false,reason:"Данные сейчас доступны только для восстановления."
+            )
+        }
+        do { return try store.authorizationDecision(for:action,projectID:projectID) }
+        catch {
+            return ProjectAuthorizationDecision(
+                action:action,principal:currentAuthorizationPrincipal,projectID:projectID,
+                isAllowed:false,reason:error.localizedDescription
+            )
+        }
+    }
+
+    func can(_ action:ProjectAuthorizationAction,projectID:Int64? = nil) -> Bool {
+        authorizationDecision(for:action,projectID:projectID).isAllowed
+    }
+
+    func authorizationReason(
+        for action:ProjectAuthorizationAction,projectID:Int64? = nil
+    ) -> String? {
+        let decision = authorizationDecision(for:action,projectID:projectID)
+        return decision.isAllowed ? nil : decision.reason ?? "Недостаточно прав для выполнения действия."
+    }
+
+    func authorizationRole(in projectID:Int64) -> ProjectMembershipRole? {
+        authorizationDecision(for:.viewProject,projectID:projectID).role
+    }
+
+    func authorizationRoleTitle(in projectID:Int64) -> String {
+        if currentAuthorizationPrincipal == .localAdministrator { return "Администратор Mac" }
+        guard let role = authorizationRole(in:projectID) else { return "Без роли" }
+        switch role {
+        case .owner:return "Владелец"
+        case .manager:return "Руководитель"
+        case .member:return "Участник"
+        case .viewer:return "Наблюдатель"
+        }
+    }
+
+    func isAuthorizationReadOnly(projectID:Int64) -> Bool {
+        guard currentAuthorizationPrincipal != .localAdministrator else { return false }
+        let decision = authorizationDecision(for:.editProjectContent,projectID:projectID)
+        return !decision.isAllowed && (
+            decision.role == .viewer || decision.reasonCode == .membershipMissing ||
+            decision.reasonCode == .membershipInactive || decision.reasonCode == .actorInactive ||
+            decision.reasonCode == .actorNotFound
+        )
+    }
+
+    /// Reads one stable page of the append-only activity journal under the
+    /// actor that initiated the request. Keeping this hop in AppModel avoids
+    /// letting SwiftUI views reach into the store directly and prevents a
+    /// queued request from silently inheriting a subsequently selected actor.
+    func activityLogPage(
+        projectID:Int64,taskID:Int64? = nil,filter:ActivityLogFilter = ActivityLogFilter(),
+        after:ActivityLogCursor? = nil,limit:Int = 50
+    ) async throws -> ActivityLogPage {
+        guard dataReady,let store else {
+            throw PlannerError.storage("Данные сейчас доступны только для восстановления.")
+        }
+        let session = storeSession
+        let principal = currentAuthorizationPrincipal
+        let result = try await storeWorker.read(session:session) {
+            try store.withAuthorizationPrincipal(principal) {
+                try store.activityLog(
+                    projectID:projectID,taskID:taskID,filter:filter,after:after,limit:limit
+                )
+            }
+        }
+        try Task.checkCancellation()
+        guard storeSession == session,self.store === store else { throw CancellationError() }
+        return result
+    }
+
+    func teamMember(id:TeamEntityID) -> TeamMember? {
+        teamDirectory.members.first { $0.id == id }
+    }
+    var primaryTeamWorkspaceID:TeamEntityID? {
+        teamDirectory.workspaces.filter { !$0.metadata.isArchived }.min {
+            if $0.metadata.createdAt != $1.metadata.createdAt {
+                return $0.metadata.createdAt < $1.metadata.createdAt
+            }
+            return $0.id < $1.id
+        }?.id
+    }
+    func workspaceTeamMembers(includeInactive:Bool = false) -> [TeamMember] {
+        let workspaceID = primaryTeamWorkspaceID
+        return teamDirectory.members.filter {
+            (workspaceID == nil || $0.workspaceID == workspaceID) &&
+                (includeInactive || $0.isActive)
+        }.sorted {
+            let order = $0.displayName.localizedStandardCompare($1.displayName)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+    }
+    func teamMemberships(in projectID:Int64,includeArchived:Bool = false) -> [ProjectMembership] {
+        teamDirectory.memberships.filter {
+            $0.projectID == projectID && (includeArchived || !$0.metadata.isArchived)
+        }.sorted {
+            if $0.role != $1.role { return teamRoleSortIndex($0.role) < teamRoleSortIndex($1.role) }
+            let left = teamMember(id:$0.memberID)?.displayName ?? ""
+            let right = teamMember(id:$1.memberID)?.displayName ?? ""
+            let order = left.localizedStandardCompare(right)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+    }
+    func teamMemberships(in project:String,includeArchived:Bool = false) -> [ProjectMembership] {
+        guard let projectID = projectRecord(named:project)?.id else { return [] }
+        return teamMemberships(in:projectID,includeArchived:includeArchived)
+    }
+    func teamMembers(in projectID:Int64,includeInactive:Bool = false) -> [TeamMember] {
+        let memberships = teamMemberships(in:projectID,includeArchived:includeInactive)
+        let identifiers = Set(memberships.map(\.memberID))
+        return teamDirectory.members.filter {
+            identifiers.contains($0.id) && (includeInactive || $0.isActive)
+        }.sorted {
+            let order = $0.displayName.localizedStandardCompare($1.displayName)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+    }
+    func teamMembers(in project:String,includeInactive:Bool = false) -> [TeamMember] {
+        guard let projectID = projectRecord(named:project)?.id else { return [] }
+        return teamMembers(in:projectID,includeInactive:includeInactive)
+    }
+    func projectTeamOwner(projectID:Int64) -> TeamMember? {
+        if let ownerID = activeTeamAssignments(
+            projectID:projectID,targetKind:.project,targetID:projectID,
+            responsibility:.projectOwner
+        ).first?.memberID {
+            return teamMember(id:ownerID)
+        }
+        return teamMemberships(in:projectID).first(where:{ $0.role == .owner })
+            .flatMap { teamMember(id:$0.memberID) }
+    }
+    func stageTeamOwner(stageID:Int64) -> TeamMember? {
+        activeTeamAssignments(targetKind:.stage,targetID:stageID,responsibility:.stageOwner)
+            .first.flatMap { teamMember(id:$0.memberID) }
+    }
+    func noteTeamOwner(noteID:Int64) -> TeamMember? {
+        activeTeamAssignments(targetKind:.note,targetID:noteID,responsibility:.noteOwner)
+            .first.flatMap { teamMember(id:$0.memberID) }
+    }
+    func meetingTeamParticipants(noteID:Int64) -> [TeamMember] {
+        activeTeamAssignments(
+            targetKind:.note,targetID:noteID,responsibility:.meetingParticipant
+        ).compactMap { teamMember(id:$0.memberID) }
+    }
+    func taskTeamAssignment(taskID:Int64) -> TaskTeamAssignment {
+        let assignments = activeTeamAssignments(targetKind:.task,targetID:taskID)
+        return TaskTeamAssignment(
+            primaryAssigneeID:assignments.first(where:{ $0.responsibility == .primaryAssignee })?.memberID,
+            collaboratorIDs:assignments.filter { $0.responsibility == .collaborator }.map(\.memberID).sorted(),
+            watcherIDs:assignments.filter { $0.responsibility == .watcher }.map(\.memberID).sorted()
+        )
+    }
+    func hasTaskTeamAssignmentHistory(taskID:Int64) -> Bool {
+        hasTeamAssignmentHistory(
+            targetKind:.task,targetID:taskID,
+            responsibilities:[.primaryAssignee,.collaborator,.watcher]
+        )
+    }
+    func hasTeamAssignmentHistory(targetKind:TeamAssignmentTargetKind,targetID:Int64,
+                                  responsibilities:Set<TeamResponsibilityKind>) -> Bool {
+        teamDirectory.assignments.contains {
+            $0.targetKind == targetKind && $0.targetID == targetID &&
+            responsibilities.contains($0.responsibility)
+        }
+    }
+    func teamMemberImpact(_ memberID:TeamEntityID) -> TeamMemberImpact {
+        let operationalProjectIDs = Set(
+            projectRecords.lazy.filter { !$0.isArchived }.map(\.id)
+        )
+        let assignments = teamDirectory.assignments.filter {
+            $0.memberID == memberID && $0.isActive &&
+            operationalProjectIDs.contains($0.projectID)
+        }
+        func count(_ kind:TeamResponsibilityKind) -> Int {
+            assignments.filter { $0.responsibility == kind }.count
+        }
+        return TeamMemberImpact(
+            memberID:memberID,
+            activeProjectIDs:Array(Set(assignments.map(\.projectID))),
+            projectOwnerCount:count(.projectOwner),stageOwnerCount:count(.stageOwner),
+            primaryAssigneeCount:count(.primaryAssignee),collaboratorCount:count(.collaborator),
+            watcherCount:count(.watcher),noteOwnerCount:count(.noteOwner),
+            meetingParticipantCount:count(.meetingParticipant)
+        )
+    }
+    private func activeTeamAssignments(
+        projectID:Int64? = nil,targetKind:TeamAssignmentTargetKind? = nil,
+        targetID:Int64? = nil,responsibility:TeamResponsibilityKind? = nil
+    ) -> [ProjectTeamAssignment] {
+        teamDirectory.assignments.filter {
+            $0.isActive && (projectID == nil || $0.projectID == projectID) &&
+            (targetKind == nil || $0.targetKind == targetKind) &&
+            (targetID == nil || $0.targetID == targetID) &&
+            (responsibility == nil || $0.responsibility == responsibility)
+        }.sorted { $0.id < $1.id }
+    }
+    private func teamRoleSortIndex(_ role:ProjectMembershipRole) -> Int {
+        switch role { case .owner:return 0; case .manager:return 1; case .member:return 2; case .viewer:return 3 }
     }
     func planning(for task:PlannerTask) -> TaskPlanning? {
         guard let current = self.task(id:task.id),
@@ -2028,8 +2654,14 @@ private actor StoreWorker {
         return pendingPlanningProjectIDs.contains(id)
     }
     func canMutatePlanning(project:String) -> Bool {
-        dataReady && projectRecord(named:project)?.isArchived == false &&
-            !isPlanningPending(project:project)
+        guard let record = projectRecord(named:project) else { return false }
+        return dataReady && !record.isArchived &&
+            can(.editTaskPlanning,projectID:record.id) && !isPlanningPending(project:project)
+    }
+    func canEditProjectContent(project:String) -> Bool {
+        guard let record = projectRecord(named:project) else { return false }
+        return dataReady && !record.isArchived &&
+            can(.editProjectContent,projectID:record.id) && !isPlanningPending(project:project)
     }
     func canMutatePlanning(project:String,taskIDs:Set<Int64>) -> Bool {
         canMutatePlanning(project:project) &&
@@ -2037,8 +2669,17 @@ private actor StoreWorker {
             taskIDs.isDisjoint(with:pendingTaskMutationIDs)
     }
     func canMutatePlanning(task:PlannerTask) -> Bool {
-        self.task(id:task.id) != nil &&
+        guard self.task(id:task.id) != nil,
+              let projectID = projectRecord(named:task.project)?.id else { return false }
+        return can(.editProjectTasks,projectID:projectID) &&
+            can(.editTaskPlanning,projectID:projectID) &&
             canMutatePlanning(project:task.project,taskIDs:[task.id])
+    }
+    func taskMutationAuthorizationReason(_ task:PlannerTask) -> String? {
+        guard let project = projectRecord(named:task.project) else { return "Проект задачи больше не найден." }
+        if project.isArchived { return "Сначала восстанови проект из архива, затем изменяй задачу." }
+        return authorizationReason(for:.editProjectTasks,projectID:project.id) ??
+            authorizationReason(for:.editTaskPlanning,projectID:project.id)
     }
 
     func task(id:Int64) -> PlannerTask? { tasks.first { $0.id == id } }
@@ -2144,6 +2785,17 @@ private actor StoreWorker {
         taskStatus = .inProgress
         projectFilter = ""
         search = ""
+        taskAssigneeFilter = .all
+        taskWatcherFilter = .all
+    }
+    private func reconcileTaskTeamFilters() {
+        let available = Set(workspaceTeamMembers().map(\.id))
+        if case .member(let id) = taskAssigneeFilter,!available.contains(id) {
+            taskAssigneeFilter = .all
+        }
+        if case .member(let id) = taskWatcherFilter,!available.contains(id) {
+            taskWatcherFilter = .all
+        }
     }
     func showProjects() {
         pendingProjectContentRoute = nil
@@ -2196,7 +2848,9 @@ private actor StoreWorker {
     func makeGlobalSearchIndex() -> GlobalSearchIndex {
         GlobalSearchIndex(
             projects:projectRecords,tasks:tasks,planning:projectPlannings,
-            materials:projectMaterials
+            materials:projectMaterials,
+            comments:projectDiscussionSnapshots.values.flatMap(\.comments),
+            teamDirectory:teamDirectory
         )
     }
     func openGlobalSearchAction(_ action:GlobalSearchActionID) {
@@ -2214,6 +2868,19 @@ private actor StoreWorker {
                 return
             }
             showTaskDetails(task)
+        case .comment(let commentID,let projectID,let taskID,_):
+            guard let project = projectRecords.first(where:{ $0.id == projectID }),
+                  projectDiscussionSnapshots[projectID]?.comments.contains(where:{
+                      $0.id == commentID && !$0.isDeleted
+                  }) == true else {
+                alert = AppAlert(message:"Комментарий больше не найден или был удалён.")
+                return
+            }
+            showProject(project.name)
+            pendingProjectContentRoute = ProjectContentRoute(
+                projectName:project.name,destination:.discussions,
+                commentID:commentID,taskID:taskID
+            )
         case .note(let noteID,let projectID,_):
             guard let project = projectRecords.first(where:{ $0.id == projectID }),
                   projectPlannings.first(where:{ $0.project.id == projectID })?
@@ -2248,18 +2915,26 @@ private actor StoreWorker {
         storeSession += 1
         let request = openRequest, session = storeSession, day = selectedDay, url = storeURL
         let factory = storeFactory, loader = snapshotLoader
+        let authorizationSelections = authorizationSelections
         openTask?.cancel(); reloadTask?.cancel(); generation?.cancel(); cancelMaterialResolutions(); reloadRequest += 1
         cancelPendingPlanningMutations()
+        cancelPendingDiscussionMutations()
         isOpeningStore = true; isReloading = false; startupError = nil; recoveryError = nil
         openTask = Task { [weak self] in
             do {
                 guard let worker = self?.storeWorker else { return }
                 await worker.beginSession(session)
-                let opened = try await worker.open(session:session,url:url,day:day,factory:factory,loader:loader)
+                let opened = try await worker.open(
+                    session:session,url:url,day:day,factory:factory,loader:loader,
+                    authorizationSelections:authorizationSelections
+                )
                 try Task.checkCancellation()
                 guard let self, self.openRequest == request, self.storeSession == session else { return }
                 self.isOpeningStore = false
                 self.store = opened.store
+                self.authorizationDatabaseIdentifier = opened.databaseIdentifier.isEmpty
+                    ? nil : opened.databaseIdentifier
+                self.currentAuthorizationPrincipal = opened.authorizationPrincipal
                 self.backupPath = opened.backupURL?.path
                 if let snapshot = opened.snapshot {
                     self.startupError = nil; self.recoveryError = nil
@@ -2319,13 +2994,25 @@ private actor StoreWorker {
         try Task.checkCancellation()
         let snapshot = try store.snapshot(day:day)
         try Task.checkCancellation()
+        var discussions:[Int64:ProjectDiscussionSnapshot] = [:]
+        for project in snapshot.projects {
+            try Task.checkCancellation()
+            let scope = ProjectDiscussionScope(projectID:project.id)
+            let comments = try store.projectComments(projectID:project.id,includeDeleted:true)
+            let state = try store.projectDiscussionState(scope:scope)
+            discussions[project.id] = ProjectDiscussionSnapshot(
+                projectID:project.id,comments:comments,state:state
+            )
+        }
         return StoreSnapshot(
             projects:snapshot.projects,
             materials:snapshot.project_materials,
             projectPlanning:snapshot.project_planning,
             tasks:snapshot.tasks,
             messages:snapshot.messages,
-            plan:snapshot.day_plan
+            plan:snapshot.day_plan,
+            teamDirectory:snapshot.team_directory,
+            discussions:discussions
         )
     }
     private func enterRecovery(_ message:String,store:PlannerStore) {
@@ -2333,6 +3020,7 @@ private actor StoreWorker {
         reloadTask?.cancel()
         cancelMaterialResolutions()
         cancelPendingPlanningMutations()
+        cancelPendingDiscussionMutations()
         reloadRequest += 1
         self.store = store
         if hasLoadedSuccessfulSnapshot {
@@ -2352,6 +3040,8 @@ private actor StoreWorker {
         } else {
             store = nil
             backupPath = nil
+            authorizationDatabaseIdentifier = nil
+            currentAuthorizationPrincipal = .localAdministrator
             clearInMemorySnapshot()
             recoveryError = nil
         }
@@ -2359,8 +3049,9 @@ private actor StoreWorker {
     }
     private func clearInMemorySnapshot() {
         projectRecords = []; projectMaterials = []; projectPlannings = []
+        projectDiscussionSnapshots = [:]; projectDiscussionStates = [:]
         projectMaterialAvailabilityByID = [:]; resolvedProjectMaterialURLs = [:]
-        tasks = []; messages = []; plan = nil
+        tasks = []; messages = []; plan = nil; teamDirectory = TeamDirectory()
     }
     @discardableResult private func enterRecoveryIfNeeded(_ error:Error,store:PlannerStore,session:Int) -> Bool {
         guard storeSession == session, self.store === store, isPersistentStoreFailure(error) else { return false }
@@ -2371,7 +3062,13 @@ private actor StoreWorker {
         projectRecords = snapshot.projects
         projectMaterials = snapshot.materials
         projectPlannings = snapshot.projectPlanning
+        projectDiscussionSnapshots = snapshot.discussions
+        projectDiscussionStates = Dictionary(uniqueKeysWithValues:
+            snapshot.discussions.values.map { ($0.state.scope,$0.state) }
+        )
         tasks = snapshot.tasks; messages = snapshot.messages; plan = snapshot.plan
+        teamDirectory = snapshot.teamDirectory
+        reconcileTaskTeamFilters()
         if resetForm, let plan = snapshot.plan { planSettings = plan.settings }
         planSettings.day = day
         if !projectFilter.isEmpty,
@@ -2410,6 +3107,13 @@ private actor StoreWorker {
         pendingPlanningProjectIDs.removeAll()
         pendingPlanningTaskIDs.removeAll()
         pendingProjectNoteIDs.removeAll()
+        pendingStoreMutations = max(0,pendingStoreMutations-count)
+    }
+    private func cancelPendingDiscussionMutations() {
+        let count = discussionMutationTokens.count
+        discussionMutationTokens.removeAll()
+        pendingDiscussionScopes.removeAll()
+        pendingDiscussionCommentIDs.removeAll()
         pendingStoreMutations = max(0,pendingStoreMutations-count)
     }
     private func cancelMaterialResolutions() {
@@ -2464,6 +3168,7 @@ private actor StoreWorker {
         materialResolutionGeneration[material.id,default:0] += 1
         let generation = materialResolutionGeneration[material.id] ?? 0
         let session = storeSession
+        let principal = currentAuthorizationPrincipal
         let fileClient = materialFileClient
         projectMaterialAvailabilityByID[material.id] = .checking
         resolvedProjectMaterialURLs[material.id] = nil
@@ -2492,7 +3197,9 @@ private actor StoreWorker {
             if let input = resolution.refreshedInput,
                self.projectRecords.first(where:{ $0.id == material.project_id })?.isArchived != true {
                 do {
-                    let refreshed = try await self.storeWorker.write(session:session) {
+                    let refreshed = try await self.storeWorker.write(
+                        session:session,store:store,principal:principal
+                    ) {
                         try store.refreshProjectMaterial(id:material.id,input:input)
                     }
                     guard !Task.isCancelled,self.materialResolutionGeneration[material.id] == generation,
@@ -2507,6 +3214,12 @@ private actor StoreWorker {
                     // still a read-only operation, so only persistence is skipped.
                     if self.projectRecords.first(where:{ $0.id == material.project_id })?.isArchived == true {
                         // Continue below and publish the resolution.
+                    } else if let plannerError = error as? PlannerError,
+                              case .authorizationDenied = plannerError {
+                        // A viewer may still open or reveal an existing file. The
+                        // refreshed security bookmark is optional metadata, so a
+                        // denied write must not turn this read-only action into a
+                        // dead end.
                     } else {
                         if !self.enterRecoveryIfNeeded(error,store:store,session:session),action != nil {
                             self.alert = AppAlert(message:error.localizedDescription)
@@ -2569,7 +3282,11 @@ private actor StoreWorker {
         return prefix + "Не удалось обработать: \(failures.count).\n" + shown + remainder
     }
     func chooseProjectMaterials(for project:String) {
-        guard dataReady,projectRecord(named:project)?.isArchived == false else { return }
+        guard dataReady,let projectRecord = projectRecord(named:project),!projectRecord.isArchived else { return }
+        if let reason = authorizationReason(for:.editProjectContent,projectID:projectRecord.id) {
+            alert = AppAlert(message:reason)
+            return
+        }
         guard !isProjectMaterialOperationPending(project:project) else { return }
         let panel = NSOpenPanel()
         panel.title = "Добавить материалы в проект «\(project)»"
@@ -2598,8 +3315,13 @@ private actor StoreWorker {
             alert = AppAlert(message:"Сначала восстанови проект из архива, затем добавляй материалы.")
             return
         }
+        if let reason = authorizationReason(for:.editProjectContent,projectID:projectRecord.id) {
+            alert = AppAlert(message:reason)
+            return
+        }
         guard !pendingProjectMaterialProjects.contains(projectRecord.id) else { return }
         let session = storeSession
+        let principal = currentAuthorizationPrincipal
         let client = materialFileClient
         pendingProjectMaterialProjects.insert(projectRecord.id)
         pendingFileOperations += 1
@@ -2635,7 +3357,9 @@ private actor StoreWorker {
                 self.projectMaterialAvailabilityByID[material.id] = .checking
             }
             do {
-                let saved = try await self.storeWorker.write(session:session) {
+                let saved = try await self.storeWorker.write(
+                    session:session,store:store,principal:principal
+                ) {
                     try store.addProjectMaterials(prepared.inputs,to:projectRecord.id)
                 }
                 guard self.storeSession == session,self.store === store else { return }
@@ -2668,8 +3392,13 @@ private actor StoreWorker {
         startProjectMaterialResolution(material,action:.reveal)
     }
     func relinkProjectMaterial(_ material:ProjectMaterial) {
-        guard projectRecords.first(where:{ $0.id == material.project_id })?.isArchived == false else {
+        guard let projectRecord = projectRecords.first(where:{ $0.id == material.project_id }),
+              !projectRecord.isArchived else {
             alert = AppAlert(message:"Сначала восстанови проект из архива.")
+            return
+        }
+        if let reason = authorizationReason(for:.editProjectContent,projectID:projectRecord.id) {
+            alert = AppAlert(message:reason)
             return
         }
         guard dataReady,!pendingProjectMaterialIDs.contains(material.id) else { return }
@@ -2696,6 +3425,10 @@ private actor StoreWorker {
             return
         }
         guard dataReady,let store else { return }
+        if let reason = authorizationReason(for:.editProjectContent,projectID:material.project_id) {
+            alert = AppAlert(message:reason)
+            return
+        }
         guard projectMaterials.contains(where:{ $0.id == material.id }),
               !pendingProjectMaterialIDs.contains(material.id) else { return }
         // A background availability refresh may still hold metadata from the
@@ -2707,6 +3440,7 @@ private actor StoreWorker {
         resolvedProjectMaterialURLs[material.id] = nil
         projectMaterialAvailabilityByID[material.id] = .checking
         let session = storeSession
+        let principal = currentAuthorizationPrincipal
         let client = materialFileClient
         let managedRoot = importedProjectMaterialsDirectory
         pendingProjectMaterialIDs.insert(material.id)
@@ -2728,7 +3462,9 @@ private actor StoreWorker {
                 return
             }
             do {
-                let saved = try await self.storeWorker.write(session:session) {
+                let saved = try await self.storeWorker.write(
+                    session:session,store:store,principal:principal
+                ) {
                     let saved = try store.refreshProjectMaterial(id:material.id,input:input)
                     let oldURL = URL(fileURLWithPath:material.last_known_path).standardizedFileURL
                     let moved = saved.file_identity != material.file_identity ||
@@ -2764,9 +3500,14 @@ private actor StoreWorker {
             return
         }
         guard dataReady,let store else { return }
+        if let reason = authorizationReason(for:.editProjectContent,projectID:material.project_id) {
+            alert = AppAlert(message:reason)
+            return
+        }
         guard projectMaterials.contains(where:{ $0.id == material.id }),
               !pendingProjectMaterialIDs.contains(material.id) else { return }
         let session = storeSession
+        let principal = currentAuthorizationPrincipal
         let managedRoot = importedProjectMaterialsDirectory
         pendingProjectMaterialIDs.insert(material.id)
         pendingStoreMutations += 1
@@ -2777,11 +3518,23 @@ private actor StoreWorker {
                 self.pendingStoreMutations = max(0,self.pendingStoreMutations-1)
             }
             do {
-                try await self.storeWorker.write(session:session) {
+                let discussion:DiscussionMutationOutput<Bool> = try await self.storeWorker.write(
+                    session:session,store:store,principal:principal
+                ) {
                     try store.removeProjectMaterial(id:material.id)
                     PortableProjectArchiveFiles.removeManagedMaterialCopy(
                         material,from:managedRoot,
                         unlessReferencedBy:try store.allProjectMaterials()
+                    )
+                    let comments = try store.projectComments(
+                        projectID:material.project_id,includeDeleted:true
+                    )
+                    let state = try store.projectDiscussionState(
+                        scope:ProjectDiscussionScope(projectID:material.project_id)
+                    )
+                    let project = try store.projectPlanning(projectID:material.project_id).project
+                    return DiscussionMutationOutput(
+                        value:true,comments:comments,states:[state],project:project
                     )
                 }
                 guard self.storeSession == session,self.store === store else { return }
@@ -2791,6 +3544,11 @@ private actor StoreWorker {
                 self.projectMaterials.removeAll { $0.id == material.id }
                 self.projectMaterialAvailabilityByID[material.id] = nil
                 self.resolvedProjectMaterialURLs[material.id] = nil
+                self.mergeProjectDiscussion(
+                    comments:discussion.comments,
+                    states:discussion.states,
+                    project:discussion.project
+                )
                 self.notify("Материал удалён из проекта. Исходный файл сохранён")
             } catch is CancellationError {
                 return
@@ -2840,6 +3598,15 @@ private actor StoreWorker {
     func newTask(project:String? = nil) {
         guard dataReady else { return }
         let preferredProject = project ?? suggestedProjectForNewTask
+        if let record = projectRecord(named:preferredProject),
+           let reason = authorizationReason(for:.editProjectTasks,projectID:record.id) {
+            alert = AppAlert(message:reason)
+            return
+        } else if projectRecord(named:preferredProject) == nil,
+                  let reason = authorizationReason(for:.createProject) {
+            alert = AppAlert(message:reason)
+            return
+        }
         guard projectRecord(named:preferredProject)?.isArchived != true else {
             alert = AppAlert(message:"Сначала восстанови проект из архива, затем добавляй в него задачи.")
             return
@@ -2858,10 +3625,19 @@ private actor StoreWorker {
         if let project,project.isArchived {
             throw PlannerError.invalid("Сначала восстанови проект из архива, затем меняй его настройки.")
         }
+        let action:ProjectAuthorizationAction = project == nil ? .createProject : .editProjectSettings
+        if let reason = authorizationReason(for:action,projectID:project?.id) {
+            throw PlannerError.authorizationDenied(ProjectAuthorizationDecision(
+                action:action,principal:currentAuthorizationPrincipal,projectID:project?.id,
+                role:project.flatMap { authorizationRole(in:$0.id) },isAllowed:false,
+                reason:reason
+            ))
+        }
         guard !isSavingProject else {
             throw PlannerError.invalid("Другой проект уже сохраняется.")
         }
         let session = storeSession
+        let principal = currentAuthorizationPrincipal
         isSavingProject = true
         pendingStoreMutations += 1
         defer {
@@ -2869,7 +3645,9 @@ private actor StoreWorker {
             pendingStoreMutations = max(0,pendingStoreMutations-1)
         }
         do {
-            let changed = try await storeWorker.write(session:session) {
+            let changed = try await storeWorker.write(
+                session:session,store:store,principal:principal
+            ) {
                 if let project { return try store.updateProject(id:project.id,input:input) }
                 return try store.createProject(input:input,initialStages:initialStages)
             }
@@ -2890,6 +3668,13 @@ private actor StoreWorker {
             throw PlannerError.invalid("Проект больше не найден.")
         }
         guard project.isArchived != isArchived else { return project }
+        if let reason = authorizationReason(for:.manageProjectLifecycle,projectID:project.id) {
+            throw PlannerError.authorizationDenied(ProjectAuthorizationDecision(
+                action:.manageProjectLifecycle,principal:currentAuthorizationPrincipal,
+                projectID:project.id,role:authorizationRole(in:project.id),
+                isAllowed:false,reason:reason
+            ))
+        }
         let changed = try await mutateProjectSlice(projectID:project.id) { store in
             try store.setProjectArchived(id:project.id,isArchived:isArchived)
         }
@@ -2906,7 +3691,15 @@ private actor StoreWorker {
         guard !isSavingProject else {
             throw PlannerError.invalid("Другой проект уже сохраняется.")
         }
+        if let reason = authorizationReason(for:.duplicateProject,projectID:project.id) {
+            throw PlannerError.authorizationDenied(ProjectAuthorizationDecision(
+                action:.duplicateProject,principal:currentAuthorizationPrincipal,
+                projectID:project.id,role:authorizationRole(in:project.id),
+                isAllowed:false,reason:reason
+            ))
+        }
         let session = storeSession
+        let principal = currentAuthorizationPrincipal
         isSavingProject = true
         pendingStoreMutations += 1
         defer {
@@ -2914,12 +3707,31 @@ private actor StoreWorker {
             pendingStoreMutations = max(0,pendingStoreMutations-1)
         }
         do {
-            let copied = try await storeWorker.write(session:session) {
-                try store.duplicateProject(projectID:project.id)
+            let output:ProjectDuplicateMutationOutput = try await storeWorker.write(
+                session:session,store:store,principal:principal
+            ) {
+                let copied = try store.duplicateProject(projectID:project.id)
+                let copiedProjectID = copied.planning.project.id
+                return ProjectDuplicateMutationOutput(
+                    value:copied,
+                    directory:try store.teamDirectory(),
+                    comments:try store.projectComments(
+                        projectID:copiedProjectID,includeDeleted:true
+                    ),
+                    state:try store.projectDiscussionState(
+                        scope:ProjectDiscussionScope(projectID:copiedProjectID)
+                    )
+                )
             }
             guard storeSession == session,self.store === store else { throw CancellationError() }
+            let copied = output.value
+            teamDirectory = output.directory
+            reconcileTaskTeamFilters()
             mergeProjectPlanning(copied.planning)
             mergeProjectMaterials(copied.materials)
+            mergeProjectDiscussion(
+                comments:output.comments,states:[output.state],project:copied.planning.project
+            )
             for material in copied.materials {
                 startProjectMaterialResolution(
                     material,action:nil,countsAsFileOperation:false
@@ -2936,6 +3748,11 @@ private actor StoreWorker {
     func newSubtask(for parent:PlannerTask) {
         guard dataReady,projectRecord(named:parent.project)?.isArchived != true,
               parent.parent_task_id == nil,parent.status == "todo" else { return }
+        if let projectID = projectRecord(named:parent.project)?.id,
+           let reason = authorizationReason(for:.editProjectTasks,projectID:projectID) {
+            alert = AppAlert(message:reason)
+            return
+        }
         editor = TaskEditorItem(
             parentTaskID:parent.id,
             input:TaskInput(
@@ -2948,6 +3765,11 @@ private actor StoreWorker {
     }
     func edit(_ task:PlannerTask) {
         guard dataReady else { return }
+        if let projectID = projectRecord(named:task.project)?.id,
+           let reason = authorizationReason(for:.editProjectTasks,projectID:projectID) {
+            alert = AppAlert(message:reason)
+            return
+        }
         guard projectRecord(named:task.project)?.isArchived != true else {
             alert = AppAlert(message:"Задачи архивного проекта доступны только для просмотра. Сначала восстанови проект.")
             return
@@ -2988,12 +3810,36 @@ private actor StoreWorker {
         if projectRecord(named:input.project)?.isArchived == true {
             throw PlannerError.invalid("Нельзя сохранить задачу в архивный проект.")
         }
+        if let current = item.taskID.flatMap({ task(id:$0) }),
+           let sourceProjectID = projectRecord(named:current.project)?.id,
+           let reason = authorizationReason(for:.editProjectTasks,projectID:sourceProjectID) {
+            throw PlannerError.authorizationDenied(ProjectAuthorizationDecision(
+                action:.editProjectTasks,principal:currentAuthorizationPrincipal,
+                projectID:sourceProjectID,role:authorizationRole(in:sourceProjectID),
+                isAllowed:false,reason:reason
+            ))
+        }
+        if let projectID = projectRecord(named:input.project)?.id,
+           let reason = authorizationReason(for:.editProjectTasks,projectID:projectID) {
+            throw PlannerError.authorizationDenied(ProjectAuthorizationDecision(
+                action:.editProjectTasks,principal:currentAuthorizationPrincipal,
+                projectID:projectID,role:authorizationRole(in:projectID),
+                isAllowed:false,reason:reason
+            ))
+        } else if projectRecord(named:input.project) == nil,
+                  let reason = authorizationReason(for:.createProject) {
+            throw PlannerError.authorizationDenied(ProjectAuthorizationDecision(
+                action:.createProject,principal:currentAuthorizationPrincipal,
+                projectID:nil,isAllowed:false,reason:reason
+            ))
+        }
         let session = storeSession
+        let principal = currentAuthorizationPrincipal
         guard !isSavingTask else { return }
         isSavingTask = true
         defer { isSavingTask = false }
         do {
-            try await storeWorker.write(session:session) {
+            try await storeWorker.write(session:session,store:store,principal:principal) {
                 if let id = item.taskID {
                     try store.updateTask(id:id,input:input,stateChange:stateChange)
                 }
@@ -3014,11 +3860,164 @@ private actor StoreWorker {
         do { try reload() } catch { alert = AppAlert(message:"Задача сохранена, но обновить экран не удалось: \(error.localizedDescription)") }
         notify(item.parentTaskID == nil ? "Задача сохранена на этом Mac" : "Подзадача сохранена на этом Mac")
     }
+    private func mutateTeam<Value:Sendable>(
+        _ operation:@escaping @Sendable (PlannerStore) throws -> Value
+    ) async throws -> Value {
+        guard dataReady,let store else {
+            throw PlannerError.storage("Данные сейчас доступны только для восстановления.")
+        }
+        let session = storeSession
+        let principal = currentAuthorizationPrincipal
+        pendingStoreMutations += 1
+        defer { pendingStoreMutations = max(0,pendingStoreMutations-1) }
+        do {
+            let output = try await storeWorker.write(
+                session:session,store:store,principal:principal
+            ) {
+                let value = try operation(store)
+                return TeamMutationOutput(value:value,directory:try store.teamDirectory())
+            }
+            guard storeSession == session,self.store === store else { throw CancellationError() }
+            teamDirectory = output.directory
+            reconcileTaskTeamFilters()
+            return output.value
+        } catch {
+            _ = enterRecoveryIfNeeded(error,store:store,session:session)
+            throw error
+        }
+    }
+    @discardableResult func saveTeamMember(
+        existing:TeamMember?,workspaceID:TeamEntityID? = nil,input:TeamMemberInput
+    ) async throws -> TeamMember {
+        let saved:TeamMember = try await mutateTeam { store in
+            if let existing { return try store.updateTeamMember(id:existing.id,input:input) }
+            return try store.createTeamMember(workspaceID:workspaceID,input:input)
+        }
+        notify(existing == nil ? "Участник добавлен" : "Карточка участника сохранена")
+        return saved
+    }
+    func setTeamMemberActive(_ member:TeamMember,isActive:Bool) async throws {
+        let _:TeamMember = try await mutateTeam { store in
+            try store.setTeamMemberActive(id:member.id,isActive:isActive)
+        }
+        notify(isActive ? "Участник восстановлен" : "Участник деактивирован")
+    }
+    @discardableResult func removeTeamMember(_ member:TeamMember) async throws -> TeamRemovalDecision {
+        let decision:TeamRemovalDecision = try await mutateTeam { store in
+            try store.removeTeamMember(id:member.id)
+        }
+        notify(decision == .hardDelete ? "Участник удалён" : "Участник деактивирован; история сохранена")
+        return decision
+    }
+    @discardableResult func addProjectMember(
+        projectID:Int64,memberID:TeamEntityID,role:ProjectMembershipRole = .member
+    ) async throws -> ProjectMembership {
+        let membership:ProjectMembership = try await mutateTeam { store in
+            try store.addProjectMember(projectID:projectID,memberID:memberID,role:role)
+        }
+        notify("Участник добавлен в проект")
+        return membership
+    }
+    @discardableResult func createProjectMember(
+        projectID:Int64,input:TeamMemberInput,
+        role:ProjectMembershipRole = .member
+    ) async throws -> TeamMember {
+        let output:(member:TeamMember,membership:ProjectMembership) = try await mutateTeam { store in
+            try store.createProjectMember(projectID:projectID,input:input,role:role)
+        }
+        notify("Участник создан и добавлен в проект")
+        return output.member
+    }
+    @discardableResult func updateProjectMembershipRole(
+        projectID:Int64,memberID:TeamEntityID,role:ProjectMembershipRole
+    ) async throws -> ProjectMembership {
+        let membership:ProjectMembership = try await mutateTeam { store in
+            try store.updateProjectMembershipRole(
+                projectID:projectID,memberID:memberID,role:role
+            )
+        }
+        notify(role == .owner ? "Руководитель проекта назначен" : "Роль участника изменена")
+        return membership
+    }
+    @discardableResult func removeProjectMember(
+        projectID:Int64,memberID:TeamEntityID
+    ) async throws -> ProjectMembership {
+        let membership:ProjectMembership = try await mutateTeam { store in
+            try store.removeProjectMember(projectID:projectID,memberID:memberID)
+        }
+        notify("Участник исключён из проекта; история сохранена")
+        return membership
+    }
+    func transferTeamMemberAssignments(
+        from sourceID:TeamEntityID,to destinationID:TeamEntityID
+    ) async throws {
+        let _:TeamDirectory = try await mutateTeam { store in
+            try store.transferTeamMemberAssignments(from:sourceID,to:destinationID)
+        }
+        notify("Активные назначения переданы")
+    }
+    @discardableResult func mergeTeamMembers(
+        from sourceID:TeamEntityID,into survivorID:TeamEntityID
+    ) async throws -> TeamMemberMergeResult {
+        let remapAssignee = taskAssigneeFilter == .member(sourceID)
+        let remapWatcher = taskWatcherFilter == .member(sourceID)
+        let result:TeamMemberMergeResult = try await mutateTeam { store in
+            try store.mergeTeamMembers(from:sourceID,into:survivorID)
+        }
+        if remapAssignee { taskAssigneeFilter = .member(survivorID) }
+        if remapWatcher { taskWatcherFilter = .member(survivorID) }
+        notify("Дубликат объединён; исходная карточка сохранена в истории")
+        return result
+    }
+    func setStageTeamOwner(projectID:Int64,stageID:Int64,memberID:TeamEntityID?) async throws {
+        let _:ProjectTeamAssignment? = try await mutateTeam { store in
+            try store.setTeamAssignment(
+                projectID:projectID,targetKind:.stage,targetID:stageID,
+                responsibility:.stageOwner,memberID:memberID
+            )
+        }
+        try reload()
+        notify(memberID == nil ? "Ответственный за этап снят" : "Ответственный за этап назначен")
+    }
+    func setTaskTeamAssignment(
+        projectID:Int64,taskID:Int64,assignment:TaskTeamAssignment
+    ) async throws {
+        let _:TeamDirectory = try await mutateTeam { store in
+            try store.setTaskTeamAssignment(
+                projectID:projectID,taskID:taskID,assignment:assignment
+            )
+        }
+        try reload()
+        notify("Команда задачи сохранена")
+    }
+    func setNoteTeamOwner(projectID:Int64,noteID:Int64,memberID:TeamEntityID?) async throws {
+        let _:ProjectTeamAssignment? = try await mutateTeam { store in
+            try store.setTeamAssignment(
+                projectID:projectID,targetKind:.note,targetID:noteID,
+                responsibility:.noteOwner,memberID:memberID
+            )
+        }
+        try reload()
+        notify(memberID == nil ? "Владелец заметки снят" : "Владелец заметки назначен")
+    }
+    func setMeetingTeamParticipants(
+        projectID:Int64,noteID:Int64,memberIDs:[TeamEntityID]
+    ) async throws {
+        let _:[ProjectTeamAssignment] = try await mutateTeam { store in
+            try store.setTeamParticipants(
+                projectID:projectID,targetKind:.note,targetID:noteID,
+                responsibility:.meetingParticipant,memberIDs:memberIDs
+            )
+        }
+        try reload()
+        notify("Участники встречи сохранены")
+    }
     private func mutate(taskIDs:Set<Int64> = [],_ operation:@escaping @Sendable (PlannerStore) throws -> Void,successMessage:String? = nil) {
         guard dataReady, let store else { alert = AppAlert(message:"Данные сейчас доступны только для восстановления."); return }
         guard taskIDs.isDisjoint(with:pendingTaskMutationIDs),
               taskIDs.isDisjoint(with:pendingPlanningTaskIDs) else { return }
         let session = storeSession
+        let principal = currentAuthorizationPrincipal
         pendingStoreMutations += 1
         pendingTaskMutationIDs.formUnion(taskIDs)
         Task { [weak self] in
@@ -3028,7 +4027,9 @@ private actor StoreWorker {
                 self.pendingTaskMutationIDs.subtract(taskIDs)
             }
             do {
-                try await self.storeWorker.write(session:session) { try operation(store) }
+                try await self.storeWorker.write(
+                    session:session,store:store,principal:principal
+                ) { try operation(store) }
                 guard self.storeSession == session, self.store === store else { return }
                 try self.reload()
                 if let successMessage { self.notify(successMessage) }
@@ -3078,6 +4079,80 @@ private actor StoreWorker {
             self.plan = nil
         }
     }
+    private func mergeProjectDiscussion(comments:[ProjectComment],
+                                        states:[ProjectDiscussionState],
+                                        project:PlannerProject) {
+        for state in states { projectDiscussionStates[state.scope] = state }
+        let projectScope = ProjectDiscussionScope(projectID:project.id)
+        guard let projectState = projectDiscussionStates[projectScope] else { return }
+        projectDiscussionSnapshots[project.id] = ProjectDiscussionSnapshot(
+            projectID:project.id,comments:comments,state:projectState
+        )
+        if let index = projectRecords.firstIndex(where:{ $0.id == project.id }) {
+            projectRecords[index] = project
+        }
+    }
+    private func pruneProjectDiscussionStates(projectID:Int64,validTaskIDs:Set<Int64>) {
+        projectDiscussionStates = projectDiscussionStates.filter { scope,_ in
+            guard scope.projectID == projectID,let taskID = scope.taskID else { return true }
+            return validTaskIDs.contains(taskID)
+        }
+    }
+    @discardableResult private func mutateProjectDiscussion<Value:Sendable>(
+        scope:ProjectDiscussionScope,commentIDs:Set<TeamEntityID> = [],
+        _ operation:@escaping @Sendable (PlannerStore) throws -> Value
+    ) async throws -> Value {
+        guard dataReady,let store else {
+            throw PlannerError.storage("Данные сейчас доступны только для восстановления.")
+        }
+        guard projectRecords.contains(where:{ $0.id == scope.projectID }) else {
+            throw PlannerError.invalid("Проект не найден.")
+        }
+        guard !pendingDiscussionScopes.contains(where:{ $0.projectID == scope.projectID }),
+              commentIDs.isDisjoint(with:pendingDiscussionCommentIDs) else {
+            throw PlannerError.invalid("Изменение обсуждения этого проекта уже сохраняется.")
+        }
+        let token = UUID(),session = storeSession,principal = currentAuthorizationPrincipal
+        discussionMutationTokens.insert(token)
+        pendingDiscussionScopes.insert(scope)
+        pendingDiscussionCommentIDs.formUnion(commentIDs)
+        pendingStoreMutations += 1
+        defer {
+            if discussionMutationTokens.remove(token) != nil {
+                pendingDiscussionScopes.remove(scope)
+                pendingDiscussionCommentIDs.subtract(commentIDs)
+                pendingStoreMutations = max(0,pendingStoreMutations-1)
+            }
+        }
+        do {
+            let output:DiscussionMutationOutput<Value> = try await storeWorker.write(
+                session:session,store:store,principal:principal
+            ) {
+                let value = try operation(store)
+                let comments = try store.projectComments(
+                    projectID:scope.projectID,includeDeleted:true
+                )
+                var states = [try store.projectDiscussionState(scope:scope)]
+                let projectScope = ProjectDiscussionScope(projectID:scope.projectID)
+                if scope != projectScope {
+                    states.append(try store.projectDiscussionState(scope:projectScope))
+                }
+                let project = try store.projectPlanning(projectID:scope.projectID).project
+                return DiscussionMutationOutput(
+                    value:value,comments:comments,states:states,project:project
+                )
+            }
+            guard storeSession == session,self.store === store,
+                  discussionMutationTokens.contains(token) else { throw CancellationError() }
+            mergeProjectDiscussion(
+                comments:output.comments,states:output.states,project:output.project
+            )
+            return output.value
+        } catch {
+            _ = enterRecoveryIfNeeded(error,store:store,session:session)
+            throw error
+        }
+    }
     @discardableResult private func mutateProjectSlice(
         projectID:Int64,
         taskIDs:Set<Int64> = [],
@@ -3098,6 +4173,7 @@ private actor StoreWorker {
         }
         let token = UUID()
         let session = storeSession
+        let principal = currentAuthorizationPrincipal
         planningMutationTokens.insert(token)
         pendingPlanningProjectIDs.insert(projectID)
         pendingPlanningTaskIDs.formUnion(taskIDs)
@@ -3112,10 +4188,76 @@ private actor StoreWorker {
             }
         }
         do {
-            let changed = try await storeWorker.write(session:session) { try operation(store) }
+            let output:DiscussionMutationOutput<ProjectPlanning> = try await storeWorker.write(
+                session:session,store:store,principal:principal
+            ) {
+                let planning = try operation(store)
+                let comments = try store.projectComments(projectID:projectID,includeDeleted:true)
+                let state = try store.projectDiscussionState(
+                    scope:ProjectDiscussionScope(projectID:projectID)
+                )
+                return DiscussionMutationOutput(
+                    value:planning,comments:comments,states:[state],project:planning.project
+                )
+            }
             guard storeSession == session,self.store === store,
                   planningMutationTokens.contains(token) else { throw CancellationError() }
-            mergeProjectPlanning(changed)
+            mergeProjectPlanning(output.value)
+            pruneProjectDiscussionStates(
+                projectID:projectID,validTaskIDs:Set(output.value.tasks.map(\.id))
+            )
+            mergeProjectDiscussion(
+                comments:output.comments,states:output.states,project:output.project
+            )
+            return output.value
+        } catch {
+            _ = enterRecoveryIfNeeded(error,store:store,session:session)
+            throw error
+        }
+    }
+    @discardableResult private func mutateProjectTeamSlice(
+        projectID:Int64,
+        taskIDs:Set<Int64> = [],
+        noteIDs:Set<Int64> = [],
+        _ operation:@escaping @Sendable (PlannerStore) throws -> ProjectTeamEditorMutation
+    ) async throws -> ProjectTeamEditorMutation {
+        guard dataReady,let store else {
+            throw PlannerError.storage("Данные сейчас доступны только для восстановления.")
+        }
+        guard projectRecords.contains(where:{ $0.id == projectID }) else {
+            throw PlannerError.invalid("Проект не найден.")
+        }
+        guard !pendingPlanningProjectIDs.contains(projectID),
+              taskIDs.isDisjoint(with:pendingPlanningTaskIDs),
+              taskIDs.isDisjoint(with:pendingTaskMutationIDs),
+              noteIDs.isDisjoint(with:pendingProjectNoteIDs) else {
+            throw PlannerError.invalid("Изменение этого проекта уже сохраняется.")
+        }
+        let token = UUID()
+        let session = storeSession
+        let principal = currentAuthorizationPrincipal
+        planningMutationTokens.insert(token)
+        pendingPlanningProjectIDs.insert(projectID)
+        pendingPlanningTaskIDs.formUnion(taskIDs)
+        pendingProjectNoteIDs.formUnion(noteIDs)
+        pendingStoreMutations += 1
+        defer {
+            if planningMutationTokens.remove(token) != nil {
+                pendingPlanningProjectIDs.remove(projectID)
+                pendingPlanningTaskIDs.subtract(taskIDs)
+                pendingProjectNoteIDs.subtract(noteIDs)
+                pendingStoreMutations = max(0,pendingStoreMutations-1)
+            }
+        }
+        do {
+            let changed = try await storeWorker.write(
+                session:session,store:store,principal:principal
+            ) { try operation(store) }
+            guard storeSession == session,self.store === store,
+                  planningMutationTokens.contains(token) else { throw CancellationError() }
+            mergeProjectPlanning(changed.planning)
+            teamDirectory = changed.teamDirectory
+            reconcileTaskTeamFilters()
             return changed
         } catch {
             _ = enterRecoveryIfNeeded(error,store:store,session:session)
@@ -3141,6 +4283,7 @@ private actor StoreWorker {
               taskIDs.isDisjoint(with:pendingTaskMutationIDs) else { return }
         let token = UUID()
         let session = storeSession
+        let principal = currentAuthorizationPrincipal
         planningMutationTokens.insert(token)
         pendingPlanningProjectIDs.insert(projectID)
         pendingPlanningTaskIDs.formUnion(taskIDs)
@@ -3155,10 +4298,27 @@ private actor StoreWorker {
                 }
             }
             do {
-                let changed = try await self.storeWorker.write(session:session) { try operation(store) }
+                let output:DiscussionMutationOutput<ProjectPlanning> = try await self.storeWorker.write(
+                    session:session,store:store,principal:principal
+                ) {
+                    let planning = try operation(store)
+                    let comments = try store.projectComments(projectID:projectID,includeDeleted:true)
+                    let state = try store.projectDiscussionState(
+                        scope:ProjectDiscussionScope(projectID:projectID)
+                    )
+                    return DiscussionMutationOutput(
+                        value:planning,comments:comments,states:[state],project:planning.project
+                    )
+                }
                 guard self.storeSession == session,self.store === store,
                       self.planningMutationTokens.contains(token) else { return }
-                self.mergeProjectPlanning(changed)
+                self.mergeProjectPlanning(output.value)
+                self.pruneProjectDiscussionStates(
+                    projectID:projectID,validTaskIDs:Set(output.value.tasks.map(\.id))
+                )
+                self.mergeProjectDiscussion(
+                    comments:output.comments,states:output.states,project:output.project
+                )
                 if let successMessage { self.notify(successMessage) }
             } catch is CancellationError {
                 return
@@ -3171,15 +4331,17 @@ private actor StoreWorker {
             }
         }
     }
-    func saveProjectStage(in project:String,stage:ProjectStage?,input:ProjectStageInput,
-                          at position:Int? = nil) async throws {
+    @discardableResult func saveProjectStage(
+        in project:String,stage:ProjectStage?,input:ProjectStageInput,at position:Int? = nil
+    ) async throws -> ProjectStage {
         guard let projectRecord = projectRecord(named:project) else {
             throw PlannerError.invalid("Проект не найден.")
         }
         if let stage,stage.project_id != projectRecord.id {
             throw PlannerError.invalid("Этап относится к другому проекту.")
         }
-        _ = try await mutateProjectSlice(projectID:projectRecord.id) { store in
+        let knownIDs = Set(stages(in:project).map(\.id))
+        let changed = try await mutateProjectSlice(projectID:projectRecord.id) { store in
             if let stage {
                 _ = try store.updateProjectStage(id:stage.id,input:input,position:position)
             } else {
@@ -3188,6 +4350,37 @@ private actor StoreWorker {
             return try store.projectPlanning(projectID:projectRecord.id)
         }
         notify(stage == nil ? "Этап добавлен" : "Этап сохранён")
+        if let stage,let saved = changed.stages.first(where:{ $0.id == stage.id }) { return saved }
+        guard let saved = changed.stages.first(where:{ !knownIDs.contains($0.id) }) else {
+            throw PlannerError.storage("Этап сохранён, но его не удалось найти в обновлённом плане.")
+        }
+        return saved
+    }
+    @discardableResult func saveProjectStageWithTeam(
+        in project:String,stage:ProjectStage?,input:ProjectStageInput,
+        at position:Int? = nil,ownerID:TeamEntityID?
+    ) async throws -> ProjectStage {
+        guard let projectRecord = projectRecord(named:project) else {
+            throw PlannerError.invalid("Проект не найден.")
+        }
+        if let stage,stage.project_id != projectRecord.id {
+            throw PlannerError.invalid("Этап относится к другому проекту.")
+        }
+        let knownIDs = Set(stages(in:project).map(\.id))
+        let changed = try await mutateProjectTeamSlice(projectID:projectRecord.id) { store in
+            try store.saveProjectStageAndTeam(
+                projectID:projectRecord.id,stageID:stage?.id,input:input,
+                position:position,ownerID:ownerID
+            )
+        }
+        notify(stage == nil ? "Этап добавлен" : "Этап сохранён")
+        if let stage,let saved = changed.planning.stages.first(where:{ $0.id == stage.id }) {
+            return saved
+        }
+        guard let saved = changed.planning.stages.first(where:{ !knownIDs.contains($0.id) }) else {
+            throw PlannerError.storage("Этап сохранён, но его не удалось найти в обновлённом плане.")
+        }
+        return saved
     }
     func createProjectStage(in project:String,name:String,at position:Int? = nil) {
         Task { [weak self] in
@@ -3245,8 +4438,167 @@ private actor StoreWorker {
             return try store.projectPlanning(projectID:stage.project_id)
         },successMessage:"Этап удалён. Задачи остались в проекте")
     }
-    func saveProjectNote(in project:String,note:ProjectNote?,input:ProjectNoteInput,
-                         at position:Int? = nil) async throws {
+
+    // MARK: - Project discussions
+
+    @discardableResult func loadProjectDiscussion(
+        projectID:Int64,taskID:Int64? = nil
+    ) async throws -> ProjectDiscussionSnapshot {
+        let scope = ProjectDiscussionScope(projectID:projectID,taskID:taskID)
+        guard dataReady,let store else {
+            throw PlannerError.storage("Данные сейчас доступны только для восстановления.")
+        }
+        guard let project = projectRecords.first(where:{ $0.id == projectID }) else {
+            throw PlannerError.invalid("Проект не найден.")
+        }
+        guard !pendingDiscussionScopes.contains(where:{ $0.projectID == projectID }) else {
+            throw PlannerError.invalid("Обсуждение этого проекта уже обновляется.")
+        }
+        let token = UUID(),session = storeSession
+        discussionMutationTokens.insert(token)
+        pendingDiscussionScopes.insert(scope)
+        pendingStoreMutations += 1
+        defer {
+            if discussionMutationTokens.remove(token) != nil {
+                pendingDiscussionScopes.remove(scope)
+                pendingStoreMutations = max(0,pendingStoreMutations-1)
+            }
+        }
+        do {
+            let output = try await storeWorker.read(session:session) {
+                let comments = try store.projectComments(projectID:projectID,includeDeleted:true)
+                var states = [try store.projectDiscussionState(scope:scope)]
+                let projectScope = ProjectDiscussionScope(projectID:projectID)
+                if scope != projectScope {
+                    states.append(try store.projectDiscussionState(scope:projectScope))
+                }
+                return (comments,states)
+            }
+            guard storeSession == session,self.store === store,
+                  discussionMutationTokens.contains(token) else { throw CancellationError() }
+            mergeProjectDiscussion(comments:output.0,states:output.1,project:project)
+            guard let snapshot = projectDiscussionSnapshots[projectID] else {
+                throw PlannerError.storage("Не удалось обновить обсуждение проекта.")
+            }
+            return snapshot
+        } catch {
+            _ = enterRecoveryIfNeeded(error,store:store,session:session)
+            throw error
+        }
+    }
+    @discardableResult func refreshProjectDiscussion(
+        projectID:Int64,taskID:Int64? = nil
+    ) async throws -> ProjectDiscussionSnapshot {
+        try await loadProjectDiscussion(projectID:projectID,taskID:taskID)
+    }
+    @discardableResult func addProjectComment(
+        projectID:Int64,input:ProjectCommentInput
+    ) async throws -> ProjectComment {
+        let scope = ProjectDiscussionScope(projectID:projectID,taskID:input.taskID)
+        let saved:ProjectComment = try await mutateProjectDiscussion(scope:scope) { store in
+            try store.addProjectComment(projectID:projectID,input:input)
+        }
+        notify(input.parentCommentID == nil ? "Комментарий добавлен" : "Ответ добавлен")
+        return saved
+    }
+    @discardableResult func updateProjectComment(
+        _ comment:ProjectComment,input:ProjectCommentInput
+    ) async throws -> ProjectComment {
+        guard input.taskID == comment.taskID,input.parentCommentID == comment.parentCommentID else {
+            throw PlannerError.invalid("Область и родитель комментария не изменяются при редактировании.")
+        }
+        if let reason = projectCommentEditReason(comment) { throw PlannerError.invalid(reason) }
+        let scope = ProjectDiscussionScope(projectID:comment.projectID,taskID:comment.taskID)
+        let saved:ProjectComment = try await mutateProjectDiscussion(
+            scope:scope,commentIDs:[comment.id]
+        ) { store in
+            try store.updateProjectComment(
+                id:comment.id,body:input.body,
+                mentionedMemberIDs:input.mentionedMemberIDs,
+                memberLinkIDs:input.memberLinkIDs,taskLinkIDs:input.taskLinkIDs,
+                stageLinkIDs:input.stageLinkIDs,materialLinkIDs:input.materialLinkIDs
+            )
+        }
+        notify("Комментарий изменён")
+        return saved
+    }
+    func deleteProjectComment(_ comment:ProjectComment) async throws {
+        if let reason = projectCommentEditReason(comment) { throw PlannerError.invalid(reason) }
+        let scope = ProjectDiscussionScope(projectID:comment.projectID,taskID:comment.taskID)
+        let _:ProjectComment = try await mutateProjectDiscussion(
+            scope:scope,commentIDs:[comment.id]
+        ) { store in
+            try store.deleteProjectComment(id:comment.id)
+        }
+        notify("Комментарий удалён")
+    }
+    func restoreProjectComment(_ comment:ProjectComment) async throws {
+        guard comment.isDeleted else { return }
+        guard let project = projectRecords.first(where:{ $0.id == comment.projectID }) else {
+            throw PlannerError.invalid("Проект больше не найден.")
+        }
+        guard !project.isArchived else {
+            throw PlannerError.invalid("Архивный проект доступен только для чтения.")
+        }
+        switch currentAuthorizationPrincipal {
+        case .localAdministrator where comment.authorMemberID != nil:
+            throw PlannerError.invalid("Восстанавливать можно только собственные комментарии.")
+        case .member(let memberID) where comment.authorMemberID != memberID:
+            throw PlannerError.invalid("Восстанавливать можно только собственные комментарии.")
+        default:break
+        }
+        let scope = ProjectDiscussionScope(projectID:comment.projectID,taskID:comment.taskID)
+        let _:ProjectComment = try await mutateProjectDiscussion(
+            scope:scope,commentIDs:[comment.id]
+        ) { store in
+            try store.restoreProjectComment(id:comment.id)
+        }
+        notify("Комментарий восстановлен")
+    }
+    func setProjectDiscussionWatching(
+        projectID:Int64,taskID:Int64? = nil,isWatching:Bool
+    ) async throws {
+        let scope = ProjectDiscussionScope(projectID:projectID,taskID:taskID)
+        let _:ProjectDiscussionState = try await mutateProjectDiscussion(scope:scope) { store in
+            try store.setProjectDiscussionWatching(scope:scope,isWatching:isWatching)
+        }
+        notify(isWatching ? "Наблюдение за обсуждением включено" : "Наблюдение отключено")
+    }
+    func markProjectDiscussionRead(
+        projectID:Int64,taskID:Int64? = nil,throughCommentID:TeamEntityID? = nil
+    ) async throws {
+        let scope = ProjectDiscussionScope(projectID:projectID,taskID:taskID)
+        let _:ProjectDiscussionState = try await mutateProjectDiscussion(scope:scope) { store in
+            try store.markProjectDiscussionRead(scope:scope,throughCommentID:throughCommentID)
+        }
+    }
+    func searchProjectComments(
+        projectID:Int64,query:String,taskID:Int64? = nil
+    ) async throws -> [ProjectCommentSearchResult] {
+        guard dataReady,let store else {
+            throw PlannerError.storage("Данные сейчас доступны только для восстановления.")
+        }
+        guard projectRecords.contains(where:{ $0.id == projectID }) else {
+            throw PlannerError.invalid("Проект не найден.")
+        }
+        let session = storeSession
+        do {
+            let results = try await storeWorker.read(session:session) {
+                try store.searchProjectComments(
+                    projectID:projectID,query:query,taskID:taskID,limit:100
+                )
+            }
+            guard storeSession == session,self.store === store else { throw CancellationError() }
+            return results
+        } catch {
+            _ = enterRecoveryIfNeeded(error,store:store,session:session)
+            throw error
+        }
+    }
+
+    @discardableResult func saveProjectNote(
+        in project:String,note:ProjectNote?,input:ProjectNoteInput,at position:Int? = nil
+    ) async throws -> ProjectNote {
         guard let projectRecord = projectRecord(named:project) else {
             throw PlannerError.invalid("Проект не найден.")
         }
@@ -3254,7 +4606,8 @@ private actor StoreWorker {
             throw PlannerError.invalid("Заметка относится к другому проекту.")
         }
         let noteIDs = note.map { Set([$0.id]) } ?? []
-        _ = try await mutateProjectSlice(projectID:projectRecord.id,noteIDs:noteIDs) { store in
+        let knownIDs = Set(notes(in:project).map(\.id))
+        let changed = try await mutateProjectSlice(projectID:projectRecord.id,noteIDs:noteIDs) { store in
             if let note {
                 _ = try store.updateProjectNote(id:note.id,input:input,position:position)
             } else {
@@ -3263,6 +4616,40 @@ private actor StoreWorker {
             return try store.projectPlanning(projectID:projectRecord.id)
         }
         notify(note == nil ? "Заметка добавлена" : "Заметка сохранена")
+        if let note,let saved = changed.notes.first(where:{ $0.id == note.id }) { return saved }
+        guard let saved = changed.notes.first(where:{ !knownIDs.contains($0.id) }) else {
+            throw PlannerError.storage("Заметка сохранена, но её не удалось найти в обновлённом проекте.")
+        }
+        return saved
+    }
+    @discardableResult func saveProjectNoteWithTeam(
+        in project:String,note:ProjectNote?,input:ProjectNoteInput,at position:Int? = nil,
+        ownerID:TeamEntityID?,meetingParticipantIDs:[TeamEntityID]
+    ) async throws -> ProjectNote {
+        guard let projectRecord = projectRecord(named:project) else {
+            throw PlannerError.invalid("Проект не найден.")
+        }
+        if let note,note.project_id != projectRecord.id {
+            throw PlannerError.invalid("Заметка относится к другому проекту.")
+        }
+        let noteIDs = note.map { Set([$0.id]) } ?? []
+        let knownIDs = Set(notes(in:project).map(\.id))
+        let changed = try await mutateProjectTeamSlice(
+            projectID:projectRecord.id,noteIDs:noteIDs
+        ) { store in
+            try store.saveProjectNoteAndTeam(
+                projectID:projectRecord.id,noteID:note?.id,input:input,position:position,
+                ownerID:ownerID,meetingParticipantIDs:meetingParticipantIDs
+            )
+        }
+        notify(note == nil ? "Заметка добавлена" : "Заметка сохранена")
+        if let note,let saved = changed.planning.notes.first(where:{ $0.id == note.id }) {
+            return saved
+        }
+        guard let saved = changed.planning.notes.first(where:{ !knownIDs.contains($0.id) }) else {
+            throw PlannerError.storage("Заметка сохранена, но её не удалось найти в обновлённом проекте.")
+        }
+        return saved
     }
     func setProjectNotePinned(_ note:ProjectNote,_ pinned:Bool) async throws {
         guard projectPlannings.contains(where:{ planning in
@@ -3396,7 +4783,7 @@ private actor StoreWorker {
     @discardableResult func saveTaskPlanning(
         _ task:PlannerTask,stageID:Int64?,startDate:String,dueDate:String,
         manualBlockReason:String,predecessorIDs:[Int64],details:TaskPlanningDetailsInput,
-        remainingMinutes:Int,priority:Int
+        remainingMinutes:Int,priority:Int,teamAssignment:TaskTeamAssignment? = nil
     ) async throws -> ProjectPlanning {
         guard let current = self.task(id:task.id),let project = projectRecord(named:current.project) else {
             throw PlannerError.invalid("Задача или проект не найдены.")
@@ -3455,14 +4842,30 @@ private actor StoreWorker {
             }
         }
         let normalizedPredecessors = predecessorIDs.sorted()
-        let changed = try await mutateProjectSlice(
-            projectID:project.id,taskIDs:Set(normalizedPredecessors+[current.id])
-        ) { store in
-            try store.updateTaskPlanning(
-                taskID:current.id,stageID:stageID,startDate:normalizedStart,dueDate:normalizedDue,
-                manualBlockReason:normalizedReason,predecessorIDs:normalizedPredecessors,
-                details:normalizedDetails,remainingMinutes:remainingMinutes,priority:priority
-            )
+        let changed:ProjectPlanning
+        if let teamAssignment {
+            let mutation = try await mutateProjectTeamSlice(
+                projectID:project.id,taskIDs:Set(normalizedPredecessors+[current.id])
+            ) { store in
+                try store.updateTaskPlanningAndTeam(
+                    projectID:project.id,taskID:current.id,stageID:stageID,
+                    startDate:normalizedStart,dueDate:normalizedDue,
+                    manualBlockReason:normalizedReason,predecessorIDs:normalizedPredecessors,
+                    details:normalizedDetails,remainingMinutes:remainingMinutes,priority:priority,
+                    teamAssignment:teamAssignment
+                )
+            }
+            changed = mutation.planning
+        } else {
+            changed = try await mutateProjectSlice(
+                projectID:project.id,taskIDs:Set(normalizedPredecessors+[current.id])
+            ) { store in
+                try store.updateTaskPlanning(
+                    taskID:current.id,stageID:stageID,startDate:normalizedStart,dueDate:normalizedDue,
+                    manualBlockReason:normalizedReason,predecessorIDs:normalizedPredecessors,
+                    details:normalizedDetails,remainingMinutes:remainingMinutes,priority:priority
+                )
+            }
         }
         notify("Планирование задачи сохранено")
         return changed
@@ -3547,6 +4950,10 @@ private actor StoreWorker {
                successMessage:direction < 0 ? "Подзадача перемещена выше" : "Подзадача перемещена ниже")
     }
     func discard(_ draft:Draft) {
+        if let reason = authorizationReason(for:.manageWorkspaceData) {
+            alert = AppAlert(message:reason)
+            return
+        }
         mutate { try $0.discardDraft(id:draft.id) }
     }
     func savePlan() {
@@ -3555,12 +4962,15 @@ private actor StoreWorker {
         let settings = proposedSettings
         let day = settings.day
         let session = storeSession
+        let principal = currentAuthorizationPrincipal
         isSavingPlan = true
         Task { [weak self] in
             guard let self else { return }
             defer { self.isSavingPlan = false }
             do {
-                let saved = try await self.storeWorker.write(session:session) { try store.savePlan(settings) }
+                let saved = try await self.storeWorker.write(
+                    session:session,store:store,principal:principal
+                ) { try store.savePlan(settings) }
                 guard self.storeSession == session, self.store === store else { return }
                 if self.selectedDay == day {
                     self.plan = saved; self.planSettings = saved.settings
@@ -3579,12 +4989,15 @@ private actor StoreWorker {
     func clearPlan() {
         guard dataReady, !isSavingPlan, let store else { return }
         let day = selectedDay, session = storeSession
+        let principal = currentAuthorizationPrincipal
         isSavingPlan = true
         Task { [weak self] in
             guard let self else { return }
             defer { self.isSavingPlan = false }
             do {
-                try await self.storeWorker.write(session:session) { try store.deletePlan(day:day) }
+                try await self.storeWorker.write(
+                    session:session,store:store,principal:principal
+                ) { try store.deletePlan(day:day) }
                 guard self.storeSession == session, self.store === store else { return }
                 if self.selectedDay == day { self.plan = nil }
                 self.notify("План очищен. Задачи остались")
@@ -3614,7 +5027,12 @@ private actor StoreWorker {
     }
     func sendMessage() {
         guard dataReady, !isChatBusy, let store else { return }
+        if let reason = authorizationReason(for:.manageWorkspaceData) {
+            alert = AppAlert(message:reason)
+            return
+        }
         let session = storeSession
+        let principal = currentAuthorizationPrincipal
         let message = composer.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !message.isEmpty else { return }
         do {
@@ -3626,7 +5044,9 @@ private actor StoreWorker {
                 var databaseOperation = true
                 defer { self.isChatBusy = false; self.generation = nil }
                 do {
-                    let start = try await self.storeWorker.write(session:session) {
+                    let start = try await self.storeWorker.write(
+                        session:session,store:store,principal:principal
+                    ) {
                         let history = try store.messages(limit:8)
                         let currentTasks = try store.rootTasks()
                         try store.addMessage(role:"user",content:message)
@@ -3640,7 +5060,9 @@ private actor StoreWorker {
                                                             PlannerClock.day(),PlannerClock.time())
                     try Task.checkCancellation()
                     databaseOperation = true
-                    _ = try await self.storeWorker.write(session:session) {
+                    _ = try await self.storeWorker.write(
+                        session:session,store:store,principal:principal
+                    ) {
                         try store.addMessage(role:"assistant",content:answer.reply,drafts:answer.tasks)
                     }
                     databaseOperation = false
@@ -3651,7 +5073,9 @@ private actor StoreWorker {
                     if userMessageStored {
                         let text = error is CancellationError ? "Запрос отменён. Сообщение сохранено; новых черновиков не добавлено." : error.localizedDescription
                         do {
-                            _ = try await self.storeWorker.writeEvenIfCancelled(session:session) {
+                            _ = try await self.storeWorker.writeEvenIfCancelled(
+                                session:session,store:store,principal:principal
+                            ) {
                                 try store.addMessage(role:"notice",content:text)
                             }
                         } catch {
@@ -3714,6 +5138,10 @@ private actor StoreWorker {
     }
 
     private func beginRecoverySelection(kind:AppRecoveryKind) -> Bool {
+        if let reason = authorizationReason(for:.manageWorkspaceData) {
+            alert = AppAlert(message:reason)
+            return false
+        }
         if let blocker = recoveryBlockerMessage(for:kind) {
             alert = AppAlert(message:blocker)
             return false
@@ -3897,6 +5325,7 @@ private actor StoreWorker {
         generation?.cancel()
         cancelMaterialResolutions()
         cancelPendingPlanningMutations()
+        cancelPendingDiscussionMutations()
         isReloading = false
         return (request,session)
     }
@@ -3907,6 +5336,7 @@ private actor StoreWorker {
         let state = beginDataReplacement(kind:.sqliteRestore)
         let client = recoveryClient,sourceClient = recoverySourceClient
         let worker = storeWorker,loader = snapshotLoader
+        let authorizationSelections = authorizationSelections
         let target = storeURL, emergencyDirectory = recoveryBackupDirectory, day = selectedDay
         Task { [weak self] in
             guard let self else { return }
@@ -3924,7 +5354,8 @@ private actor StoreWorker {
                 let loaded:StoreSnapshot?
                 if let currentStore {
                     let recovered = try await worker.recover(
-                        session:state.session,
+                        session:state.session,store:currentStore,
+                        authorizationSelections:authorizationSelections,
                         operation:{
                             _ = try sourceClient.verifySQLite(source)
                             return try client.restoreSQLite(currentStore,target,source,emergencyDirectory)
@@ -3942,6 +5373,10 @@ private actor StoreWorker {
                 }
                 guard self.recoveryRequest == state.request,self.storeSession == state.session else { return }
                 if let loaded {
+                    if let currentStore {
+                        self.authorizationDatabaseIdentifier = try? currentStore.databaseIdentifier()
+                        self.currentAuthorizationPrincipal = currentStore.authorizationPrincipal()
+                    }
                     self.startupError = nil
                     self.recoveryError = nil
                     self.apply(loaded,day:day,resetForm:true)
@@ -3970,6 +5405,7 @@ private actor StoreWorker {
     private func applyJSONImport(_ data:Data,store:PlannerStore,preview:AppRecoveryPreview) {
         let state = beginDataReplacement(kind:.jsonImport)
         let client = recoveryClient, worker = storeWorker, loader = snapshotLoader
+        let authorizationSelections = authorizationSelections
         let emergencyDirectory = recoveryBackupDirectory, day = selectedDay
         Task { [weak self] in
             guard let self else { return }
@@ -3983,13 +5419,16 @@ private actor StoreWorker {
             await worker.beginSession(state.session)
             do {
                 let recovered = try await worker.recover(
-                    session:state.session,
+                    session:state.session,store:store,
+                    authorizationSelections:authorizationSelections,
                     operation:{ try client.replaceJSON(store,data,emergencyDirectory) },
                     snapshot:{ try loader(store,day) }
                 )
                 guard self.recoveryRequest == state.request,self.storeSession == state.session,self.store === store else { return }
                 self.startupError = nil
                 self.recoveryError = nil
+                self.authorizationDatabaseIdentifier = recovered.databaseIdentifier
+                self.currentAuthorizationPrincipal = recovered.authorizationPrincipal
                 self.apply(recovered.snapshot,day:day,resetForm:true)
                 var warnings = recovered.value.warnings
                 if recovered.value.omittedMaterialLinks > 0,
@@ -4216,6 +5655,9 @@ private actor StoreWorker {
                 "Планировщик может открыть из Finder только архив проекта с расширением .andreyproject."
             )
         }
+        if !pendingExternalProjectArchiveURLs.isEmpty,showOnboarding {
+            showOnboarding = false
+        }
         scheduleExternalProjectArchiveDrain()
     }
 
@@ -4266,6 +5708,7 @@ private actor StoreWorker {
         projectArchiveRequest += 1
         let request = projectArchiveRequest,fileClient = projectArchiveFileClient
         projectArchiveReport = nil
+        resetProjectArchiveTeamImportState()
         projectArchiveActivity = .inspecting
         pendingFileOperations += 1
         Task { [weak self] in
@@ -4291,6 +5734,7 @@ private actor StoreWorker {
                 self.projectArchiveImportName = self.defaultImportedProjectName(
                     inspected.manifest.record.project.input.name
                 )
+                self.configureProjectArchiveTeamImport(for:inspected.manifest)
                 self.projectArchivePreview = AppProjectArchivePreview(
                     sourceURL:url,manifest:inspected.manifest
                 )
@@ -4314,7 +5758,54 @@ private actor StoreWorker {
         projectArchivePreview = nil
         projectArchiveImportName = ""
         pendingProjectArchiveManifest = nil
+        resetProjectArchiveTeamImportState()
         if let sourceURL { finishExternalProjectArchive(sourceURL) }
+    }
+
+    var projectArchiveTeamWorkspaces:[TeamWorkspace] {
+        teamDirectory.workspaces.filter { !$0.metadata.isArchived }.sorted {
+            if $0.name != $1.name {
+                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
+            return $0.id < $1.id
+        }
+    }
+
+    var projectArchiveTeamDestinationMembers:[TeamMember] {
+        guard let workspaceID = projectArchiveTeamWorkspaceID else { return [] }
+        return teamDirectory.members.filter {
+            $0.workspaceID == workspaceID && $0.isActive
+        }.sorted {
+            if $0.displayName != $1.displayName {
+                return $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+            }
+            return $0.id < $1.id
+        }
+    }
+
+    func selectProjectArchiveTeamWorkspace(_ workspaceID:TeamEntityID) {
+        guard projectArchiveTeamWorkspaces.contains(where:{ $0.id == workspaceID }),
+              projectArchiveTeamWorkspaceID != workspaceID else { return }
+        projectArchiveTeamWorkspaceID = workspaceID
+        resetProjectArchiveMemberChoicesToCreateNew()
+    }
+
+    func projectArchiveTeamMemberChoice(for ref:Int) -> AppProjectArchiveTeamMemberChoice {
+        projectArchiveTeamMemberChoices[ref] ?? .createNew
+    }
+
+    func setProjectArchiveTeamMemberChoice(
+        _ choice:AppProjectArchiveTeamMemberChoice,for ref:Int
+    ) {
+        guard projectArchivePreview?.teamMembers.contains(where:{ $0.ref == ref }) == true else { return }
+        if case .existing(let memberID) = choice {
+            guard projectArchiveTeamDestinationMembers.contains(where:{ $0.id == memberID }) else { return }
+            for (otherRef,otherChoice) in projectArchiveTeamMemberChoices
+                where otherRef != ref && otherChoice == .existing(memberID) {
+                projectArchiveTeamMemberChoices[otherRef] = .createNew
+            }
+        }
+        projectArchiveTeamMemberChoices[ref] = choice
     }
 
     func confirmProjectArchiveImport() {
@@ -4330,14 +5821,23 @@ private actor StoreWorker {
             alert = AppAlert(message:"Укажи название нового проекта.")
             return
         }
+        let teamResolution:PortableProjectTeamImportResolution?
+        do {
+            teamResolution = try projectArchiveTeamImportResolution(for:expectedManifest)
+        } catch {
+            alert = AppAlert(message:error.localizedDescription)
+            return
+        }
 
         projectArchiveRequest += 1
         let request = projectArchiveRequest,session = storeSession,day = selectedDay
+        let principal = currentAuthorizationPrincipal
         let sourceURL = preview.sourceURL
         let fileClient = projectArchiveFileClient,materialClient = materialFileClient
         let worker = storeWorker,loader = snapshotLoader,managedRoot = importedProjectMaterialsDirectory
         projectArchivePreview = nil
         pendingProjectArchiveManifest = nil
+        resetProjectArchiveTeamImportState()
         projectArchiveActivity = .importing
         pendingFileOperations += 1
         Task { [weak self] in
@@ -4362,10 +5862,12 @@ private actor StoreWorker {
                 guard candidate.manifest == expectedManifest else {
                     throw PlannerError.invalid("Архив изменился после предварительной проверки. Выбери его заново.")
                 }
-                let imported = try await worker.write(session:session) {
+                let imported = try await worker.write(
+                    session:session,store:store,principal:principal
+                ) {
                     try store.importPortableProject(
                         candidate.manifest.record,materialInputs:candidate.materialInputs,
-                        proposedName:requestedName
+                        proposedName:requestedName,teamResolution:teamResolution
                     )
                 }
                 databaseCommitted = true
@@ -4408,7 +5910,79 @@ private actor StoreWorker {
     func dismissProjectArchiveReport() {
         projectArchiveReport = nil
         projectArchiveImportName = ""
+        resetProjectArchiveTeamImportState()
         finishExternalProjectArchive()
+    }
+
+    private func configureProjectArchiveTeamImport(for manifest:PortableProjectArchiveManifest) {
+        guard manifest.record.team?.members.isEmpty == false else {
+            resetProjectArchiveTeamImportState()
+            return
+        }
+        let workspaces = projectArchiveTeamWorkspaces
+        if let sourceWorkspaceID = manifest.record.team?.source_workspace_id,
+           workspaces.contains(where:{ $0.id == sourceWorkspaceID }) {
+            projectArchiveTeamWorkspaceID = sourceWorkspaceID
+        } else {
+            projectArchiveTeamWorkspaceID = workspaces.first?.id
+        }
+        projectArchiveTeamMemberChoices = Dictionary(uniqueKeysWithValues:
+            (manifest.record.team?.members ?? []).map {
+                ($0.ref,AppProjectArchiveTeamMemberChoice.createNew)
+            }
+        )
+    }
+
+    private func resetProjectArchiveMemberChoicesToCreateNew() {
+        projectArchiveTeamMemberChoices = Dictionary(uniqueKeysWithValues:
+            (projectArchivePreview?.teamMembers ?? []).map {
+                ($0.ref,AppProjectArchiveTeamMemberChoice.createNew)
+            }
+        )
+    }
+
+    private func resetProjectArchiveTeamImportState() {
+        projectArchiveTeamWorkspaceID = nil
+        projectArchiveTeamMemberChoices = [:]
+    }
+
+    private func projectArchiveTeamImportResolution(
+        for manifest:PortableProjectArchiveManifest
+    ) throws -> PortableProjectTeamImportResolution? {
+        guard let team = manifest.record.team,!team.members.isEmpty else { return nil }
+        guard let workspaceID = projectArchiveTeamWorkspaceID,
+              projectArchiveTeamWorkspaces.contains(where:{ $0.id == workspaceID }) else {
+            throw PlannerError.invalid("Выбери рабочее пространство для команды проекта.")
+        }
+        let expectedRefs = Set(team.members.map(\.ref))
+        guard Set(projectArchiveTeamMemberChoices.keys) == expectedRefs else {
+            throw PlannerError.invalid("Выбери способ импорта для каждого участника команды.")
+        }
+        let availableMembers = Dictionary(uniqueKeysWithValues:
+            projectArchiveTeamDestinationMembers.map { ($0.id,$0) }
+        )
+        var selectedExistingIDs:Set<TeamEntityID> = []
+        let choices = try Dictionary(uniqueKeysWithValues:team.members.map { member in
+            guard let choice = projectArchiveTeamMemberChoices[member.ref] else {
+                throw PlannerError.invalid("Выбери способ импорта для каждого участника команды.")
+            }
+            let portableChoice:PortableProjectTeamMemberImportChoice
+            switch choice {
+            case .createNew:
+                portableChoice = .createNew
+            case .existing(let memberID):
+                guard availableMembers[memberID] != nil,selectedExistingIDs.insert(memberID).inserted else {
+                    throw PlannerError.invalid(
+                        "Каждого участника из архива нужно сопоставить с отдельным активным участником."
+                    )
+                }
+                portableChoice = .existing(memberID)
+            }
+            return (member.ref,portableChoice)
+        })
+        return PortableProjectTeamImportResolution(
+            destination_workspace_id:workspaceID,member_choices:choices
+        )
     }
 
     func revealImportedProjectMaterials() {
@@ -4464,7 +6038,7 @@ private actor StoreWorker {
     func exportData() {
         guard store != nil else { return }
         let panel = NSSavePanel(); panel.title = "Экспорт данных"
-        panel.nameFieldStringValue = "andrey-planner-\(PlannerClock.day())-\(Int(Date().timeIntervalSince1970)).json"
+        panel.nameFieldStringValue = "planner-\(PlannerClock.day())-\(Int(Date().timeIntervalSince1970)).json"
         panel.allowedContentTypes = [.json]; panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url, let store else { return }
         let session = storeSession

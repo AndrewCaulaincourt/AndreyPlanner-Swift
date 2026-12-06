@@ -11,7 +11,7 @@ import PlannerCore
         VStack(alignment:.leading,spacing:0) {
             PlannerPageHeader(
                 kicker:"Подумаем вместе",
-                title:"Личный помощник",
+                title:"Рабочий помощник",
                 subtitle:"От мыслей — к понятным шагам."
             ) {
                 Label("Qwen3 · 4B",systemImage:"sparkles").plannerFont(size:11,weight:.medium).foregroundStyle(.purple)
@@ -60,8 +60,8 @@ import PlannerCore
         }.plannerPageLayout(layout)
     }
     @ViewBuilder private var starters:some View {
-        starter("Задачи по MindFlow",text:"Предложи две задачи для проверки звука в MindFlow. Есть 60 минут: по 30 минут на каждую. Без выдуманных сроков.")
-        starter("Подготовиться к занятиям",text:"Помоги сформулировать одну задачу по подготовке к занятиям. У меня есть 40 минут. Не задавай срок, если я его не указал.")
+        starter("Подготовить релиз",text:"Предложи две задачи для подготовки релиза. Есть 60 минут: по 30 минут на каждую. Без выдуманных сроков.")
+        starter("Разобрать новую задачу",text:"Помоги сформулировать одну проверяемую задачу. У меня есть 40 минут. Не задавай срок, если я его не указал.")
     }
     private func starter(_ title:String,text:String) -> some View {
         Button(title) { model.composer = text }.buttonStyle(.bordered)
@@ -76,7 +76,7 @@ import PlannerCore
                     .accessibilityHint("Введи запрос. Команда плюс Return отправляет сообщение")
                     .overlay(alignment:.topLeading) {
                         if model.composer.isEmpty {
-                            Text("Например: есть два часа. Нужно подготовиться к занятиям и проверить звук в MindFlow.")
+                            Text("Например: есть два часа. Нужно подготовить релиз и проверить критичный сценарий.")
                                 .plannerFont(size:13).foregroundStyle(.tertiary).padding(.top,layout.scaled(1)).padding(.leading,layout.scaled(5)).allowsHitTesting(false)
                                 .accessibilityHidden(true)
                         }

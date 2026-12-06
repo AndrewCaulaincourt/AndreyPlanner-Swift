@@ -39,6 +39,96 @@ final class PortableProjectArchiveTests: XCTestCase {
         )
     }
 
+    private func teamRecord() -> PortableProjectRecord {
+        let stamp = "2026-09-19T10:00:00Z"
+        let workspaceID = TeamEntityID(
+            rawValue: UUID(uuidString: "10000000-0000-0000-0000-000000000001")!
+        )
+        let firstID = TeamEntityID(
+            rawValue: UUID(uuidString: "20000000-0000-0000-0000-000000000001")!
+        )
+        let secondID = TeamEntityID(
+            rawValue: UUID(uuidString: "20000000-0000-0000-0000-000000000002")!
+        )
+        let thirdID = TeamEntityID(
+            rawValue: UUID(uuidString: "20000000-0000-0000-0000-000000000003")!
+        )
+        return PortableProjectRecord(
+            project: PortableProject(
+                input: ProjectInput(name: "Платформа"),
+                created_at: stamp, updated_at: stamp
+            ),
+            stages: [
+                PortableProjectStage(
+                    ref: 1, input: ProjectStageInput(name: "Разработка"), position: 0,
+                    created_at: stamp, updated_at: stamp
+                )
+            ],
+            tasks: [
+                PortableProjectTask(
+                    ref: 1,
+                    input: TaskInput(title: "Собрать API", project: "Платформа"),
+                    status: .todo, created_at: stamp, updated_at: stamp
+                )
+            ],
+            notes: [
+                PortableProjectNote(
+                    ref: 1,
+                    input: ProjectNoteInput(
+                        title: "Синхронизация", body: "Обсудить контракт", kind: .meeting
+                    ),
+                    position: 0, created_at: stamp, updated_at: stamp
+                )
+            ],
+            team: PortableProjectTeam(
+                source_workspace_id: workspaceID,
+                members: [
+                    PortableProjectTeamMember(
+                        ref: 1, source_member_id: firstID, display_name: "Алексей Смирнов",
+                        accent: .blue, source_role: .owner
+                    ),
+                    PortableProjectTeamMember(
+                        ref: 2, source_member_id: secondID, display_name: "Алексей Смирнов",
+                        accent: .purple, source_role: .manager
+                    ),
+                    PortableProjectTeamMember(
+                        ref: 3, source_member_id: thirdID, display_name: "Мария Иванова",
+                        accent: .green, source_role: .viewer
+                    )
+                ],
+                assignments: [
+                    PortableProjectTeamAssignment(
+                        target_kind: .project, member_ref: 1, responsibility: .projectOwner
+                    ),
+                    PortableProjectTeamAssignment(
+                        target_kind: .stage, target_ref: 1,
+                        member_ref: 2, responsibility: .stageOwner
+                    ),
+                    PortableProjectTeamAssignment(
+                        target_kind: .task, target_ref: 1,
+                        member_ref: 1, responsibility: .primaryAssignee
+                    ),
+                    PortableProjectTeamAssignment(
+                        target_kind: .task, target_ref: 1,
+                        member_ref: 2, responsibility: .collaborator
+                    ),
+                    PortableProjectTeamAssignment(
+                        target_kind: .task, target_ref: 1,
+                        member_ref: 3, responsibility: .watcher
+                    ),
+                    PortableProjectTeamAssignment(
+                        target_kind: .note, target_ref: 1,
+                        member_ref: 2, responsibility: .noteOwner
+                    ),
+                    PortableProjectTeamAssignment(
+                        target_kind: .note, target_ref: 1,
+                        member_ref: 3, responsibility: .meetingParticipant
+                    )
+                ]
+            )
+        )
+    }
+
     func testPortableProjectRecordUsesLocalReferencesAndOmitsPrivateMaterialData() throws {
         let created = try store.createProject(
             input: ProjectInput(
@@ -143,9 +233,290 @@ final class PortableProjectArchiveTests: XCTestCase {
         badDigest.material_payloads[0].sha256 = String(repeating: "A", count: 64)
         XCTAssertThrowsError(try badDigest.validated())
 
+        var legacy = manifest
+        legacy.format_version = 1
+        legacy.record.team = nil
+        legacy.record.activity = nil
+        legacy.record.comments = nil
+        legacy.record.sprints = nil
+        legacy.record.sprint_assignments = nil
+        XCTAssertNoThrow(try legacy.validated())
+
         var future = manifest
-        future.format_version = 2
+        future.format_version = PortableProjectArchiveManifest.currentVersion + 1
         XCTAssertThrowsError(try future.validated())
+    }
+
+    func testPortableArchiveV2RoundTripCarriesSafeProjectTeamGraph() throws {
+        let record = teamRecord()
+        XCTAssertNoThrow(try record.validated())
+        XCTAssertEqual(record.team?.members[0].display_name, record.team?.members[1].display_name,
+                       "Display names may collide and are never member identity.")
+        XCTAssertNotEqual(record.team?.members[0].source_member_id,
+                          record.team?.members[1].source_member_id)
+
+        var manifest = PortableProjectArchiveManifest(
+            archive_id: UUID(uuidString: "00000000-0000-0000-0000-000000000002")!,
+            exported_at: "2026-09-19T10:00:00Z",
+            record: record, material_payloads: []
+        )
+        manifest.format_version = 2
+        manifest.record.activity = nil
+        manifest.record.comments = nil
+        manifest.record.sprints = nil
+        manifest.record.sprint_assignments = nil
+        XCTAssertEqual(manifest.format_version, 2)
+        XCTAssertNoThrow(try manifest.validated())
+
+        let data = try JSONEncoder().encode(manifest)
+        let decoded = try JSONDecoder().decode(PortableProjectArchiveManifest.self, from: data)
+        XCTAssertEqual(try decoded.validated(), manifest)
+
+        let json = String(decoding: data, as: UTF8.self)
+        XCTAssertTrue(json.contains("source_workspace_id"))
+        XCTAssertTrue(json.contains("source_member_id"))
+        for privateKey in ["email", "phone", "contact_note", "avatar_data", "job_title"] {
+            XCTAssertFalse(json.contains("\"\(privateKey)\""))
+        }
+    }
+
+    func testPortableArchiveV1StillDecodesWithoutTeamContext() throws {
+        let current = PortableProjectArchiveManifest(
+            archive_id: UUID(uuidString: "00000000-0000-0000-0000-000000000003")!,
+            exported_at: "2026-09-19T10:00:00Z",
+            record: simpleRecord(), material_payloads: []
+        )
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(current)) as? [String: Any]
+        )
+        object["format_version"] = 1
+        var recordObject = try XCTUnwrap(object["record"] as? [String: Any])
+        recordObject.removeValue(forKey: "team")
+        recordObject.removeValue(forKey: "activity")
+        recordObject.removeValue(forKey: "comments")
+        recordObject.removeValue(forKey: "sprints")
+        recordObject.removeValue(forKey: "sprint_assignments")
+        object["record"] = recordObject
+
+        let legacyData = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        let legacy = try JSONDecoder().decode(
+            PortableProjectArchiveManifest.self, from: legacyData
+        )
+        XCTAssertEqual(legacy.format_version, 1)
+        XCTAssertNil(legacy.record.team)
+        XCTAssertNoThrow(try legacy.validated())
+
+        var mislabeled = PortableProjectArchiveManifest(
+            exported_at: "2026-09-19T10:00:00Z",
+            record: teamRecord(), material_payloads: []
+        )
+        mislabeled.format_version = 1
+        XCTAssertThrowsError(try mislabeled.validated())
+    }
+
+    func testPortableTeamValidationRejectsInvalidIdentityAndResponsibilityGraph() throws {
+        var record = teamRecord()
+
+        let duplicateID = try XCTUnwrap(record.team?.members[0].source_member_id)
+        record.team?.members[1].source_member_id = duplicateID
+        XCTAssertThrowsError(try record.validated())
+
+        record = teamRecord()
+        record.team?.assignments.append(PortableProjectTeamAssignment(
+            target_kind: .task, target_ref: 999,
+            member_ref: 1, responsibility: .watcher
+        ))
+        XCTAssertThrowsError(try record.validated())
+
+        record = teamRecord()
+        record.team?.assignments.append(PortableProjectTeamAssignment(
+            target_kind: .task, target_ref: 1,
+            member_ref: 2, responsibility: .primaryAssignee
+        ))
+        XCTAssertThrowsError(try record.validated(),
+                             "A task may have only one accountable primary assignee.")
+
+        record = teamRecord()
+        record.team?.assignments.append(PortableProjectTeamAssignment(
+            target_kind: .task, target_ref: 1,
+            member_ref: 1, responsibility: .collaborator
+        ))
+        XCTAssertThrowsError(try record.validated(),
+                             "Primary assignee cannot also be a collaborator.")
+
+        record = teamRecord()
+        record.notes[0].input.kind = .general
+        XCTAssertThrowsError(try record.validated(),
+                             "Meeting participants require a meeting note target.")
+    }
+
+    func testStorePortableV2RoundTripUsesOnlyUUIDAndLocalRefsForTeam() throws {
+        let created = try store.createProject(
+            input: ProjectInput(name: "Командная платформа"),
+            initialStages: [ProjectStageInput(name: "Разработка")]
+        )
+        let projectID = created.project.id
+        let stageID = try XCTUnwrap(created.stages.first?.id)
+        let taskID = try store.addTask(TaskInput(
+            title: "Собрать API", project: created.project.name
+        ))
+        let note = try store.addProjectNote(
+            input: ProjectNoteInput(
+                title: "Синхронизация", body: "Обсудить контракт", kind: .meeting
+            ),
+            to: projectID
+        )
+        let workspaceID = try XCTUnwrap(store.teamDirectory().workspaces.first?.id)
+        let first = try store.createTeamMember(
+            workspaceID: workspaceID,
+            input: TeamMemberInput(
+                displayName: "Алексей Смирнов", jobTitle: "Lead",
+                email: "first@example.test", phone: "+7 000 000-00-01",
+                contactNote: "private-one", accent: .blue,
+                avatarData: Data([1, 2, 3])
+            )
+        )
+        let second = try store.createTeamMember(
+            workspaceID: workspaceID,
+            input: TeamMemberInput(
+                displayName: "Алексей Смирнов", jobTitle: "Backend",
+                email: "second@example.test", phone: "+7 000 000-00-02",
+                contactNote: "private-two", accent: .purple,
+                avatarData: Data([4, 5, 6])
+            )
+        )
+        let watcher = try store.createTeamMember(
+            workspaceID: workspaceID,
+            input: TeamMemberInput(displayName: "Мария Иванова", accent: .green)
+        )
+        let unassigned = try store.createTeamMember(
+            workspaceID: workspaceID,
+            input: TeamMemberInput(displayName: "Ольга Петрова", accent: .teal)
+        )
+        _ = try store.addProjectMember(projectID: projectID, memberID: first.id, role: .owner)
+        _ = try store.addProjectMember(projectID: projectID, memberID: second.id, role: .manager)
+        _ = try store.addProjectMember(projectID: projectID, memberID: watcher.id, role: .viewer)
+        _ = try store.addProjectMember(projectID: projectID, memberID: unassigned.id, role: .member)
+        _ = try store.setTeamAssignment(
+            projectID: projectID, targetKind: .stage, targetID: stageID,
+            responsibility: .stageOwner, memberID: first.id
+        )
+        _ = try store.setTeamAssignment(
+            projectID: projectID, targetKind: .stage, targetID: stageID,
+            responsibility: .stageOwner, memberID: second.id
+        )
+        _ = try store.setTaskTeamAssignment(
+            projectID: projectID, taskID: taskID,
+            assignment: TaskTeamAssignment(
+                primaryAssigneeID: first.id,
+                collaboratorIDs: [second.id], watcherIDs: [watcher.id]
+            )
+        )
+        _ = try store.setTeamAssignment(
+            projectID: projectID, targetKind: .note, targetID: note.id,
+            responsibility: .noteOwner, memberID: second.id
+        )
+        _ = try store.setTeamParticipants(
+            projectID: projectID, targetKind: .note, targetID: note.id,
+            responsibility: .meetingParticipant, memberIDs: [watcher.id]
+        )
+
+        let exported = try store.portableProjectExport(projectID: projectID)
+        let team = try XCTUnwrap(exported.record.team)
+        XCTAssertEqual(team.source_workspace_id, workspaceID)
+        XCTAssertEqual(team.members.map(\.display_name), [
+            "Алексей Смирнов", "Алексей Смирнов", "Ольга Петрова", "Мария Иванова"
+        ])
+        XCTAssertEqual(team.members.map(\.source_role), [.owner, .manager, .member, .viewer])
+        XCTAssertEqual(Set(team.members.compactMap(\.source_member_id)),
+                       Set([first.id, second.id, watcher.id, unassigned.id]))
+        XCTAssertEqual(team.assignments.count, 7)
+
+        let encoded = String(decoding: try JSONEncoder().encode(exported.record), as: UTF8.self)
+        for privateValue in [
+            "first@example.test", "second@example.test", "+7 000 000-00-01",
+            "+7 000 000-00-02", "private-one", "private-two", "AQID", "BAUG"
+        ] {
+            XCTAssertFalse(encoded.contains(privateValue))
+        }
+        let sourceDirectory = try store.teamDirectory()
+        for identifier in sourceDirectory.memberships.filter({ $0.projectID == projectID }).map(\.id) +
+            sourceDirectory.assignments.filter({ $0.projectID == projectID }).map(\.id) {
+            XCTAssertFalse(encoded.contains(identifier.storageValue),
+                           "Membership and assignment UUIDs are not portable identity.")
+        }
+
+        let duplicated = try store.duplicateProject(projectID: projectID)
+        XCTAssertEqual(Set(duplicated.team_member_ids_by_ref.values),
+                       Set([first.id, second.id, watcher.id, unassigned.id]),
+                       "Trusted local duplication reuses people by UUID, not name.")
+        let localDirectory = try store.teamDirectory()
+        XCTAssertEqual(
+            localDirectory.memberships.filter { $0.projectID == duplicated.planning.project.id }.count,
+            4
+        )
+        XCTAssertEqual(
+            localDirectory.assignments.filter { $0.projectID == duplicated.planning.project.id }.count,
+            7
+        )
+
+        let destination = try PlannerStore(
+            url: directory.appendingPathComponent("team-destination.sqlite3"),
+            backupBeforeNative: false
+        )
+        let destinationWorkspaceID = try XCTUnwrap(
+            destination.teamDirectory().workspaces.first?.id
+        )
+        let sameNameDifferentIdentity = try destination.createTeamMember(
+            workspaceID: destinationWorkspaceID,
+            input: TeamMemberInput(displayName: "Алексей Смирнов", accent: .orange)
+        )
+        XCTAssertThrowsError(try destination.importPortableProject(
+            exported.record, materialInputs: [:]
+        ))
+        XCTAssertTrue(try destination.projects().isEmpty,
+                      "A display-name collision must not become an implicit identity match.")
+
+        let choices = Dictionary(uniqueKeysWithValues: team.members.map {
+            ($0.ref, PortableProjectTeamMemberImportChoice.createNew)
+        })
+        let imported = try destination.importPortableProject(
+            exported.record, materialInputs: [:],
+            teamResolution: PortableProjectTeamImportResolution(
+                destination_workspace_id: destinationWorkspaceID,
+                member_choices: choices
+            )
+        )
+        XCTAssertEqual(imported.team_member_ids_by_ref.count, 4)
+        XCTAssertFalse(imported.team_member_ids_by_ref.values.contains(sameNameDifferentIdentity.id))
+        XCTAssertTrue(Set(imported.team_member_ids_by_ref.values).isDisjoint(
+            with: Set([first.id, second.id, watcher.id, unassigned.id])
+        ))
+
+        let importedDirectory = try destination.teamDirectory()
+        let importedMemberships = importedDirectory.memberships.filter {
+            $0.projectID == imported.planning.project.id && !$0.metadata.isArchived
+        }
+        XCTAssertEqual(Set(importedMemberships.map(\.role)), Set([
+            ProjectMembershipRole.owner, .manager, .member, .viewer
+        ]))
+        let importedAssignments = importedDirectory.assignments.filter {
+            $0.projectID == imported.planning.project.id && $0.isActive
+        }
+        XCTAssertEqual(importedAssignments.count, 7)
+        XCTAssertEqual(Set(importedAssignments.map(\.responsibility)), Set([
+            TeamResponsibilityKind.projectOwner, .stageOwner, .primaryAssignee,
+            .collaborator, .watcher, .noteOwner, .meetingParticipant
+        ]))
+
+        let reexported = try destination.portableProjectExport(
+            projectID: imported.planning.project.id
+        ).record
+        let reexportedTeam = try XCTUnwrap(reexported.team)
+        XCTAssertEqual(reexportedTeam.members.map(\.display_name), team.members.map(\.display_name))
+        XCTAssertEqual(reexportedTeam.members.map(\.accent), team.members.map(\.accent))
+        XCTAssertEqual(reexportedTeam.members.map(\.source_role), team.members.map(\.source_role))
+        XCTAssertEqual(reexportedTeam.assignments, team.assignments)
     }
 
     func testArchiveValidationRejectsInt64MaximumMaterialSizeWithoutOverflow() throws {
@@ -322,7 +693,37 @@ final class PortableProjectArchiveTests: XCTestCase {
         let roundTrip = try destination.portableProjectExport(
             projectID: imported.planning.project.id
         )
-        XCTAssertEqual(roundTrip.record, sourceExport.record)
+        var normalizedRoundTrip = roundTrip.record
+        normalizedRoundTrip.team?.source_workspace_id = sourceExport.record.team?.source_workspace_id
+        let roundTripActivity = normalizedRoundTrip.activity ?? []
+        let sourceActivity = sourceExport.record.activity ?? []
+        normalizedRoundTrip.activity = nil
+        var normalizedSource = sourceExport.record
+        normalizedSource.activity = nil
+        XCTAssertEqual(normalizedRoundTrip, normalizedSource)
+        XCTAssertEqual(
+            roundTripActivity.filter {
+                $0.action == .imported && $0.source == .importProcess
+            }.count,1
+        )
+        func activitySignatures(_ events:[PortableProjectActivityEvent]) throws -> [String] {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            return try events.map { event in
+                var normalized = event
+                normalized.ref = 0
+                normalized.correlation_ref = nil
+                return String(decoding:try encoder.encode(normalized),as:UTF8.self)
+            }.sorted()
+        }
+        XCTAssertEqual(
+            try activitySignatures(roundTripActivity.filter {
+                !($0.action == .imported && $0.source == .importProcess)
+            }),
+            try activitySignatures(sourceActivity)
+        )
+        XCTAssertEqual(roundTrip.record.team?.members, [])
+        XCTAssertEqual(roundTrip.record.team?.assignments, [])
         XCTAssertEqual(roundTrip.sourceMaterials.first?.last_known_path,
                        importedMaterial.last_known_path)
 
@@ -468,6 +869,37 @@ final class PortableProjectArchiveTests: XCTestCase {
                 byte_size: 4, position: 0, created_at: stamp, updated_at: stamp
             )
         ]
+        record.team = PortableProjectTeam(
+            source_workspace_id: TeamEntityID(
+                rawValue: UUID(uuidString: "30000000-0000-0000-0000-000000000001")!
+            ),
+            members: [
+                PortableProjectTeamMember(
+                    ref: 1,
+                    source_member_id: TeamEntityID(
+                        rawValue: UUID(uuidString: "30000000-0000-0000-0000-000000000002")!
+                    ),
+                    display_name: "Новый участник", accent: .teal, source_role: .owner
+                )
+            ],
+            assignments: [
+                PortableProjectTeamAssignment(
+                    target_kind: .project, member_ref: 1, responsibility: .projectOwner
+                ),
+                PortableProjectTeamAssignment(
+                    target_kind: .stage, target_ref: 1,
+                    member_ref: 1, responsibility: .stageOwner
+                ),
+                PortableProjectTeamAssignment(
+                    target_kind: .task, target_ref: 1,
+                    member_ref: 1, responsibility: .primaryAssignee
+                ),
+                PortableProjectTeamAssignment(
+                    target_kind: .note, target_ref: 1,
+                    member_ref: 1, responsibility: .noteOwner
+                )
+            ]
+        )
         let material = try ProjectMaterialInput(
             display_name: "risk.txt", content_type: "public.text", byte_size: 4,
             bookmark_data: Data("bookmark".utf8), last_known_path: "/tmp/risk.txt",
@@ -475,13 +907,19 @@ final class PortableProjectArchiveTests: XCTestCase {
         ).validated()
         let beforeProjects = try store.projects()
         let beforeTasks = try store.tasks(includeArchived: true)
+        let beforeTeamDirectory = try store.teamDirectory()
+        let workspaceID = try XCTUnwrap(beforeTeamDirectory.workspaces.first?.id)
         store.recoveryCheckpointForTesting = { checkpoint in
             if checkpoint == "portableImport.beforeCommit" {
                 throw PlannerError.storage("Принудительная ошибка импорта.")
             }
         }
         XCTAssertThrowsError(try store.importPortableProject(
-            record, materialInputs: [1: material], proposedName: "Атомарный"
+            record, materialInputs: [1: material], proposedName: "Атомарный",
+            teamResolution: PortableProjectTeamImportResolution(
+                destination_workspace_id: workspaceID,
+                member_choices: [1: .createNew]
+            )
         ))
         store.recoveryCheckpointForTesting = nil
 
@@ -489,6 +927,7 @@ final class PortableProjectArchiveTests: XCTestCase {
         XCTAssertEqual(try store.tasks(includeArchived: true), beforeTasks)
         XCTAssertNil(try store.project(named: "Атомарный"))
         XCTAssertEqual(try store.allProjectMaterials(), [])
+        XCTAssertEqual(try store.teamDirectory(), beforeTeamDirectory)
     }
 
     func testPortableImportRejectsMissingOrMismatchedMaterialBeforeMutation() throws {

@@ -20,29 +20,50 @@ final class VisualRegressionTests: XCTestCase {
     private let updateEnvironmentKey = "UPDATE_VISUAL_SNAPSHOTS"
 
     func testTaskListCompactLightSnapshot() throws {
-        try assertTaskListSnapshot(
+        try assertSnapshot(
             named: "task-list-compact-light",
             size: CGSize(width: 620, height: 520),
-            colorScheme: .light
+            colorScheme: .light,
+            render:renderTaskList
         )
     }
 
     func testTaskListWideDarkSnapshot() throws {
-        try assertTaskListSnapshot(
+        try assertSnapshot(
             named: "task-list-wide-dark",
             size: CGSize(width: 1180, height: 620),
-            colorScheme: .dark
+            colorScheme: .dark,
+            render:renderTaskList
         )
     }
 
-    private func assertTaskListSnapshot(
+    func testOnboardingLightSnapshot() throws {
+        try assertSnapshot(
+            named:"onboarding-light",
+            size:CGSize(width:760,height:650),
+            colorScheme:.light,
+            render:renderOnboarding
+        )
+    }
+
+    func testSettingsProfileLightSnapshot() throws {
+        try assertSnapshot(
+            named:"settings-profile-light",
+            size:CGSize(width:720,height:700),
+            colorScheme:.light,
+            render:renderSettingsProfile
+        )
+    }
+
+    private func assertSnapshot(
         named name: String,
         size: CGSize,
         colorScheme: ColorScheme,
+        render:(CGSize,ColorScheme) throws -> Data,
         file: StaticString = #filePath,
         line: UInt = #line
     ) throws {
-        let actual = try renderTaskList(size: size, colorScheme: colorScheme)
+        let actual = try render(size,colorScheme)
         let referenceURL = snapshotsDirectory.appendingPathComponent("\(name).png")
 
         if ProcessInfo.processInfo.environment[updateEnvironmentKey] == "1" {
@@ -120,6 +141,61 @@ final class VisualRegressionTests: XCTestCase {
         .environment(\.dynamicTypeSize, .medium)
         .environment(\.colorScheme, colorScheme)
         .frame(width: size.width, height: size.height)
+
+        return try renderView(root,size:size,colorScheme:colorScheme)
+    }
+
+    private func renderOnboarding(size:CGSize,colorScheme:ColorScheme) throws -> Data {
+        let model = AppModel(automaticallyOpen:false)
+        model.showOnboarding = true
+        let suiteName = "OnboardingVisualRegression-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName:suiteName) else {
+            throw SnapshotError.cannotCreatePreferences
+        }
+        defer { defaults.removePersistentDomain(forName:suiteName) }
+        let metrics = PlannerLayoutMetrics(viewport:size)
+        let root = PlannerOnboardingView()
+            .environmentObject(model)
+            .environment(\.plannerLayout,metrics)
+            .environment(\.locale,Locale(identifier:"ru_RU"))
+            .environment(\.dynamicTypeSize,.medium)
+            .environment(\.colorScheme,colorScheme)
+            .defaultAppStorage(defaults)
+            .frame(width:size.width,height:size.height)
+
+        return try renderView(root,size:size,colorScheme:colorScheme)
+    }
+
+    private func renderSettingsProfile(size:CGSize,colorScheme:ColorScheme) throws -> Data {
+        let model = AppModel(automaticallyOpen:false)
+        let suiteName = "SettingsProfileVisualRegression-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName:suiteName) else {
+            throw SnapshotError.cannotCreatePreferences
+        }
+        defer { defaults.removePersistentDomain(forName:suiteName) }
+        defaults.set("Мария Иванова",forKey:PlannerProfilePreferences.displayNameKey)
+        defaults.set("Руководитель проекта",forKey:PlannerProfilePreferences.roleKey)
+        defaults.set("Команда продукта",forKey:PlannerProfilePreferences.workspaceNameKey)
+        defaults.set(
+            PlannerProfilePreferences.currentOnboardingVersion,
+            forKey:PlannerProfilePreferences.onboardingVersionKey
+        )
+        let metrics = PlannerLayoutMetrics(viewport:size)
+        let root = SettingsView()
+            .environmentObject(model)
+            .environment(\.plannerLayout,metrics)
+            .environment(\.locale,Locale(identifier:"ru_RU"))
+            .environment(\.dynamicTypeSize,.medium)
+            .environment(\.colorScheme,colorScheme)
+            .defaultAppStorage(defaults)
+            .frame(width:size.width,height:size.height)
+
+        return try renderView(root,size:size,colorScheme:colorScheme)
+    }
+
+    private func renderView<Content:View>(
+        _ root:Content,size:CGSize,colorScheme:ColorScheme
+    ) throws -> Data {
 
         let hostingView = NSHostingView(rootView: root)
         hostingView.frame = NSRect(origin: .zero, size: size)
@@ -245,6 +321,7 @@ private struct PixelDifference {
 }
 
 private enum SnapshotError: LocalizedError {
+    case cannotCreatePreferences
     case cannotCreateBitmap
     case cannotEncodePNG
     case cannotDecodePNG
@@ -253,6 +330,7 @@ private enum SnapshotError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .cannotCreatePreferences:return "Не удалось создать изолированные настройки для визуального теста."
         case .cannotCreateBitmap: return "Не удалось создать bitmap для визуального теста."
         case .cannotEncodePNG: return "Не удалось закодировать визуальный снимок в PNG."
         case .cannotDecodePNG: return "Не удалось прочитать PNG визуального снимка."

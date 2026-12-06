@@ -151,7 +151,10 @@ private final class RecoveryInvocationRecorder:@unchecked Sendable {
         XCTAssertNotNil(model.automaticBackupStatus.lastSuccess)
 
         model.applicationDidBecomeActive()
-        let retriedOnActivation = await waitUntil { recorder.automaticBackupCalls >= 2 }
+        let retriedOnActivation = await waitUntil {
+            recorder.automaticBackupCalls >= 2 && !model.automaticBackupStatus.isRunning &&
+                model.recoveryActivity == .idle && model.pendingFileOperations == 0
+        }
         XCTAssertTrue(retriedOnActivation)
 
         model.inspectJSONImport(at:jsonURL)

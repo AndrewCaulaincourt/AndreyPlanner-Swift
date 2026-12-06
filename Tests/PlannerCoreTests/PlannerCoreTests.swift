@@ -79,6 +79,120 @@ final class ValidationTests:XCTestCase {
         XCTAssertNotNil(PlannerClock.timestampDate("2026-09-12T10:30:00+00:00"))
         XCTAssertNotNil(PlannerClock.timestampDate("2026-09-12T10:30:00.123456+00:00"))
     }
+    func testTeamEntityIDIsStableCanonicalAndCodable() throws {
+        let uuid = try XCTUnwrap(UUID(uuidString:"1A3D7EB4-06E0-4DA3-B0A7-778E7062C88E"))
+        let identifier = TeamEntityID(rawValue:uuid)
+        XCTAssertEqual(identifier.storageValue,"1a3d7eb4-06e0-4da3-b0a7-778e7062c88e")
+        XCTAssertEqual(
+            String(decoding:try JSONEncoder().encode(identifier),as:UTF8.self),
+            #""1a3d7eb4-06e0-4da3-b0a7-778e7062c88e""#
+        )
+        XCTAssertEqual(
+            try JSONDecoder().decode(TeamEntityID.self,from:Data(#""1A3D7EB4-06E0-4DA3-B0A7-778E7062C88E""#.utf8)),
+            identifier
+        )
+        XCTAssertNil(TeamEntityID(storageValue:"not-a-uuid"))
+    }
+    func testVersionedMetadataTouchesArchivesAndRestoresMonotonically() throws {
+        let original = VersionedRecordMetadata(
+            createdAt:"2026-09-27T08:00:00Z",updatedAt:"2026-09-27T08:00:00Z"
+        )
+        XCTAssertEqual(try original.validated().version,1)
+        let archived = try original.archived(at:"2026-09-27T09:00:00Z")
+        XCTAssertEqual(archived.version,2)
+        XCTAssertEqual(archived.archivedAt,"2026-09-27T09:00:00Z")
+        XCTAssertTrue(archived.isArchived)
+        let restored = try archived.restored(at:"2026-09-27T10:00:00Z")
+        XCTAssertEqual(restored.version,3)
+        XCTAssertNil(restored.archivedAt)
+        XCTAssertThrowsError(try VersionedRecordMetadata(
+            createdAt:"2026-09-27T08:00:00Z",updatedAt:"2026-09-27T07:59:59Z"
+        ).validated())
+        XCTAssertThrowsError(try VersionedRecordMetadata(
+            createdAt:"2026-09-27T08:00:00Z",version:0
+        ).validated())
+        XCTAssertThrowsError(try original.touched(at:"2026-09-27T07:00:00Z"))
+    }
+    func testTeamEntitiesRolesAndResponsibilitiesAreExplicit() throws {
+        let workspaceID = TeamEntityID(
+            rawValue:try XCTUnwrap(UUID(uuidString:"251ED139-0906-43CE-AB47-D26CBB5BFC16"))
+        )
+        let memberID = TeamEntityID(
+            rawValue:try XCTUnwrap(UUID(uuidString:"1757B354-4EF6-44BD-9CB6-90E4613FF764"))
+        )
+        let workspace = try TeamWorkspace(id:workspaceID,name:"  Команда продукта  ").validated()
+        let member = try TeamMember(
+            id:memberID,workspaceID:workspaceID,displayName:"  Мария  "
+        ).validated()
+        XCTAssertEqual(workspace.name,"Команда продукта")
+        XCTAssertEqual(member.displayName,"Мария")
+        XCTAssertEqual(ProjectMembershipRole.allCases.map(\.rawValue),
+                       ["owner","manager","member","viewer"])
+        XCTAssertEqual(TeamResponsibilityKind.allCases.map(\.rawValue),[
+            "projectOwner","stageOwner","primaryAssignee","collaborator","watcher",
+            "noteOwner","meetingParticipant"
+        ])
+        XCTAssertTrue(TeamResponsibilityKind.primaryAssignee.isAccountable)
+        XCTAssertFalse(TeamResponsibilityKind.watcher.isAccountable)
+        let membership = try ProjectMembership(
+            workspaceID:workspaceID,projectID:42,memberID:memberID,role:.manager
+        ).validated()
+        XCTAssertEqual(membership.memberID,memberID)
+        XCTAssertEqual(membership.role,.manager)
+        XCTAssertThrowsError(try ProjectMembership(
+            workspaceID:workspaceID,projectID:0,memberID:memberID,role:.member
+        ).validated())
+    }
+    func testTaskTeamAssignmentHasOnePrimaryAndCanonicalParticipants() throws {
+        let primary = TeamEntityID(rawValue:UUID())
+        let collaborator = TeamEntityID(rawValue:UUID())
+        let watcher = TeamEntityID(rawValue:UUID())
+        let checked = try TaskTeamAssignment(
+            primaryAssigneeID:primary,collaboratorIDs:[collaborator],
+            watcherIDs:[watcher,primary]
+        ).validated()
+        XCTAssertEqual(checked.primaryAssigneeID,primary)
+        XCTAssertEqual(Set(checked.watcherIDs),Set([watcher,primary]))
+        XCTAssertThrowsError(try TaskTeamAssignment(
+            primaryAssigneeID:primary,collaboratorIDs:[primary]
+        ).validated())
+        XCTAssertThrowsError(try TaskTeamAssignment(
+            collaboratorIDs:[collaborator,collaborator]
+        ).validated())
+    }
+    func testTeamLifecycleAndLocalFirstScopeAreExplicit() {
+        XCTAssertEqual(
+            TeamRecordLifecyclePolicy.removalDecision(hasPersistedReferences:false),.hardDelete
+        )
+        XCTAssertEqual(
+            TeamRecordLifecyclePolicy.removalDecision(hasPersistedReferences:true),.archive
+        )
+        XCTAssertTrue(TeamRecordLifecyclePolicy.restorePreservesIdentity)
+        XCTAssertTrue(TeamCollaborationScope.isLocalFirst)
+        XCTAssertTrue(TeamCollaborationScope.supportsOfflineWrites)
+        XCTAssertFalse(TeamCollaborationScope.supportsSimultaneousRemoteEditing)
+        XCTAssertTrue(TeamCollaborationScope.requiresStableIdentifiersForNewEntities)
+    }
+    func testFiveExecutionStatusesAndPlanningAxesRemainIndependent() {
+        XCTAssertEqual(TaskExecutionStatus.allCases.map(\.rawValue),[
+            "inProgress","testing","blocked","completed","archived"
+        ])
+        let sprintID = TeamEntityID(rawValue:UUID())
+        let dimensions = TaskPlanningDimensions(
+            executionStatus:.blocked,workflowState:.review,sprintID:sprintID
+        )
+        XCTAssertEqual(dimensions.executionStatus,.blocked)
+        XCTAssertEqual(dimensions.workflowState,.review)
+        XCTAssertEqual(dimensions.sprintID,sprintID)
+        let moved = TaskPlanningDimensions(
+            executionStatus:dimensions.executionStatus,
+            workflowState:dimensions.workflowState,
+            sprintID:TeamEntityID(rawValue:UUID())
+        )
+        XCTAssertEqual(moved.executionStatus,dimensions.executionStatus)
+        XCTAssertEqual(moved.workflowState,dimensions.workflowState)
+        XCTAssertNotEqual(moved.sprintID,dimensions.sprintID)
+    }
     func testPlannerTaskDecodesLegacyJSONWithoutHierarchyMetadata() throws {
         let legacy = #"{"id":1,"title":"Шаг","project":"MindFlow","result":"","minutes":30,"priority":2,"due_date":"","status":"todo","created_at":"now","updated_at":"now","completed_at":null}"#
         let decoded = try JSONDecoder().decode(PlannerTask.self,from:Data(legacy.utf8))
@@ -404,6 +518,830 @@ final class StoreTests:XCTestCase {
         try second.setStatus(id:id,status:"done"); XCTAssertNotNil(try store.tasks().first?.completed_at)
         try second.setStatus(id:id,status:"todo"); XCTAssertNil(try store.tasks().first?.completed_at)
     }
+    func testTeamDirectoryAllowsDuplicateNamesAndPreservesStableIdentity() throws {
+        let first = try store.createTeamMember(input:TeamMemberInput(
+            displayName:"Мария Иванова",jobTitle:"Backend"
+        ))
+        let second = try store.createTeamMember(input:TeamMemberInput(
+            displayName:"Мария Иванова",jobTitle:"QA"
+        ))
+        XCTAssertNotEqual(first.id,second.id)
+        XCTAssertEqual(try store.teamDirectory().members.count,2)
+
+        let updated = try store.updateTeamMember(
+            id:first.id,input:TeamMemberInput(displayName:"Мария Петрова",jobTitle:"Backend")
+        )
+        XCTAssertEqual(updated.id,first.id)
+        XCTAssertEqual(updated.metadata.version,first.metadata.version+1)
+        XCTAssertEqual(try store.teamDirectory().members.map(\.id).sorted(),[first.id,second.id].sorted())
+
+        let disposable = try store.createTeamMember(input:TeamMemberInput(displayName:"Временный"))
+        XCTAssertEqual(try store.removeTeamMember(id:disposable.id),.hardDelete)
+        XCTAssertNil(try store.teamDirectory().members.first { $0.id == disposable.id })
+    }
+    func testRemovingMemberWithPersistedHistoryArchivesIdentityAndLinks() throws {
+        let project = try store.createProject(input:ProjectInput(name:"Историческая команда")).project
+        let owner = try store.createTeamMember(input:TeamMemberInput(displayName:"Руководитель"))
+        let former = try store.createTeamMember(input:TeamMemberInput(displayName:"Бывший исполнитель"))
+        _ = try store.addProjectMember(projectID:project.id,memberID:owner.id,role:.owner)
+        _ = try store.addProjectMember(projectID:project.id,memberID:former.id,role:.member)
+        let taskID = try store.addTask(TaskInput(
+            title:"Историческая задача",project:project.name,result:"Связь сохранена"
+        ))
+        _ = try store.setTeamAssignment(
+            projectID:project.id,targetKind:.task,targetID:taskID,
+            responsibility:.primaryAssignee,memberID:former.id
+        )
+        _ = try store.setTeamAssignment(
+            projectID:project.id,targetKind:.task,targetID:taskID,
+            responsibility:.primaryAssignee,memberID:nil
+        )
+
+        XCTAssertEqual(try store.removeTeamMember(id:former.id),.archive)
+        let snapshot = try store.teamDirectory()
+        XCTAssertEqual(snapshot.members.first { $0.id == former.id }?.isActive,false)
+        XCTAssertEqual(
+            snapshot.memberships.first { $0.memberID == former.id }?.metadata.isArchived,true
+        )
+        XCTAssertTrue(snapshot.assignments.contains {
+            $0.memberID == former.id && $0.targetKind == .task && $0.targetID == taskID &&
+                $0.responsibility == .primaryAssignee && !$0.isActive
+        })
+    }
+    func testCreateProjectMemberRollsBackDirectoryCardWhenMembershipInsertFails() throws {
+        let project = try store.createProject(input:ProjectInput(name:"Атомарная команда")).project
+        try executeSQLiteSQL(at:url,sql:"""
+        CREATE TRIGGER reject_test_project_membership
+        BEFORE INSERT ON project_memberships
+        BEGIN
+          SELECT RAISE(ABORT,'forced membership failure');
+        END;
+        """)
+
+        XCTAssertThrowsError(try store.createProjectMember(
+            projectID:project.id,
+            input:TeamMemberInput(displayName:"Не должен остаться")
+        ))
+
+        let directory = try store.teamDirectory()
+        XCTAssertFalse(directory.members.contains { $0.displayName == "Не должен остаться" })
+        XCTAssertTrue(directory.memberships.filter { $0.projectID == project.id }.isEmpty)
+        XCTAssertTrue(directory.assignments.filter { $0.projectID == project.id }.isEmpty)
+    }
+    func testTransferExecutingAssignmentPromotesActiveViewerAtomically() throws {
+        let project = try store.createProject(input:ProjectInput(name:"Передача наблюдателю")).project
+        let owner = try store.createTeamMember(input:TeamMemberInput(displayName:"Руководитель"))
+        let source = try store.createTeamMember(input:TeamMemberInput(displayName:"Исполнитель"))
+        let viewer = try store.createTeamMember(input:TeamMemberInput(displayName:"Наблюдатель"))
+        _ = try store.addProjectMember(projectID:project.id,memberID:owner.id,role:.owner)
+        _ = try store.addProjectMember(projectID:project.id,memberID:source.id,role:.member)
+        _ = try store.addProjectMember(projectID:project.id,memberID:viewer.id,role:.viewer)
+        let taskID = try store.addTask(TaskInput(
+            title:"Передать реализацию",project:project.name,result:"Готово"
+        ))
+        _ = try store.setTeamAssignment(
+            projectID:project.id,targetKind:.task,targetID:taskID,
+            responsibility:.primaryAssignee,memberID:source.id
+        )
+
+        let directory = try store.transferTeamMemberAssignments(from:source.id,to:viewer.id)
+
+        XCTAssertEqual(directory.memberships.first {
+            $0.projectID == project.id && $0.memberID == viewer.id && !$0.metadata.isArchived
+        }?.role,.member)
+        XCTAssertTrue(directory.assignments.contains {
+            $0.projectID == project.id && $0.targetKind == .task && $0.targetID == taskID &&
+                $0.memberID == viewer.id && $0.responsibility == .primaryAssignee && $0.isActive
+        })
+        XCTAssertFalse(directory.assignments.contains {
+            $0.memberID == source.id && $0.responsibility == .primaryAssignee && $0.isActive
+        })
+    }
+    func testMergeTeamMembersConsolidatesGraphAndArchivesDuplicateIdentity() throws {
+        let first = try store.createProject(input:ProjectInput(name:"Merge A")).project
+        let second = try store.createProject(input:ProjectInput(name:"Merge B")).project
+        let archived = try store.createProject(input:ProjectInput(name:"Merge Archive")).project
+        let source = try store.createTeamMember(input:TeamMemberInput(
+            displayName:"Мария Иванова",email:"old@example.test"
+        ))
+        let survivor = try store.createTeamMember(input:TeamMemberInput(
+            displayName:"Мария И.",email:"current@example.test"
+        ))
+        let secondOwner = try store.createTeamMember(input:TeamMemberInput(displayName:"Владелец B"))
+
+        _ = try store.addProjectMember(projectID:first.id,memberID:source.id,role:.owner)
+        _ = try store.addProjectMember(projectID:first.id,memberID:survivor.id,role:.member)
+        _ = try store.addProjectMember(projectID:second.id,memberID:secondOwner.id,role:.owner)
+        _ = try store.addProjectMember(projectID:second.id,memberID:source.id,role:.manager)
+        _ = try store.addProjectMember(projectID:archived.id,memberID:source.id,role:.owner)
+
+        let taskID = try store.addTask(TaskInput(
+            title:"Устранить дубль",project:first.name,result:"Одна карточка"
+        ))
+        _ = try store.setTaskTeamAssignment(
+            projectID:first.id,taskID:taskID,
+            assignment:TaskTeamAssignment(
+                primaryAssigneeID:source.id,collaboratorIDs:[survivor.id]
+            )
+        )
+        let meeting = try store.addProjectNote(
+            input:ProjectNoteInput(title:"Синк",body:"Решение",kind:.meeting),to:first.id
+        )
+        _ = try store.setTeamParticipants(
+            projectID:first.id,targetKind:.note,targetID:meeting.id,
+            responsibility:.meetingParticipant,memberIDs:[source.id,survivor.id]
+        )
+        _ = try store.setProjectArchived(id:archived.id,isArchived:true)
+
+        let beforeMerge = try store.teamDirectory()
+        let sourceMembershipsBefore = beforeMerge.memberships.filter { $0.memberID == source.id }
+        let sourceAssignmentsBefore = beforeMerge.assignments.filter { $0.memberID == source.id }
+        let survivorBefore = try XCTUnwrap(beforeMerge.members.first { $0.id == survivor.id })
+        let survivorParticipantID = try XCTUnwrap(beforeMerge.assignments.first {
+            $0.memberID == survivor.id && $0.targetKind == .note &&
+                $0.targetID == meeting.id && $0.responsibility == .meetingParticipant
+        }?.id)
+        let survivorCollaboratorID = try XCTUnwrap(beforeMerge.assignments.first {
+            $0.memberID == survivor.id && $0.targetKind == .task &&
+                $0.targetID == taskID && $0.responsibility == .collaborator
+        }?.id)
+
+        let preview = try store.teamMemberMergePreview(from:source.id,into:survivor.id)
+        XCTAssertEqual(preview.activeProjectCount,2)
+        XCTAssertEqual(preview.activeMembershipCount,2)
+        XCTAssertEqual(preview.activeAssignmentCount,3)
+        XCTAssertEqual(preview.ownerTransferCount,1)
+
+        let result = try store.mergeTeamMembers(from:source.id,into:survivor.id)
+        let graph = result.directory
+        XCTAssertEqual(result.preview,preview)
+        XCTAssertFalse(try XCTUnwrap(graph.members.first { $0.id == source.id }).isActive)
+        XCTAssertEqual(try XCTUnwrap(graph.members.first { $0.id == survivor.id }),survivorBefore,
+                       "Карточка survivor и её UUID не должны перезаписываться.")
+        XCTAssertFalse(graph.memberships.contains { $0.memberID == source.id && !$0.metadata.isArchived })
+        for membership in sourceMembershipsBefore {
+            let historical = try XCTUnwrap(graph.memberships.first { $0.id == membership.id })
+            XCTAssertTrue(historical.metadata.isArchived)
+            XCTAssertEqual(historical.role,membership.role,
+                           "Мягкое объединение должно сохранить исходную роль в истории membership.")
+        }
+        for assignment in sourceAssignmentsBefore {
+            let historical = try XCTUnwrap(graph.assignments.first { $0.id == assignment.id })
+            XCTAssertTrue(historical.metadata.isArchived)
+            XCTAssertEqual(historical.memberID,source.id)
+            XCTAssertEqual(historical.targetKind,assignment.targetKind)
+            XCTAssertEqual(historical.targetID,assignment.targetID)
+            XCTAssertEqual(historical.responsibility,assignment.responsibility)
+        }
+        XCTAssertEqual(graph.memberships.first {
+            $0.projectID == first.id && $0.memberID == survivor.id && !$0.metadata.isArchived
+        }?.role,.owner)
+        XCTAssertEqual(graph.memberships.first {
+            $0.projectID == second.id && $0.memberID == survivor.id && !$0.metadata.isArchived
+        }?.role,.manager)
+        XCTAssertFalse(graph.memberships.contains {
+            $0.projectID == archived.id && $0.memberID == survivor.id
+        },"Архивная команда остаётся историей исходного UUID.")
+        XCTAssertFalse(graph.assignments.contains { $0.memberID == source.id && $0.isActive })
+        XCTAssertEqual(graph.assignments.filter {
+            $0.targetKind == .task && $0.targetID == taskID && $0.isActive &&
+                $0.memberID == survivor.id && $0.responsibility == .primaryAssignee
+        }.count,1)
+        XCTAssertFalse(graph.assignments.contains {
+            $0.targetKind == .task && $0.targetID == taskID && $0.isActive &&
+                $0.memberID == survivor.id && $0.responsibility == .collaborator
+        })
+        XCTAssertEqual(graph.assignments.filter {
+            $0.targetKind == .note && $0.targetID == meeting.id && $0.isActive &&
+                $0.memberID == survivor.id && $0.responsibility == .meetingParticipant
+        }.count,1)
+        XCTAssertTrue(graph.assignments.contains {
+            $0.id == survivorParticipantID && $0.isActive
+        },"Совпадающая связь survivor должна сохранить свой UUID.")
+        XCTAssertTrue(graph.assignments.contains {
+            $0.id == survivorCollaboratorID && !$0.isActive
+        },"Конфликт collaborator/primary должен остаться в архивной истории.")
+
+        store = try PlannerStore(url:url,backupBeforeNative:false)
+        XCTAssertEqual(try store.teamDirectory(),graph)
+    }
+    func testMergeTeamMembersRollsBackEveryChangeWhenArchivalFails() throws {
+        let project = try store.createProject(input:ProjectInput(name:"Merge rollback")).project
+        let source = try store.createTeamMember(input:TeamMemberInput(displayName:"Дубликат"))
+        let survivor = try store.createTeamMember(input:TeamMemberInput(displayName:"Основная карточка"))
+        _ = try store.addProjectMember(projectID:project.id,memberID:source.id,role:.owner)
+        _ = try store.addProjectMember(projectID:project.id,memberID:survivor.id,role:.member)
+        let taskID = try store.addTask(TaskInput(
+            title:"Проверить rollback",project:project.name,result:"Граф прежний"
+        ))
+        _ = try store.setTeamAssignment(
+            projectID:project.id,targetKind:.task,targetID:taskID,
+            responsibility:.primaryAssignee,memberID:source.id
+        )
+        let before = try store.teamDirectory()
+        store.teamMergeCheckpointForTesting = { checkpoint in
+            if checkpoint == "teamMerge.beforeArchiveSource" {
+                throw PlannerError.model("forced merge rollback")
+            }
+        }
+        XCTAssertThrowsError(try store.mergeTeamMembers(from:source.id,into:survivor.id))
+        store.teamMergeCheckpointForTesting = nil
+        XCTAssertEqual(try store.teamDirectory(),before)
+        XCTAssertThrowsError(try store.mergeTeamMembers(from:source.id,into:source.id))
+    }
+    func testMergeTeamMembersRejectsInactiveAndCrossWorkspaceCardsWithoutMutation() throws {
+        let source = try store.createTeamMember(input:TeamMemberInput(displayName:"Источник"))
+        let inactive = try store.createTeamMember(input:TeamMemberInput(displayName:"Архивная карточка"))
+        _ = try store.setTeamMemberActive(id:inactive.id,isActive:false)
+        let beforeInactiveAttempt = try store.teamDirectory()
+
+        XCTAssertThrowsError(try store.teamMemberMergePreview(from:source.id,into:inactive.id))
+        XCTAssertThrowsError(try store.mergeTeamMembers(from:source.id,into:inactive.id))
+        XCTAssertEqual(try store.teamDirectory(),beforeInactiveAttempt)
+
+        let otherWorkspaceID = TeamEntityID(
+            rawValue:try XCTUnwrap(UUID(uuidString:"f3000000-0000-0000-0000-000000000002"))
+        )
+        let stamp = PlannerClock.now()
+        try executeSQL(at:url,sql:"""
+        INSERT INTO team_workspaces(id,name,created_at,updated_at,version,archived_at)
+        VALUES('\(otherWorkspaceID.storageValue)','Другое пространство','\(stamp)','\(stamp)',1,NULL)
+        """)
+        let other = try store.createTeamMember(
+            workspaceID:otherWorkspaceID,input:TeamMemberInput(displayName:"Другой workspace")
+        )
+        let beforeWorkspaceAttempt = try store.teamDirectory()
+
+        XCTAssertThrowsError(try store.teamMemberMergePreview(from:source.id,into:other.id))
+        XCTAssertThrowsError(try store.mergeTeamMembers(from:source.id,into:other.id))
+        XCTAssertEqual(try store.teamDirectory(),beforeWorkspaceAttempt)
+    }
+    func testArchivedProjectDuplicationRemapsTypedTargetsAndPreservesIdentityAndFallbacks() throws {
+        let created = try store.createProject(
+            input:ProjectInput(name:"Архивный источник",owner:"Legacy project owner"),
+            initialStages:[ProjectStageInput(name:"Разработка",owner:"Legacy stage owner")]
+        )
+        let projectID = created.project.id
+        let stageID = try XCTUnwrap(created.stages.first?.id)
+        let taskID = try store.addTask(TaskInput(
+            title:"Реализовать API",project:created.project.name,result:"Готовый endpoint"
+        ))
+        _ = try store.updateTaskPlanning(
+            taskID:taskID,stageID:stageID,startDate:"",dueDate:"",
+            manualBlockReason:"",predecessorIDs:[],
+            details:TaskPlanningDetailsInput(assignee:"Legacy task assignee")
+        )
+        let note = try store.addProjectNote(
+            input:ProjectNoteInput(
+                title:"Синк",body:"Решения",kind:.meeting,
+                owner:"Legacy note owner",participants:["Legacy participant","..."]
+            ),to:projectID
+        )
+        let lead = try store.createTeamMember(input:TeamMemberInput(displayName:"Алексей"))
+        let participant = try store.createTeamMember(input:TeamMemberInput(displayName:"Мария"))
+        _ = try store.addProjectMember(projectID:projectID,memberID:lead.id,role:.owner)
+        _ = try store.addProjectMember(projectID:projectID,memberID:participant.id,role:.member)
+        _ = try store.setTeamAssignment(
+            projectID:projectID,targetKind:.stage,targetID:stageID,
+            responsibility:.stageOwner,memberID:lead.id
+        )
+        _ = try store.setTaskTeamAssignment(
+            projectID:projectID,taskID:taskID,
+            assignment:TaskTeamAssignment(
+                primaryAssigneeID:lead.id,collaboratorIDs:[participant.id]
+            )
+        )
+        _ = try store.setTeamAssignment(
+            projectID:projectID,targetKind:.note,targetID:note.id,
+            responsibility:.noteOwner,memberID:lead.id
+        )
+        _ = try store.setTeamParticipants(
+            projectID:projectID,targetKind:.note,targetID:note.id,
+            responsibility:.meetingParticipant,memberIDs:[participant.id]
+        )
+        try executeSQLiteSQL(at:url,sql:"""
+        UPDATE project_details SET owner='Legacy project owner' WHERE project_id=\(projectID);
+        UPDATE project_stage_controls SET owner='Legacy stage owner' WHERE stage_id=\(stageID);
+        UPDATE task_planning_details SET assignee='Legacy task assignee' WHERE task_id=\(taskID);
+        UPDATE project_note_details
+        SET owner='Legacy note owner',participants_json='["Legacy participant","..."]'
+        WHERE note_id=\(note.id);
+        """)
+        _ = try store.setProjectArchived(id:projectID,isArchived:true)
+        let sourcePlanning = try store.projectPlanning(projectID:projectID)
+        let sourceDirectory = try store.teamDirectory()
+        let sourceMemberships = sourceDirectory.memberships.filter { $0.projectID == projectID }
+        let sourceAssignments = sourceDirectory.assignments.filter { $0.projectID == projectID }
+
+        let copied = try store.duplicateProject(projectID:projectID)
+        let copiedProjectID = copied.planning.project.id
+        let directory = try store.teamDirectory()
+
+        XCTAssertFalse(copied.planning.project.isArchived)
+        XCTAssertEqual(copied.planning.project.owner,"Legacy project owner")
+        XCTAssertEqual(copied.planning.stages.first?.owner,"Legacy stage owner")
+        XCTAssertEqual(copied.planning.task_planning.first?.assignee,"Legacy task assignee")
+        XCTAssertEqual(copied.planning.notes.first?.owner,"Legacy note owner")
+        XCTAssertEqual(copied.planning.notes.first?.participants,["Legacy participant","..."])
+        XCTAssertEqual(Set(copied.team_member_ids_by_ref.values),Set([lead.id,participant.id]))
+
+        let copiedMemberships = directory.memberships.filter {
+            $0.projectID == copiedProjectID && !$0.metadata.isArchived
+        }
+        XCTAssertEqual(Set(copiedMemberships.map(\.memberID)),Set([lead.id,participant.id]))
+        let copiedAssignments = directory.assignments.filter {
+            $0.projectID == copiedProjectID && $0.isActive
+        }
+        XCTAssertEqual(Set(copiedAssignments.map(\.memberID)),Set([lead.id,participant.id]))
+        let copiedStageIDs = Set(copied.planning.stages.map(\.id))
+        let copiedTaskIDs = Set(copied.planning.tasks.map(\.id))
+        let copiedNoteIDs = Set(copied.planning.notes.map(\.id))
+        for assignment in copiedAssignments {
+            switch assignment.targetKind {
+            case .project:XCTAssertEqual(assignment.targetID,copiedProjectID)
+            case .stage:XCTAssertTrue(copiedStageIDs.contains(assignment.targetID))
+            case .task:XCTAssertTrue(copiedTaskIDs.contains(assignment.targetID))
+            case .note:XCTAssertTrue(copiedNoteIDs.contains(assignment.targetID))
+            }
+        }
+        XCTAssertEqual(
+            directory.memberships.filter { $0.projectID == projectID },sourceMemberships,
+            "Дублирование не должно менять membership архивного источника."
+        )
+        XCTAssertEqual(
+            directory.assignments.filter { $0.projectID == projectID },sourceAssignments,
+            "Дублирование не должно менять назначения архивного источника."
+        )
+        XCTAssertEqual(try store.projectPlanning(projectID:projectID),sourcePlanning)
+    }
+    func testArchiveRestoreWithoutDeactivationLeavesTeamGraphByteForByteStable() throws {
+        let created = try store.createProject(
+            input:ProjectInput(name:"Команда без мутаций"),
+            initialStages:[ProjectStageInput(name:"Разработка")]
+        )
+        let stageID = try XCTUnwrap(created.stages.first?.id)
+        let taskID = try store.addTask(TaskInput(
+            title:"Задача",project:created.project.name,result:"Результат"
+        ))
+        let owner = try store.createTeamMember(input:TeamMemberInput(displayName:"Владелец"))
+        let contributor = try store.createTeamMember(input:TeamMemberInput(displayName:"Исполнитель"))
+        _ = try store.addProjectMember(projectID:created.project.id,memberID:owner.id,role:.owner)
+        _ = try store.addProjectMember(
+            projectID:created.project.id,memberID:contributor.id,role:.member
+        )
+        _ = try store.setTeamAssignment(
+            projectID:created.project.id,targetKind:.stage,targetID:stageID,
+            responsibility:.stageOwner,memberID:owner.id
+        )
+        _ = try store.setTaskTeamAssignment(
+            projectID:created.project.id,taskID:taskID,
+            assignment:TaskTeamAssignment(
+                primaryAssigneeID:contributor.id,watcherIDs:[owner.id]
+            )
+        )
+        let before = try store.teamDirectory()
+
+        _ = try store.setProjectArchived(id:created.project.id,isArchived:true)
+        XCTAssertEqual(try store.teamDirectory(),before)
+        _ = try store.setProjectArchived(id:created.project.id,isArchived:false)
+        XCTAssertEqual(try store.teamDirectory(),before)
+
+        store = try PlannerStore(url:url,backupBeforeNative:false)
+        XCTAssertEqual(try store.teamDirectory(),before)
+    }
+    func testArchivedProjectAssignmentsAreHistoricalDuringTransferAndDeactivation() throws {
+        let project = try store.createProject(input:ProjectInput(name:"Архивная команда")).project
+        let source = try store.createTeamMember(input:TeamMemberInput(displayName:"Прежний владелец"))
+        let destination = try store.createTeamMember(input:TeamMemberInput(displayName:"Новый владелец"))
+        _ = try store.addProjectMember(projectID:project.id,memberID:source.id,role:.owner)
+        let stage = try store.createProjectStage(
+            input:ProjectStageInput(name:"Исторический этап"),to:project.id
+        )
+        let taskID = try store.addTask(TaskInput(
+            title:"Историческая задача",project:project.name,result:"Контекст сохранён"
+        ))
+        _ = try store.setTeamAssignment(
+            projectID:project.id,targetKind:.stage,targetID:stage.id,
+            responsibility:.stageOwner,memberID:source.id
+        )
+        _ = try store.setTeamAssignment(
+            projectID:project.id,targetKind:.task,targetID:taskID,
+            responsibility:.primaryAssignee,memberID:source.id
+        )
+        _ = try store.setProjectArchived(id:project.id,isArchived:true)
+
+        let archivedSnapshot = try store.teamDirectory()
+        let sourceAssignments = archivedSnapshot.assignments.filter {
+            $0.projectID == project.id && $0.memberID == source.id && $0.isActive
+        }
+        XCTAssertEqual(sourceAssignments.count,3)
+        let impact = try store.teamMemberImpact(source.id)
+        XCTAssertEqual(impact.activeAssignmentCount,0)
+        XCTAssertTrue(impact.activeProjectIDs.isEmpty)
+
+        let afterTransfer = try store.transferTeamMemberAssignments(
+            from:source.id,to:destination.id
+        )
+        XCTAssertEqual(afterTransfer,archivedSnapshot,
+                       "Передача не должна переписывать связи архивного проекта.")
+
+        _ = try store.setTeamMemberActive(id:source.id,isActive:false)
+        let deactivated = try store.teamDirectory()
+        XCTAssertFalse(try XCTUnwrap(deactivated.members.first { $0.id == source.id }).isActive)
+        XCTAssertFalse(deactivated.assignments.contains {
+            $0.projectID == project.id && $0.memberID == source.id && $0.isActive
+        })
+        XCTAssertEqual(deactivated.assignments.filter {
+            $0.projectID == project.id && $0.memberID == source.id && !$0.isActive
+        }.count,sourceAssignments.count)
+        XCTAssertTrue(deactivated.memberships.contains {
+            $0.projectID == project.id && $0.memberID == source.id && $0.metadata.isArchived
+        })
+
+        store = try PlannerStore(url:url,backupBeforeNative:false)
+        _ = try store.setProjectArchived(id:project.id,isArchived:false)
+        let owner = try store.setProjectOwner(projectID:project.id,memberID:destination.id)
+        XCTAssertEqual(owner.role,.owner)
+        let restored = try store.teamDirectory()
+        XCTAssertTrue(restored.assignments.contains {
+            $0.projectID == project.id && $0.memberID == destination.id && $0.isActive &&
+                $0.targetKind == .project && $0.responsibility == .projectOwner
+        })
+        XCTAssertFalse(restored.assignments.contains {
+            $0.projectID == project.id && $0.memberID == source.id && $0.isActive
+        })
+        XCTAssertEqual(restored.assignments.filter {
+            $0.projectID == project.id && $0.memberID == source.id && !$0.isActive
+        }.count,sourceAssignments.count)
+    }
+    func testProjectTeamRolesAssignmentsTransferAndDeactivationAreConsistent() throws {
+        let project = try store.createProject(input:ProjectInput(name:"Командный проект")).project
+        let owner = try store.createTeamMember(input:TeamMemberInput(displayName:"Алексей",jobTitle:"Lead"))
+        let engineer = try store.createTeamMember(input:TeamMemberInput(displayName:"Ирина",jobTitle:"Engineer"))
+        let observer = try store.createTeamMember(input:TeamMemberInput(displayName:"Олег",jobTitle:"Stakeholder"))
+        XCTAssertEqual(try store.addProjectMember(projectID:project.id,memberID:owner.id).role,.owner)
+        XCTAssertEqual(try store.addProjectMember(
+            projectID:project.id,memberID:engineer.id,role:.manager
+        ).role,.manager)
+        XCTAssertEqual(try store.addProjectMember(
+            projectID:project.id,memberID:observer.id,role:.viewer
+        ).role,.viewer)
+
+        let stage = try store.createProjectStage(
+            input:ProjectStageInput(name:"Разработка"),to:project.id
+        )
+        let taskID = try store.addTask(TaskInput(title:"API",project:project.name,result:"Готово"))
+        _ = try store.setTeamAssignment(
+            projectID:project.id,targetKind:.stage,targetID:stage.id,
+            responsibility:.stageOwner,memberID:owner.id
+        )
+        XCTAssertThrowsError(try store.setTeamAssignment(
+            projectID:project.id,targetKind:.task,targetID:taskID,
+            responsibility:.primaryAssignee,memberID:observer.id
+        ))
+        let saved = try store.setTaskTeamAssignment(
+            projectID:project.id,taskID:taskID,
+            assignment:TaskTeamAssignment(
+                primaryAssigneeID:owner.id,collaboratorIDs:[engineer.id],watcherIDs:[observer.id]
+            )
+        )
+        XCTAssertEqual(saved.assignments.filter(\.isActive).count,5)
+        XCTAssertThrowsError(try store.updateProjectMembershipRole(
+            projectID:project.id,memberID:engineer.id,role:.viewer
+        ))
+        XCTAssertThrowsError(try store.setTeamMemberActive(id:owner.id,isActive:false))
+
+        let transferred = try store.transferTeamMemberAssignments(from:owner.id,to:engineer.id)
+        XCTAssertFalse(transferred.assignments.contains { $0.isActive && $0.memberID == owner.id })
+        XCTAssertEqual(
+            transferred.memberships.first {
+                $0.projectID == project.id && $0.memberID == engineer.id && !$0.metadata.isArchived
+            }?.role,.owner
+        )
+        XCTAssertNoThrow(try store.setTeamMemberActive(id:owner.id,isActive:false))
+        XCTAssertFalse(try XCTUnwrap(store.teamDirectory().members.first { $0.id == owner.id }).isActive)
+    }
+    func testNoteOwnersAndMeetingParticipantsKeepHistoryAcrossKindChange() throws {
+        let project = try store.createProject(input:ProjectInput(name:"Встречи")).project
+        let owner = try store.createTeamMember(input:TeamMemberInput(displayName:"Мария"))
+        let participant = try store.createTeamMember(input:TeamMemberInput(displayName:"Павел"))
+        _ = try store.addProjectMember(projectID:project.id,memberID:owner.id)
+        _ = try store.addProjectMember(projectID:project.id,memberID:participant.id)
+        let note = try store.addProjectNote(
+            input:ProjectNoteInput(title:"Синк",body:"Решения",kind:.meeting),to:project.id
+        )
+        _ = try store.setTeamAssignment(
+            projectID:project.id,targetKind:.note,targetID:note.id,
+            responsibility:.noteOwner,memberID:owner.id
+        )
+        _ = try store.setTeamParticipants(
+            projectID:project.id,targetKind:.note,targetID:note.id,
+            responsibility:.meetingParticipant,memberIDs:[owner.id,participant.id]
+        )
+        var changed = note.input
+        changed.kind = .decision
+        changed.decision_rationale = "Принято"
+        _ = try store.updateProjectNote(id:note.id,input:changed)
+        let assignments = try store.teamDirectory().assignments.filter { $0.targetID == note.id }
+        XCTAssertEqual(assignments.filter { $0.responsibility == .noteOwner && $0.isActive }.count,1)
+        XCTAssertEqual(assignments.filter { $0.responsibility == .meetingParticipant && $0.isActive }.count,0)
+        XCTAssertEqual(assignments.filter { $0.responsibility == .meetingParticipant }.count,2)
+    }
+    func testTeamDirectoryJSONRoundTripAndLegacyTextIsNotIdentity() throws {
+        let project = try store.createProject(input:ProjectInput(name:"Экспорт",owner:"Старое имя")).project
+        let member = try store.createTeamMember(input:TeamMemberInput(
+            displayName:"Старое имя",jobTitle:"Архитектор",email:"member@example.test"
+        ))
+        _ = try store.addProjectMember(projectID:project.id,memberID:member.id)
+        let data = try store.exportJSON()
+
+        let importedURL = directory.appendingPathComponent("imported.sqlite3")
+        let imported = try PlannerStore(url:importedURL,backupBeforeNative:false)
+        _ = try imported.replaceAllData(withJSON:data)
+        let directory = try imported.teamDirectory()
+        XCTAssertEqual(directory.members.map(\.id),[member.id])
+        XCTAssertEqual(directory.members.first?.email,"member@example.test")
+        XCTAssertEqual(directory.memberships.first?.memberID,member.id)
+        XCTAssertEqual(directory.assignments.first?.responsibility,.projectOwner)
+        XCTAssertEqual(try imported.project(named:project.name)?.owner,"")
+    }
+    func testCompoundStageEditorCommitsOwnerAndRollsBackGeneratedStageID() throws {
+        let project = try store.createProject(input:ProjectInput(name:"Атомарный этап")).project
+        let owner = try store.createTeamMember(input:TeamMemberInput(displayName:"Мария"))
+        _ = try store.addProjectMember(projectID:project.id,memberID:owner.id)
+
+        let saved = try store.saveProjectStageAndTeam(
+            projectID:project.id,stageID:nil,
+            input:ProjectStageInput(name:"Разработка",goal:"Рабочая версия"),
+            ownerID:owner.id
+        )
+        let stage = try XCTUnwrap(saved.planning.stages.first)
+        XCTAssertTrue(saved.teamDirectory.assignments.contains {
+            $0.isActive && $0.targetKind == .stage && $0.targetID == stage.id &&
+                $0.responsibility == .stageOwner && $0.memberID == owner.id
+        })
+
+        store.compoundEditorCheckpointForTesting = { checkpoint in
+            guard checkpoint == "stage.afterRecord" else { return }
+            throw PlannerError.storage("forced compound stage failure")
+        }
+        XCTAssertThrowsError(try store.saveProjectStageAndTeam(
+            projectID:project.id,stageID:nil,input:ProjectStageInput(name:"Не сохранять"),
+            ownerID:owner.id
+        ))
+        store.compoundEditorCheckpointForTesting = nil
+
+        XCTAssertEqual(try store.projectStages(projectID:project.id).map(\.name),["Разработка"])
+        XCTAssertEqual(
+            try store.teamDirectory().assignments.filter {
+                $0.isActive && $0.targetKind == .stage && $0.responsibility == .stageOwner
+            }.count,1
+        )
+    }
+    func testCompoundNoteEditorCommitsTypedLinksClearsMeetingAndRollsBackCreation() throws {
+        let project = try store.createProject(input:ProjectInput(name:"Атомарная заметка")).project
+        let owner = try store.createTeamMember(input:TeamMemberInput(displayName:"Мария"))
+        let participant = try store.createTeamMember(input:TeamMemberInput(displayName:"Павел"))
+        _ = try store.addProjectMember(projectID:project.id,memberID:owner.id)
+        _ = try store.addProjectMember(projectID:project.id,memberID:participant.id)
+
+        let saved = try store.saveProjectNoteAndTeam(
+            projectID:project.id,noteID:nil,
+            input:ProjectNoteInput(title:"Синк",body:"Решения",kind:.meeting),
+            ownerID:owner.id,meetingParticipantIDs:[owner.id,participant.id]
+        )
+        let note = try XCTUnwrap(saved.planning.notes.first)
+        XCTAssertEqual(saved.teamDirectory.assignments.filter {
+            $0.isActive && $0.targetKind == .note && $0.targetID == note.id &&
+                $0.responsibility == .meetingParticipant
+        }.count,2)
+        XCTAssertTrue(saved.teamDirectory.assignments.contains {
+            $0.isActive && $0.targetID == note.id && $0.responsibility == .noteOwner &&
+                $0.memberID == owner.id
+        })
+
+        var decision = note.input
+        decision.kind = .decision
+        decision.decision_rationale = "Зафиксировано"
+        let changed = try store.saveProjectNoteAndTeam(
+            projectID:project.id,noteID:note.id,input:decision,ownerID:owner.id,
+            meetingParticipantIDs:[participant.id]
+        )
+        XCTAssertFalse(changed.teamDirectory.assignments.contains {
+            $0.isActive && $0.targetID == note.id && $0.responsibility == .meetingParticipant
+        })
+        XCTAssertEqual(changed.teamDirectory.assignments.filter {
+            $0.targetID == note.id && $0.responsibility == .meetingParticipant
+        }.count,2,"Historical meeting links must be archived, not deleted.")
+
+        store.compoundEditorCheckpointForTesting = { checkpoint in
+            guard checkpoint == "note.afterRecord" else { return }
+            throw PlannerError.storage("forced compound note failure")
+        }
+        XCTAssertThrowsError(try store.saveProjectNoteAndTeam(
+            projectID:project.id,noteID:nil,
+            input:ProjectNoteInput(title:"Не сохранять",kind:.meeting),
+            ownerID:owner.id,meetingParticipantIDs:[participant.id]
+        ))
+        store.compoundEditorCheckpointForTesting = nil
+        XCTAssertEqual(try store.projectNotes(projectID:project.id).map(\.title),["Синк"])
+    }
+    func testCompoundTaskEditorCommitsAllAxesAndRollsBackPlanningBeforeTeamWrite() throws {
+        let project = try store.createProject(input:ProjectInput(name:"Атомарная задача")).project
+        let owner = try store.createTeamMember(input:TeamMemberInput(displayName:"Руководитель"))
+        let collaborator = try store.createTeamMember(input:TeamMemberInput(displayName:"Инженер"))
+        let viewer = try store.createTeamMember(input:TeamMemberInput(displayName:"Наблюдатель"))
+        _ = try store.addProjectMember(projectID:project.id,memberID:owner.id)
+        _ = try store.addProjectMember(projectID:project.id,memberID:collaborator.id,role:.member)
+        _ = try store.addProjectMember(projectID:project.id,memberID:viewer.id,role:.viewer)
+        let taskID = try store.addTask(TaskInput(
+            title:"API",project:project.name,result:"Готово",minutes:30
+        ))
+        let assignment = TaskTeamAssignment(
+            primaryAssigneeID:owner.id,collaboratorIDs:[collaborator.id],watcherIDs:[viewer.id]
+        )
+        let saved = try store.updateTaskPlanningAndTeam(
+            projectID:project.id,taskID:taskID,stageID:nil,startDate:"",dueDate:"",
+            manualBlockReason:"",predecessorIDs:[],details:TaskPlanningDetailsInput(),
+            remainingMinutes:45,priority:3,teamAssignment:assignment
+        )
+        XCTAssertEqual(saved.planning.tasks.first(where:{ $0.id == taskID })?.minutes,45)
+        XCTAssertEqual(saved.teamDirectory.assignments.filter {
+            $0.isActive && $0.targetKind == .task && $0.targetID == taskID
+        }.count,3)
+
+        store.compoundEditorCheckpointForTesting = { checkpoint in
+            guard checkpoint == "task.afterPlanning" else { return }
+            throw PlannerError.storage("forced compound task failure")
+        }
+        XCTAssertThrowsError(try store.updateTaskPlanningAndTeam(
+            projectID:project.id,taskID:taskID,stageID:nil,startDate:"",dueDate:"2026-10-01",
+            manualBlockReason:"Ждём API",predecessorIDs:[],
+            details:TaskPlanningDetailsInput(state:.review),remainingMinutes:95,priority:1,
+            teamAssignment:TaskTeamAssignment()
+        ))
+        store.compoundEditorCheckpointForTesting = nil
+
+        let task = try XCTUnwrap(store.task(id:taskID))
+        let planning = try store.taskPlanning(taskID:taskID)
+        XCTAssertEqual(task.minutes,45)
+        XCTAssertEqual(task.priority,3)
+        XCTAssertEqual(task.due_date,"")
+        XCTAssertEqual(planning.manual_block_reason,"")
+        XCTAssertEqual(planning.state,.automatic)
+        let active = try store.teamDirectory().assignments.filter {
+            $0.isActive && $0.targetKind == .task && $0.targetID == taskID
+        }
+        XCTAssertEqual(Set(active.map(\.memberID)),Set([owner.id,collaborator.id,viewer.id]))
+    }
+    func testCompoundEditorsPreserveLegacyFallbacksUntilExplicitTypedReplacement() throws {
+        let project = try store.createProject(input:ProjectInput(
+            name:"Legacy fallback",goal:"Исходная цель",owner:"Старый руководитель"
+        )).project
+        let legacy = try store.createTeamMember(input:TeamMemberInput(displayName:"Старый участник"))
+        let replacement = try store.createTeamMember(input:TeamMemberInput(displayName:"Новый участник"))
+        _ = try store.addProjectMember(projectID:project.id,memberID:legacy.id)
+        _ = try store.addProjectMember(projectID:project.id,memberID:replacement.id,role:.member)
+
+        let stage = try store.createProjectStage(
+            input:ProjectStageInput(name:"Разработка",owner:"Старый этап"),to:project.id
+        )
+        let unmappedStage = try store.createProjectStage(
+            input:ProjectStageInput(name:"Не сопоставлен",owner:"..."),to:project.id
+        )
+        _ = try store.setTeamAssignment(
+            projectID:project.id,targetKind:.stage,targetID:stage.id,
+            responsibility:.stageOwner,memberID:legacy.id
+        )
+        let taskID = try store.addTask(TaskInput(
+            title:"Реализация",project:project.name,result:"Готово",minutes:30
+        ))
+        _ = try store.updateTaskPlanning(
+            taskID:taskID,stageID:stage.id,startDate:"",dueDate:"",
+            manualBlockReason:"",predecessorIDs:[],
+            details:TaskPlanningDetailsInput(assignee:"Старый исполнитель")
+        )
+        _ = try store.setTaskTeamAssignment(
+            projectID:project.id,taskID:taskID,
+            assignment:TaskTeamAssignment(primaryAssigneeID:legacy.id)
+        )
+        let note = try store.addProjectNote(
+            input:ProjectNoteInput(
+                title:"Синк",body:"Исходный текст",kind:.meeting,
+                owner:"Старый автор",participants:["Старый участник","..."]
+            ),to:project.id
+        )
+        _ = try store.setTeamAssignment(
+            projectID:project.id,targetKind:.note,targetID:note.id,
+            responsibility:.noteOwner,memberID:legacy.id
+        )
+        _ = try store.setTeamParticipants(
+            projectID:project.id,targetKind:.note,targetID:note.id,
+            responsibility:.meetingParticipant,memberIDs:[legacy.id]
+        )
+
+        try executeSQL(at:url,sql:"""
+        UPDATE project_details SET owner='Старый руководитель' WHERE project_id=\(project.id);
+        UPDATE project_stage_controls SET owner='Старый этап' WHERE stage_id=\(stage.id);
+        UPDATE task_planning_details SET assignee='Старый исполнитель' WHERE task_id=\(taskID);
+        UPDATE project_note_details
+        SET owner='Старый автор',participants_json='["Старый участник","..."]'
+        WHERE note_id=\(note.id);
+        """)
+
+        var projectEdit = try XCTUnwrap(store.project(named:project.name)).input
+        projectEdit.goal = "Обновлённая цель"
+        XCTAssertEqual(try store.updateProject(id:project.id,input:projectEdit).project.owner,
+                       "Старый руководитель")
+        var conflictingProjectEdit = projectEdit
+        conflictingProjectEdit.owner = "Другое строковое имя"
+        XCTAssertThrowsError(try store.updateProject(id:project.id,input:conflictingProjectEdit))
+
+        var stageEdit = try XCTUnwrap(store.projectStages(projectID:project.id).first).input
+        stageEdit.goal = "Обновлённая цель этапа"
+        stageEdit.owner = "" // the typed editor does not expose the fallback field
+        let unchangedStage = try store.saveProjectStageAndTeam(
+            projectID:project.id,stageID:stage.id,input:stageEdit,ownerID:legacy.id
+        )
+        XCTAssertEqual(unchangedStage.planning.stages.first(where:{ $0.id == stage.id })?.owner,
+                       "Старый этап")
+        var unmappedStageEdit = unmappedStage.input
+        unmappedStageEdit.goal = "Обычное изменение"
+        unmappedStageEdit.owner = ""
+        let unchangedUnmappedStage = try store.saveProjectStageAndTeam(
+            projectID:project.id,stageID:unmappedStage.id,input:unmappedStageEdit,ownerID:nil
+        )
+        XCTAssertEqual(
+            unchangedUnmappedStage.planning.stages.first(where:{ $0.id == unmappedStage.id })?.owner,
+            "..."
+        )
+
+        var taskDetails = try store.taskPlanning(taskID:taskID).detailsInput
+        taskDetails.description = "Обновлённое описание"
+        taskDetails.assignee = "" // mirrors a structured editor payload
+        let unchangedTask = try store.updateTaskPlanningAndTeam(
+            projectID:project.id,taskID:taskID,stageID:stage.id,startDate:"",dueDate:"",
+            manualBlockReason:"",predecessorIDs:[],details:taskDetails,
+            remainingMinutes:30,priority:2,
+            teamAssignment:TaskTeamAssignment(primaryAssigneeID:legacy.id)
+        )
+        XCTAssertEqual(unchangedTask.planning.task_planning.first(where:{ $0.task_id == taskID })?.assignee,
+                       "Старый исполнитель")
+
+        var noteEdit = try XCTUnwrap(store.projectNotes(projectID:project.id).first).input
+        noteEdit.body = "Обновлённый текст"
+        noteEdit.owner = ""
+        noteEdit.participants = []
+        let unchangedNote = try store.saveProjectNoteAndTeam(
+            projectID:project.id,noteID:note.id,input:noteEdit,
+            ownerID:legacy.id,meetingParticipantIDs:[legacy.id]
+        )
+        let preservedNote = try XCTUnwrap(unchangedNote.planning.notes.first)
+        XCTAssertEqual(preservedNote.owner,"Старый автор")
+        XCTAssertEqual(preservedNote.participants,["Старый участник","..."])
+
+        _ = try store.setTeamAssignment(
+            projectID:project.id,targetKind:.project,targetID:project.id,
+            responsibility:.projectOwner,memberID:replacement.id
+        )
+        _ = try store.saveProjectStageAndTeam(
+            projectID:project.id,stageID:stage.id,input:stageEdit,ownerID:replacement.id
+        )
+        _ = try store.saveProjectStageAndTeam(
+            projectID:project.id,stageID:unmappedStage.id,input:unmappedStageEdit,
+            ownerID:replacement.id
+        )
+        _ = try store.updateTaskPlanningAndTeam(
+            projectID:project.id,taskID:taskID,stageID:stage.id,startDate:"",dueDate:"",
+            manualBlockReason:"",predecessorIDs:[],details:taskDetails,
+            remainingMinutes:30,priority:2,
+            teamAssignment:TaskTeamAssignment(primaryAssigneeID:replacement.id)
+        )
+        _ = try store.saveProjectNoteAndTeam(
+            projectID:project.id,noteID:note.id,input:noteEdit,
+            ownerID:replacement.id,meetingParticipantIDs:[replacement.id]
+        )
+
+        let replaced = try store.projectPlanning(projectID:project.id)
+        XCTAssertEqual(replaced.project.owner,"")
+        XCTAssertTrue(replaced.stages.allSatisfy { $0.owner.isEmpty })
+        XCTAssertEqual(replaced.task_planning.first(where:{ $0.task_id == taskID })?.assignee,"")
+        XCTAssertEqual(replaced.notes.first?.owner,"")
+        XCTAssertEqual(replaced.notes.first?.participants,[])
+        let activeAssignments = try store.teamDirectory().assignments.filter { $0.isActive }
+        XCTAssertTrue(activeAssignments.contains {
+            $0.targetID == stage.id && $0.responsibility == .stageOwner &&
+                $0.memberID == replacement.id
+        })
+        XCTAssertTrue(activeAssignments.contains {
+            $0.targetID == taskID && $0.responsibility == .primaryAssignee &&
+                $0.memberID == replacement.id
+        })
+        XCTAssertTrue(activeAssignments.contains {
+            $0.targetID == note.id && $0.responsibility == .noteOwner &&
+                $0.memberID == replacement.id
+        })
+    }
     func testUnifiedTaskStateTransitionsPersistAtomically() throws {
         let id = try store.addTask(input())
         _ = try store.updateTaskPlanning(
@@ -545,6 +1483,7 @@ final class StoreTests:XCTestCase {
     func testEditInvalidatesOnlyReferencedPlans() throws {
         let id = try store.addTask(input())
         try store.savePlan(settings())
+        _ = try store.createProject(input:ProjectInput(name:"Другое"))
         var other = settings(); other.day = "2026-09-13"; other.project = "Другое"
         try store.savePlan(other)
         try store.updateTask(id:id,input:input(45))
@@ -565,6 +1504,7 @@ final class StoreTests:XCTestCase {
     func testCorruptPlanCacheIsRemovedWhileTaskEditSucceedsAtomically() throws {
         let id = try store.addTask(input())
         try store.savePlan(settings())
+        _ = try store.createProject(input:ProjectInput(name:"Другое"))
         var corrupt = settings(); corrupt.day = "2026-09-13"; corrupt.project = "Другое"
         try store.savePlan(corrupt)
         var unaffected = settings(); unaffected.day = "2026-09-14"; unaffected.project = "Другое"
@@ -582,6 +1522,7 @@ final class StoreTests:XCTestCase {
     func testCorruptPlanCacheIsRemovedWhileArchiveSucceedsAtomically() throws {
         let id = try store.addTask(input())
         try store.savePlan(settings())
+        _ = try store.createProject(input:ProjectInput(name:"Другое"))
         var corrupt = settings(); corrupt.day = "2026-09-13"; corrupt.project = "Другое"
         try store.savePlan(corrupt)
         var unaffected = settings(); unaffected.day = "2026-09-14"; unaffected.project = "Другое"
@@ -774,11 +1715,11 @@ final class StoreTests:XCTestCase {
         XCTAssertNil(try store.plan(day:parentDay.day))
         XCTAssertNotNil(try store.plan(day:unrelatedDay.day),"An unrelated cached day must survive hierarchy changes.")
     }
-    func testExportFormatTenContainsStableHierarchyRows() throws {
+    func testExportFormatFourteenContainsStableHierarchyRows() throws {
         let parent = try store.addTask(input())
         let child = try store.addSubtask(input(),to:parent)
         let exported = try export()
-        XCTAssertEqual(exported["schema_version"] as? Int,10)
+        XCTAssertEqual(exported["schema_version"] as? Int,16)
         XCTAssertEqual(exported["format"] as? String,"andreyplanner.full-export")
         let hierarchy = try XCTUnwrap(exported["task_hierarchy"] as? [[String:Any]])
         XCTAssertEqual(hierarchy.count,1)
@@ -1161,7 +2102,7 @@ final class StoreTests:XCTestCase {
         XCTAssertFalse(text.contains("secret-bookmark-token"))
         XCTAssertFalse(text.contains(secretPath))
         let exported = try XCTUnwrap(JSONSerialization.jsonObject(with:data) as? [String:Any])
-        XCTAssertEqual(exported["schema_version"] as? Int,10)
+        XCTAssertEqual(exported["schema_version"] as? Int,16)
         XCTAssertEqual((exported["projects"] as? [[String:Any]])?.count,1)
         let materials = try XCTUnwrap(exported["project_materials"] as? [[String:Any]])
         XCTAssertEqual(materials.count,1)
@@ -1183,7 +2124,7 @@ final class StoreTests:XCTestCase {
         XCTAssertEqual(try backup.project(named:input.name)?.input,input)
 
         let exported = try export()
-        XCTAssertEqual(exported["schema_version"] as? Int,10)
+        XCTAssertEqual(exported["schema_version"] as? Int,16)
         let projects = try XCTUnwrap(exported["projects"] as? [[String:Any]])
         XCTAssertEqual(projects.count,1)
         XCTAssertEqual(projects[0]["id"] as? Int64,created.project.id)
@@ -1498,7 +2439,7 @@ final class StoreTests:XCTestCase {
         let backupURL = directory.appendingPathComponent("archive-backup.sqlite3")
         try store.backup(to:backupURL)
         let reopened = try PlannerStore(url:backupURL,backupBeforeNative:false)
-        XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),16)
         XCTAssertEqual(try reopened.setProjectNoteArchived(id:draft.id,isArchived:false).status,.draft)
         XCTAssertEqual(try reopened.projectNotes(projectID:projectID)
             .first(where:{ $0.id == draft.id })?.body,"")
@@ -1561,7 +2502,7 @@ final class StoreTests:XCTestCase {
         XCTAssertEqual(try backup.projectNotes(projectID:projectID).first,note)
 
         let exported = try export()
-        XCTAssertEqual(exported["schema_version"] as? Int,10)
+        XCTAssertEqual(exported["schema_version"] as? Int,16)
         let details = try XCTUnwrap(exported["project_stage_details"] as? [[String:Any]])
         let notes = try XCTUnwrap(exported["project_notes"] as? [[String:Any]])
         let noteDetails = try XCTUnwrap(exported["project_note_details"] as? [[String:Any]])
@@ -1855,7 +2796,7 @@ final class StoreTests:XCTestCase {
                        try store.projectPlanning(projectID:projectID))
 
         let exported = try export()
-        XCTAssertEqual(exported["schema_version"] as? Int,10)
+        XCTAssertEqual(exported["schema_version"] as? Int,16)
         XCTAssertEqual((exported["project_stages"] as? [[String:Any]])?.count,1)
         XCTAssertEqual((exported["project_stage_controls"] as? [[String:Any]])?.count,1)
         XCTAssertEqual((exported["task_planning"] as? [[String:Any]])?.count,1)
@@ -2356,8 +3297,8 @@ final class StoreTests:XCTestCase {
         try Data("Native 0.3 initialized. Backup, when required, completed before writes.\n".utf8).write(to:legacyMarker)
         let migrated = try PlannerStore(url:url)
         XCTAssertNotNil(migrated.initialBackupURL)
-        let marker = directory.appendingPathComponent(".native-v11-initialized")
-        XCTAssertTrue(String(decoding:try Data(contentsOf:marker),as:UTF8.self).hasPrefix("AndreyPlanner native marker v11\n"))
+        let marker = directory.appendingPathComponent(".native-v16-initialized")
+        XCTAssertTrue(String(decoding:try Data(contentsOf:marker),as:UTF8.self).hasPrefix("AndreyPlanner native marker v16\n"))
         XCTAssertNil(try PlannerStore(url:url).initialBackupURL)
     }
     func testReplacingDatabaseContentsOnSameInodeInvalidatesMarker() throws {
@@ -2417,7 +3358,7 @@ final class StoreTests:XCTestCase {
 
         let migrated = try PlannerStore(url:url,backupBeforeNative:false)
         let backupURL = try XCTUnwrap(migrated.initialBackupURL)
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),16)
         XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),1)
         XCTAssertEqual(try migrated.tasks().count,1)
         XCTAssertTrue(isHexDatabaseID(try XCTUnwrap(textScalar(at:url,sql:"SELECT value FROM app_metadata WHERE key='database_id'"))))
@@ -2433,7 +3374,7 @@ final class StoreTests:XCTestCase {
         let backupURL = try XCTUnwrap(migrated.initialBackupURL)
         XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),2)
         XCTAssertFalse(try tableNames(at:backupURL).contains("task_hierarchy"))
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),16)
         XCTAssertTrue(try tableNames(at:url).contains("task_hierarchy"))
         XCTAssertEqual(try migrated.rootTasks().map(\.id),[id])
         XCTAssertEqual(try textScalar(at:url,sql:"SELECT value FROM app_metadata WHERE key='database_id'"),databaseID)
@@ -2464,7 +3405,7 @@ final class StoreTests:XCTestCase {
         XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),3)
         XCTAssertFalse(try tableNames(at:backupURL).contains("projects"))
         XCTAssertFalse(try tableNames(at:backupURL).contains("project_materials"))
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),16)
         XCTAssertEqual(Set(try migrated.projects().map(\.name)),Set(["Сайт для йоги","MindFlow"]))
         XCTAssertTrue(try migrated.allProjectMaterials().isEmpty)
     }
@@ -2490,7 +3431,7 @@ final class StoreTests:XCTestCase {
         let backupURL = try XCTUnwrap(migrated.initialBackupURL)
         XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),4)
         XCTAssertFalse(try tableNames(at:backupURL).contains("project_stages"))
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),16)
         let projectID = try XCTUnwrap(migrated.project(named:"Существующий проект")?.id)
         let snapshot = try migrated.projectPlanning(projectID:projectID)
         XCTAssertTrue(snapshot.stages.isEmpty)
@@ -2520,7 +3461,7 @@ final class StoreTests:XCTestCase {
         XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),5)
         XCTAssertFalse(try tableNames(at:backupURL).contains("project_stage_details"))
         XCTAssertFalse(try tableNames(at:backupURL).contains("project_notes"))
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),16)
         XCTAssertTrue(try tableNames(at:url).contains("project_stage_details"))
         XCTAssertTrue(try tableNames(at:url).contains("project_notes"))
         let stage = try XCTUnwrap(migrated.projectStages(projectID:projectID).first)
@@ -2551,7 +3492,7 @@ final class StoreTests:XCTestCase {
         XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),6)
         XCTAssertFalse(try tableNames(at:backupURL).contains("project_stage_controls"))
         XCTAssertFalse(try tableNames(at:backupURL).contains("task_planning_details"))
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),16)
         XCTAssertTrue(try tableNames(at:url).contains("project_stage_controls"))
         XCTAssertTrue(try tableNames(at:url).contains("task_planning_details"))
 
@@ -2586,7 +3527,7 @@ final class StoreTests:XCTestCase {
         let backupURL = try XCTUnwrap(migrated.initialBackupURL)
         XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),7)
         XCTAssertFalse(try tableNames(at:backupURL).contains("project_note_details"))
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),16)
         XCTAssertTrue(try tableNames(at:url).contains("project_note_details"))
         let restored = try XCTUnwrap(migrated.projectNotes(projectID:projectID).first)
         XCTAssertEqual(restored.id,legacy.id)
@@ -2612,7 +3553,7 @@ final class StoreTests:XCTestCase {
         let backupURL = try XCTUnwrap(migrated.initialBackupURL)
         XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),8)
         XCTAssertFalse(try tableNames(at:backupURL).contains("project_note_archive_states"))
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),16)
         XCTAssertTrue(try tableNames(at:url).contains("project_note_archive_states"))
         XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_note_archive_states"),1)
         XCTAssertEqual(
@@ -2632,7 +3573,7 @@ final class StoreTests:XCTestCase {
         let backupURL = try XCTUnwrap(migrated.initialBackupURL)
         XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),9)
         XCTAssertFalse(try tableNames(at:backupURL).contains("project_details"))
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),16)
         XCTAssertTrue(try tableNames(at:url).contains("project_details"))
         XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM project_details"),0)
 
@@ -2645,7 +3586,122 @@ final class StoreTests:XCTestCase {
         XCTAssertEqual(planning.stages.map(\.name),["Существующий этап"])
         XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_check"),0)
     }
-    func testPythonV0SchemaMigratesToV11WithoutLosingData() throws {
+    func testV11MigrationCreatesTypedTeamGraphAndKeepsLegacyFallbacks() throws {
+        let first = try store.createProject(
+            input:ProjectInput(
+                name:"Платформа",goal:"Сохранить данные при миграции",owner:"Мария Иванова"
+            )
+        ).project
+        let stage = try store.createProjectStage(
+            input:ProjectStageInput(name:"Разработка",owner:"  мария   иванова  "),to:first.id
+        )
+        let firstTaskID = try store.addTask(input(project:first.name))
+        _ = try store.updateTaskPlanning(
+            taskID:firstTaskID,stageID:nil,startDate:"",dueDate:"",manualBlockReason:"",
+            predecessorIDs:[],details:TaskPlanningDetailsInput(assignee:"МАРИЯ ИВАНОВА")
+        )
+        let meeting = try store.addProjectNote(
+            input:ProjectNoteInput(
+                title:"Синхронизация",body:"Обсудили миграцию",kind:.meeting,
+                owner:"мария иванова",participants:["Ирина Петрова","..."]
+            ),to:first.id
+        )
+        let secondTaskID = try store.addTask(input(project:"Мобильное приложение"))
+        _ = try store.updateTaskPlanning(
+            taskID:secondTaskID,stageID:nil,startDate:"",dueDate:"",manualBlockReason:"",
+            predecessorIDs:[],details:TaskPlanningDetailsInput(assignee:"ИРИНА  ПЕТРОВА")
+        )
+        let expectedProjects = try store.projects()
+        store = nil
+        try executeSQL(at:url,sql:"""
+        DROP TABLE IF EXISTS project_team_assignments;
+        DROP TABLE IF EXISTS project_memberships;
+        DROP TABLE IF EXISTS project_team_scopes;
+        DROP TABLE IF EXISTS team_members;
+        DROP TABLE IF EXISTS team_workspaces;
+        PRAGMA user_version=11;
+        """)
+
+        let migrated = try PlannerStore(url:url,backupBeforeNative:false)
+        let backupURL = try XCTUnwrap(migrated.initialBackupURL)
+        XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),11)
+        for table in [
+            "team_workspaces","team_members","project_team_scopes",
+            "project_memberships","project_team_assignments"
+        ] {
+            XCTAssertFalse(try tableNames(at:backupURL).contains(table))
+            XCTAssertTrue(try tableNames(at:url).contains(table))
+        }
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),16)
+        XCTAssertEqual(try migrated.projects(),expectedProjects)
+        XCTAssertEqual(try migrated.task(id:secondTaskID)?.project,"Мобильное приложение")
+        XCTAssertEqual(
+            try migrated.projects().first(where:{ $0.id == first.id })?.goal,
+            "Сохранить данные при миграции"
+        )
+
+        let directory = try migrated.teamDirectory()
+        XCTAssertEqual(directory.workspaces.filter { !$0.metadata.isArchived }.count,1)
+        XCTAssertEqual(Set(directory.members.map(\.displayName)),["Мария Иванова","ИРИНА ПЕТРОВА"])
+        XCTAssertEqual(directory.members.count,2,"Варианты регистра, пробелов и разделителей должны объединяться.")
+        XCTAssertEqual(directory.memberships.count,3)
+        XCTAssertEqual(directory.assignments.count,6)
+        let maria = try XCTUnwrap(directory.members.first { $0.displayName == "Мария Иванова" })
+        let irina = try XCTUnwrap(directory.members.first { $0.displayName == "ИРИНА ПЕТРОВА" })
+        XCTAssertEqual(
+            directory.memberships.first { $0.projectID == first.id && $0.memberID == maria.id }?.role,
+            .owner
+        )
+        XCTAssertTrue(directory.assignments.contains {
+            $0.memberID == maria.id && $0.targetKind == .project && $0.targetID == first.id &&
+                $0.responsibility == .projectOwner
+        })
+        XCTAssertTrue(directory.assignments.contains {
+            $0.memberID == maria.id && $0.targetKind == .stage && $0.targetID == stage.id &&
+                $0.responsibility == .stageOwner
+        })
+        XCTAssertTrue(directory.assignments.contains {
+            $0.memberID == maria.id && $0.targetKind == .task && $0.targetID == firstTaskID &&
+                $0.responsibility == .primaryAssignee
+        })
+        XCTAssertTrue(directory.assignments.contains {
+            $0.memberID == maria.id && $0.targetKind == .note && $0.targetID == meeting.id &&
+                $0.responsibility == .noteOwner
+        })
+        XCTAssertTrue(directory.assignments.contains {
+            $0.memberID == irina.id && $0.targetKind == .note && $0.targetID == meeting.id &&
+                $0.responsibility == .meetingParticipant
+        })
+        let secondProject = try XCTUnwrap(migrated.project(named:"Мобильное приложение"))
+        XCTAssertEqual(
+            directory.memberships.first {
+                $0.projectID == secondProject.id && $0.memberID == irina.id
+            }?.role,.member,
+            "Исполнитель задачи не должен автоматически становиться владельцем проекта."
+        )
+        XCTAssertFalse(directory.assignments.contains {
+            $0.projectID == secondProject.id && $0.responsibility == .projectOwner
+        })
+
+        // Typed links are additive during migration. Original strings remain
+        // available to older exports and as a manual fallback until edited.
+        XCTAssertEqual(try migrated.project(named:first.name)?.owner,"Мария Иванова")
+        XCTAssertEqual(try migrated.projectStages(projectID:first.id).first?.owner,"мария   иванова")
+        XCTAssertEqual(try migrated.taskPlanning(taskID:firstTaskID).assignee,"МАРИЯ ИВАНОВА")
+        let restoredMeeting = try XCTUnwrap(
+            migrated.projectNotes(projectID:first.id).first { $0.id == meeting.id }
+        )
+        XCTAssertEqual(restoredMeeting.owner,"мария иванова")
+        XCTAssertEqual(restoredMeeting.participants,["Ирина Петрова","..."])
+        XCTAssertFalse(directory.members.contains { $0.displayName == "..." })
+        XCTAssertEqual(Set(directory.projectScopes.map(\.projectID)),Set(expectedProjects.map(\.id)))
+        XCTAssertEqual(Set(directory.projectScopes.map(\.workspaceID)),Set(directory.workspaces.map(\.id)))
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_check"),0)
+
+        let reopened = try PlannerStore(url:url,backupBeforeNative:false)
+        XCTAssertEqual(try reopened.teamDirectory(),directory,"Повторное открытие не должно повторять миграцию.")
+    }
+    func testPythonV0SchemaMigratesToV14WithoutLosingData() throws {
         _ = try store.addTask(input())
         try store.addMessage(role:"user",content:"Из Python")
         store = nil
@@ -2674,7 +3730,7 @@ final class StoreTests:XCTestCase {
         let backupURL = try XCTUnwrap(migrated.initialBackupURL)
         XCTAssertEqual(try migrated.tasks().count,1)
         XCTAssertEqual(try migrated.messages().first?.content,"Из Python")
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),16)
         XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA application_id"),0x41504C4E)
         XCTAssertTrue(isHexDatabaseID(try XCTUnwrap(textScalar(at:url,sql:"SELECT value FROM app_metadata WHERE key='database_id'"))))
         XCTAssertEqual(try intScalar(at:backupURL,sql:"PRAGMA user_version"),0)
@@ -2693,7 +3749,7 @@ final class StoreTests:XCTestCase {
     func testMarkerFailureRollsBackMigrationBeforeCommit() throws {
         store = nil
         try executeSQL(at:url,sql:"DROP TABLE project_archive_states; DROP TABLE project_details; DROP TABLE project_note_archive_states; DROP TABLE project_note_details; DROP TABLE task_planning_details; DROP TABLE project_stage_controls; DROP TABLE project_notes; DROP TABLE project_stage_details; DROP TABLE task_dependencies; DROP TABLE task_planning; DROP TABLE project_stages; DROP TABLE project_materials; DROP TABLE projects; DROP TABLE task_hierarchy; DROP TABLE app_metadata; PRAGMA application_id=0; PRAGMA user_version=1")
-        let marker = directory.appendingPathComponent(".native-v11-initialized",isDirectory:true)
+        let marker = directory.appendingPathComponent(".native-v16-initialized",isDirectory:true)
         try FileManager.default.createDirectory(at:marker,withIntermediateDirectories:false)
 
         XCTAssertThrowsError(try PlannerStore(url:url,backupBeforeNative:true))
@@ -2765,8 +3821,8 @@ final class StoreTests:XCTestCase {
         XCTAssertNotNil(repaired.initialBackupURL)
         let identifier = try XCTUnwrap(textScalar(at:url,sql:"SELECT value FROM app_metadata WHERE key='database_id'"))
         XCTAssertTrue(isHexDatabaseID(identifier))
-        let marker = directory.appendingPathComponent(".native-v11-initialized")
-        XCTAssertEqual(try Data(contentsOf:marker),Data("AndreyPlanner native marker v11\ndatabase_id=\(identifier)\n".utf8))
+        let marker = directory.appendingPathComponent(".native-v16-initialized")
+        XCTAssertEqual(try Data(contentsOf:marker),Data("AndreyPlanner native marker v16\ndatabase_id=\(identifier)\n".utf8))
         XCTAssertNil(try PlannerStore(url:url).initialBackupURL)
     }
     func testMalformedDraftIndexIsBackedUpThenRepaired() throws {
@@ -2836,7 +3892,7 @@ final class StoreTests:XCTestCase {
         let backup = try XCTUnwrap(migrated.initialBackupURL)
         XCTAssertEqual(try intScalar(at:backup,sql:"PRAGMA user_version"),1)
         XCTAssertEqual(try textScalar(at:backup,sql:"SELECT title FROM tasks LIMIT 1"),sentinel.title)
-            XCTAssertEqual(try intScalar(at:candidate,sql:"PRAGMA user_version"),11)
+            XCTAssertEqual(try intScalar(at:candidate,sql:"PRAGMA user_version"),16)
         XCTAssertEqual(try migrated.tasks().first?.title,sentinel.title)
     }
     func testDatabasePathReplacementBeforeSQLiteOpenIsRejectedWithoutWrites() throws {
@@ -2866,7 +3922,7 @@ final class StoreTests:XCTestCase {
         XCTAssertThrowsError(try PlannerStore(url:link,backupBeforeNative:false)) { error in
             XCTAssertTrue(error.localizedDescription.contains("обычный файл"))
         }
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),16)
     }
     func testExactPartialPlannerSchemaIsCompleted() throws {
         let partial = directory.appendingPathComponent("partial.sqlite3")
@@ -2922,7 +3978,7 @@ final class StoreTests:XCTestCase {
 
         XCTAssertThrowsError(try PlannerStore(url:url,backupBeforeNative:false))
         XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_index_list('tasks')"),1)
-        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try intScalar(at:url,sql:"PRAGMA user_version"),16)
         XCTAssertFalse(FileManager.default.fileExists(atPath:directory.appendingPathComponent("Backups").path))
     }
     func testMissingDraftForeignKeyIsRejectedForEverySupportedVersion() throws {
@@ -2965,12 +4021,12 @@ final class StoreTests:XCTestCase {
             let candidate = try foreignKeyCase(name:"valid-legacy-v\(version)",version:version,foreignKey:expected)
             let migrated = try PlannerStore(url:candidate,backupBeforeNative:false)
             XCTAssertNotNil(migrated.initialBackupURL)
-            XCTAssertEqual(try intScalar(at:candidate,sql:"PRAGMA user_version"),11)
+            XCTAssertEqual(try intScalar(at:candidate,sql:"PRAGMA user_version"),16)
             XCTAssertEqual(try intScalar(at:candidate,sql:"SELECT count(*) FROM pragma_foreign_key_list('drafts')"),1)
             XCTAssertEqual(try intScalar(at:candidate,sql:"SELECT count(*) FROM pragma_foreign_key_check"),0)
         }
     }
-    func testNewDatabaseUsesSchemaVersionElevenWithProjectArchive() throws {
+    func testNewDatabaseUsesSchemaVersionSixteenWithDiscussionsTeamArchiveActivityAndPlanning() throws {
         var handle:OpaquePointer?
         XCTAssertEqual(sqlite3_open(url.path,&handle),SQLITE_OK)
         defer { sqlite3_close(handle) }
@@ -2983,7 +4039,7 @@ final class StoreTests:XCTestCase {
         XCTAssertEqual(sqlite3_prepare_v2(handle,"PRAGMA user_version",-1,&version,nil),SQLITE_OK)
         defer { sqlite3_finalize(version) }
         XCTAssertEqual(sqlite3_step(version),SQLITE_ROW)
-        XCTAssertEqual(sqlite3_column_int(version,0),11)
+        XCTAssertEqual(sqlite3_column_int(version,0),16)
         XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('task_hierarchy')"),2)
         XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('project_details')"),1)
         XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('project_archive_states')"),1)
@@ -2997,6 +4053,10 @@ final class StoreTests:XCTestCase {
         XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('task_planning')"),2)
         XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('task_planning_details')"),1)
         XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('task_dependencies')"),2)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('project_comments')"),4)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('project_sprints')"),1)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('task_sprint_assignments')"),2)
+        XCTAssertEqual(try intScalar(at:url,sql:"SELECT count(*) FROM pragma_foreign_key_list('activity_log')"),3)
     }
     func testProjectMaterialForeignKeyAndDenseOrderAreStrictlyValidated() throws {
         let gapURL = directory.appendingPathComponent("material-gap.sqlite3")
@@ -3057,7 +4117,7 @@ final class StoreTests:XCTestCase {
         }
         XCTAssertEqual(try Data(contentsOf:url),bytesBeforeOpen)
         XCTAssertFalse(FileManager.default.fileExists(atPath:directory.appendingPathComponent("Backups").path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath:directory.appendingPathComponent(".native-v11-initialized").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath:directory.appendingPathComponent(".native-v16-initialized").path))
     }
     func testCycleInHierarchyIsRejectedBeforeAnyBackupOrWrite() throws {
         let first = try store.addTask(input())
@@ -3168,7 +4228,7 @@ final class StoreTests:XCTestCase {
             at:backupURL,
             sql:"SELECT count(*) FROM task_dependencies WHERE task_id=\(parent) AND predecessor_task_id=\(child)"
         ),1)
-        XCTAssertEqual(try intScalar(at:candidate,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try intScalar(at:candidate,sql:"PRAGMA user_version"),16)
         XCTAssertEqual(try intScalar(at:candidate,sql:"SELECT count(*) FROM task_dependencies"),0)
         XCTAssertEqual(Set(try repaired.tasks(includeArchived:true).map(\.id)),Set([parent,child]))
         XCTAssertEqual(try repaired.rootTasks(includeArchived:true).map(\.id),[parent])
@@ -3560,7 +4620,7 @@ final class StoreTests:XCTestCase {
         try source.backup(to:snapshot)
 
         let preview = try PlannerStore.inspectSQLiteRestore(at:snapshot)
-        XCTAssertEqual(preview.sourceVersion,11)
+        XCTAssertEqual(preview.sourceVersion,16)
         XCTAssertFalse(preview.requiresMigration)
         XCTAssertEqual(preview.summary.tasks,1)
 
@@ -3601,7 +4661,7 @@ final class StoreTests:XCTestCase {
 
         let preview = try PlannerStore.inspectSQLiteRestore(at:sourceURL)
         XCTAssertEqual(preview.sourceVersion,5)
-        XCTAssertEqual(preview.finalVersion,11)
+        XCTAssertEqual(preview.finalVersion,16)
         XCTAssertTrue(preview.requiresMigration)
         XCTAssertEqual(preview.summary.tasks,1)
         XCTAssertEqual(preview.summary.projects,1)
@@ -3615,7 +4675,7 @@ final class StoreTests:XCTestCase {
             expectedSHA256:preview.sourceSHA256
         )
 
-        XCTAssertEqual(result.restored.sqliteVersion,11)
+        XCTAssertEqual(result.restored.sqliteVersion,16)
         XCTAssertEqual(try store.tasks().map(\.title),["Задача из v5"])
         XCTAssertEqual(try store.projects().map(\.name),["Проект из v5"])
         XCTAssertEqual(try store.projectStages(projectID:legacyProjectID).map(\.name),["Реализация"])
@@ -3850,7 +4910,7 @@ final class StoreTests:XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("жёсткие ссылки"))
         }
     }
-    func testJSONV10PreviewAndReplaceOmitPrivateMaterialLinks() throws {
+    func testJSONV14PreviewAndReplaceOmitPrivateMaterialLinks() throws {
         var old = input(project:"Старый проект")
         old.title = "Старая задача"
         _ = try store.addTask(old)
@@ -3869,7 +4929,7 @@ final class StoreTests:XCTestCase {
         let data = try source.exportJSON()
 
         let preview = try PlannerStore.inspectJSONImport(data)
-        XCTAssertEqual(preview.formatVersion,10)
+        XCTAssertEqual(preview.formatVersion,16)
         XCTAssertEqual(preview.summary.tasks,1)
         XCTAssertEqual(preview.summary.notes,1)
         XCTAssertEqual(preview.summary.materials,0)
@@ -3931,11 +4991,27 @@ final class StoreTests:XCTestCase {
         root.removeValue(forKey:"format")
         root.removeValue(forKey:"project_note_archive_states")
         root.removeValue(forKey:"project_archive_states")
+        root.removeValue(forKey:"team_workspaces")
+        root.removeValue(forKey:"team_members")
+        root.removeValue(forKey:"project_team_scopes")
+        root.removeValue(forKey:"project_memberships")
+        root.removeValue(forKey:"project_team_assignments")
+        root.removeValue(forKey:"activity_log")
+        root.removeValue(forKey:"project_comments")
+        root.removeValue(forKey:"project_discussion_states")
+        root.removeValue(forKey:"project_sprints")
+        root.removeValue(forKey:"task_sprint_assignments")
         let legacyData = try JSONSerialization.data(withJSONObject:root,options:[.sortedKeys])
 
         let preview = try PlannerStore.inspectJSONImport(legacyData)
         XCTAssertEqual(preview.formatVersion,8)
-        XCTAssertEqual(preview.warnings.count,1)
+        XCTAssertEqual(preview.warnings.count,2)
+        XCTAssertTrue(preview.warnings.contains {
+            $0.contains("предыдущий статус архивных заметок")
+        })
+        XCTAssertTrue(preview.warnings.contains {
+            $0.contains("Командные связи отсутствуют")
+        })
         _ = try store.replaceAllData(withJSON:legacyData)
         let importedProjectID = try XCTUnwrap(store.project(named:"Legacy")?.id)
         let imported = try XCTUnwrap(store.projectNotes(projectID:importedProjectID).first)
@@ -3992,7 +5068,53 @@ final class StoreTests:XCTestCase {
         return value.uint64Value
     }
     private func executeSQL(at url:URL, sql:String) throws {
-        try executeSQLiteSQL(at:url,sql:sql)
+        // Most migration fixtures start from the current database and then
+        // deliberately rewind it to an older schema.  Keep those fixtures
+        // historically accurate when the production schema grows: v0...v11
+        // databases cannot contain the team tables introduced by v12 and
+        // v0...v12 cannot contain the legacy audit table introduced by v13;
+        // no pre-v14 fixture can contain the unified activity log.
+        let rewindsBeforeTeamSchema = sql.range(
+            of:#"PRAGMA\s+user_version\s*=\s*(?:0|[1-9]|10|11)\b"#,
+            options:[.regularExpression,.caseInsensitive]
+        ) != nil
+        let rewindsBeforeAuditSchema = sql.range(
+            of:#"PRAGMA\s+user_version\s*=\s*(?:0|[1-9]|10|11|12)\b"#,
+            options:[.regularExpression,.caseInsensitive]
+        ) != nil
+        let rewindsBeforeActivitySchema = sql.range(
+            of:#"PRAGMA\s+user_version\s*=\s*(?:0|[1-9]|10|11|12|13)\b"#,
+            options:[.regularExpression,.caseInsensitive]
+        ) != nil
+        let rewindsBeforeDiscussionSchema = sql.range(
+            of:#"PRAGMA\s+user_version\s*=\s*(?:0|[1-9]|10|11|12|13|14)\b"#,
+            options:[.regularExpression,.caseInsensitive]
+        ) != nil
+        var preparedSQL = rewindsBeforeDiscussionSchema ? """
+        DROP TABLE IF EXISTS project_discussion_states;
+        DROP TABLE IF EXISTS project_comments;
+        DROP TABLE IF EXISTS task_sprint_assignments;
+        DROP TABLE IF EXISTS project_sprints;
+
+        """ : ""
+        if rewindsBeforeActivitySchema {
+            preparedSQL += "DROP TABLE IF EXISTS activity_log;\n"
+        }
+        if rewindsBeforeAuditSchema {
+            preparedSQL += "DROP TABLE IF EXISTS project_audit_events;\n"
+        }
+        if rewindsBeforeTeamSchema {
+            preparedSQL += """
+            DROP TABLE IF EXISTS project_team_assignments;
+            DROP TABLE IF EXISTS project_memberships;
+            DROP TABLE IF EXISTS project_team_scopes;
+            DROP TABLE IF EXISTS team_members;
+            DROP TABLE IF EXISTS team_workspaces;
+
+            """
+        }
+        preparedSQL += sql
+        try executeSQLiteSQL(at:url,sql:preparedSQL)
     }
     private func foreignKeyCase(name:String,version:Int64,foreignKey:String?,orphan:Bool = false) throws -> URL {
         let caseDirectory = directory.appendingPathComponent(name,isDirectory:true)

@@ -9,6 +9,10 @@ import PlannerCore
     let launchConfiguration:PlannerLaunchConfiguration
     @AppStorage("reduceTransparency") private var reduceTransparency = false
     @AppStorage("reduceMotion") private var reduceMotion = false
+    @AppStorage(PlannerProfilePreferences.displayNameKey) private var profileDisplayName = ""
+    @AppStorage(PlannerProfilePreferences.roleKey) private var profileRole = ""
+    @AppStorage(PlannerProfilePreferences.workspaceNameKey) private var profileWorkspaceName = PlannerProfilePreferences.defaultWorkspaceName
+    @AppStorage(PlannerProfilePreferences.onboardingVersionKey) private var onboardingVersion = 0
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
@@ -37,10 +41,10 @@ import PlannerCore
                     startupFailure(error,metrics:metrics)
                 } else {
                     switch model.page {
-                    case .today:TodayView()
-                    case .tasks:TasksView()
-                    case .projects:ProjectsView()
-                    case .assistant:AssistantView()
+                    case .today:TodayView().accessibilityIdentifier("planner.screen.today")
+                    case .tasks:TasksView().accessibilityIdentifier("planner.screen.tasks")
+                    case .projects:ProjectsView().accessibilityIdentifier("planner.screen.projects")
+                    case .assistant:AssistantView().accessibilityIdentifier("planner.screen.assistant")
                     }
                     if let error = model.recoveryError,model.hasRecoveryProtectedDraft {
                         protectedDraftRecoveryNotice(error,metrics:metrics)
@@ -67,7 +71,9 @@ import PlannerCore
             .toolbar {
                 ToolbarItem(placement:.navigation) {
                     HStack(spacing:metrics.scaled(12)) {
-                        Text("Моё пространство").foregroundStyle(.secondary)
+                        Text(profile.workspaceName).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.tail)
+                            .frame(maxWidth:metrics.scaled(220),alignment:.leading)
                         ForEach(Array(model.projectBreadcrumbs.enumerated()),id:\.offset) { index,title in
                             Text("/").foregroundStyle(.tertiary)
                             Text(title).fontWeight(index == model.projectBreadcrumbs.count-1 ? .semibold : .regular)
@@ -93,17 +99,20 @@ import PlannerCore
                         Image(systemName:"slider.horizontal.3").plannerFont(size:13)
                     }
                         .accessibilityLabel("Открыть настройки")
+                        .accessibilityIdentifier("planner.settings.open")
                         .help("Настройки · ⌘,")
                 }
             }
         }
         .navigationSplitViewStyle(.balanced)
+        .accessibilityIdentifier(model.dataReady ? "planner.app.ready" : "planner.app.loading")
         .plannerFont(size:13)
         .controlSize(metrics.controlSize)
         .tint(PlannerTheme.blue)
         .transaction { if reduceMotion || systemReduceMotion { $0.animation = nil; $0.disablesAnimations = true } }
         .sheet(item:$model.editor) { item in TaskEditorView(item:item).environmentObject(model) }
         .sheet(isPresented:$model.showSettings) { SettingsView().environmentObject(model) }
+        .sheet(isPresented:$model.showOnboarding) { PlannerOnboardingView().environmentObject(model) }
         .sheet(isPresented:$model.showGlobalSearch) {
             GlobalSearchSheet(
                 index:model.makeGlobalSearchIndex(),
@@ -118,7 +127,15 @@ import PlannerCore
         .overlay {
             if !model.showSettings { DataRecoveryOverlay().environmentObject(model) }
         }
-        .task { if model.store != nil, model.startupError == nil { await model.checkHealth() } }
+        .task {
+            let isIsolatedUITest = launchConfiguration.isQADatabase
+                && ProcessInfo.processInfo.environment["PLANNER_UI_TESTING"] == "1"
+            if model.store != nil,model.startupError == nil,!isIsolatedUITest {
+                await model.checkHealth()
+            }
+            synchronizeOnboardingPresentation()
+        }
+        .onChange(of:onboardingShouldPresent) { _ in synchronizeOnboardingPresentation() }
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
             model.applicationDidBecomeActive()
         }
@@ -145,7 +162,7 @@ import PlannerCore
                     .accessibilityHidden(true)
                 VStack(alignment:.leading,spacing:metrics.scaled(4)) {
                     Text("Планировщик").plannerFont(size:14,weight:.semibold)
-                    Text("Личное пространство").plannerFont(size:11).foregroundStyle(.secondary)
+                    Text(profile.workspaceName).plannerFont(size:11).foregroundStyle(.secondary).lineLimit(1)
                 }
             }.padding(.horizontal,metrics.scaled(20)).padding(.top,metrics.scaled(22)).padding(.bottom,metrics.scaled(26))
             Button {
@@ -156,10 +173,11 @@ import PlannerCore
                     .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:metrics.scaled(9)))
                     .overlay(RoundedRectangle(cornerRadius:metrics.scaled(9)).strokeBorder(Color.primary.opacity(0.06)))
             }.buttonStyle(.plain).padding(.horizontal,metrics.scaled(17)).padding(.bottom,metrics.scaled(22))
+                .accessibilityIdentifier("planner.globalSearch.open")
                 .disabled(!model.dataReady || model.showGlobalSearch)
             ScrollView {
                 VStack(alignment:.leading,spacing:metrics.scaled(6)) {
-                    Text("Моё пространство").plannerFont(size:11,weight:.semibold).foregroundStyle(.secondary)
+                    Text("Навигация").plannerFont(size:11,weight:.semibold).foregroundStyle(.secondary)
                         .padding(.horizontal,metrics.scaled(13)).padding(.bottom,metrics.scaled(5))
                         .accessibilityAddTraits(.isHeader)
                     ForEach(PlannerPage.allCases) { page in
@@ -189,6 +207,7 @@ import PlannerCore
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(page.title)
+                        .accessibilityIdentifier("planner.navigation.\(page.rawValue)")
                         .accessibilityValue(model.page == page ? "Выбрано" : "Не выбрано")
                         .accessibilityAddTraits(model.page == page ? .isSelected : [])
                             .disabled(!model.dataReady)
@@ -220,19 +239,60 @@ import PlannerCore
                 .padding(.horizontal,metrics.scaled(17)).padding(.bottom,metrics.scaled(16))
             Button { model.showSettings = true } label: {
                 HStack(spacing:metrics.scaled(10)) {
-                    Text("А").plannerFont(size:12,weight:.semibold).foregroundStyle(.white)
-                        .frame(width:metrics.scaled(32),height:metrics.scaled(32))
-                        .background(LinearGradient(colors:[Color.gray,Color.blue.opacity(0.6)],startPoint:.topLeading,endPoint:.bottomTrailing),in:Circle())
+                    PlannerProfileAvatar(profile:profile,size:32)
                     VStack(alignment:.leading,spacing:metrics.scaled(3)) {
-                        Text("Андрей").plannerFont(size:12,weight:.semibold)
-                        Text("Настройки и данные").plannerFont(size:11).foregroundStyle(.secondary)
+                        Text(profile.visibleName).plannerFont(size:12,weight:.semibold).lineLimit(1)
+                        Text(profile.visibleRole).plannerFont(size:11).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(); Image(systemName:"gearshape").plannerFont(size:12).foregroundStyle(.secondary)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).padding(.horizontal,metrics.scaled(20)).padding(.bottom,metrics.scaled(20))
-                .accessibilityLabel("Открыть настройки и данные")
+                .accessibilityLabel("Профиль: \(profile.visibleName), \(profile.visibleRole). Открыть настройки")
         }
         .background((reduceTransparency || systemReduceTransparency) ? AnyShapeStyle(Color(nsColor:.windowBackgroundColor)) : AnyShapeStyle(.ultraThinMaterial))
+    }
+    private var profile:PlannerUserProfile {
+        PlannerUserProfile(
+            displayName:profileDisplayName,
+            role:profileRole,
+            workspaceName:profileWorkspaceName
+        )
+    }
+    private var onboardingShouldPresent:Bool {
+        let hasBlockingPresentation = onboardingHasCriticalBlocker
+        if model.showOnboarding {
+            return PlannerOnboardingPolicy.shouldRemainPresented(
+                completedVersion:onboardingVersion,
+                isStandardLaunch:launchConfiguration.isStandardLaunch,
+                hasCriticalBlocker:hasBlockingPresentation
+            )
+        }
+        return PlannerOnboardingPolicy.shouldPresent(
+            completedVersion:onboardingVersion,
+            isStandardLaunch:launchConfiguration.isStandardLaunch,
+            dataReady:model.dataReady,
+            hasBlockingPresentation:hasBlockingPresentation
+        )
+    }
+    private var onboardingHasCriticalBlocker:Bool {
+        let recoveryBlocks:Bool
+        switch model.recoveryActivity {
+        case .inspecting,.applying:recoveryBlocks = true
+        case .idle,.automaticBackup:recoveryBlocks = false
+        }
+        return model.showSettings || model.showGlobalSearch || model.editor != nil ||
+            model.alert != nil || model.pendingExternalProjectArchiveOpenCount > 0 ||
+            recoveryBlocks || model.recoveryPreview != nil || model.recoveryReport != nil ||
+            model.recoveryError != nil || model.startupError != nil ||
+            model.projectArchiveActivity.isBusy || model.projectArchivePreview != nil ||
+            model.projectArchiveReport != nil
+    }
+    private func synchronizeOnboardingPresentation() {
+        if onboardingShouldPresent {
+            model.showOnboarding = true
+        } else if model.showOnboarding {
+            model.showOnboarding = false
+        }
     }
     private func launchFailure(_ error:String,metrics:PlannerLayoutMetrics) -> some View {
         VStack(spacing:metrics.scaled(20)) {

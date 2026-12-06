@@ -9,7 +9,47 @@ private func lifecycleExecuteSQL(at url:URL,sql:String) throws {
         throw PlannerError.storage("Не удалось открыть тестовую SQLite.")
     }
     defer { sqlite3_close(handle) }
-    guard sqlite3_exec(handle,sql,nil,nil,nil) == SQLITE_OK else {
+    let rewindsBeforeTeamSchema = sql.range(
+        of:#"PRAGMA\s+user_version\s*=\s*(?:0|[1-9]|10|11)\b"#,
+        options:[.regularExpression,.caseInsensitive]
+    ) != nil
+    let rewindsBeforeAuditSchema = sql.range(
+        of:#"PRAGMA\s+user_version\s*=\s*(?:0|[1-9]|10|11|12)\b"#,
+        options:[.regularExpression,.caseInsensitive]
+    ) != nil
+    let rewindsBeforeActivitySchema = sql.range(
+        of:#"PRAGMA\s+user_version\s*=\s*(?:0|[1-9]|10|11|12|13)\b"#,
+        options:[.regularExpression,.caseInsensitive]
+    ) != nil
+    let rewindsBeforeDiscussionSchema = sql.range(
+        of:#"PRAGMA\s+user_version\s*=\s*(?:0|[1-9]|10|11|12|13|14)\b"#,
+        options:[.regularExpression,.caseInsensitive]
+    ) != nil
+    var preparedSQL = rewindsBeforeDiscussionSchema ? """
+    DROP TABLE IF EXISTS project_discussion_states;
+    DROP TABLE IF EXISTS project_comments;
+    DROP TABLE IF EXISTS task_sprint_assignments;
+    DROP TABLE IF EXISTS project_sprints;
+
+    """ : ""
+    if rewindsBeforeActivitySchema {
+        preparedSQL += "DROP TABLE IF EXISTS activity_log;\n"
+    }
+    if rewindsBeforeAuditSchema {
+        preparedSQL += "DROP TABLE IF EXISTS project_audit_events;\n"
+    }
+    if rewindsBeforeTeamSchema {
+        preparedSQL += """
+        DROP TABLE IF EXISTS project_team_assignments;
+        DROP TABLE IF EXISTS project_memberships;
+        DROP TABLE IF EXISTS project_team_scopes;
+        DROP TABLE IF EXISTS team_members;
+        DROP TABLE IF EXISTS team_workspaces;
+
+        """
+    }
+    preparedSQL += sql
+    guard sqlite3_exec(handle,preparedSQL,nil,nil,nil) == SQLITE_OK else {
         throw PlannerError.storage(String(cString:sqlite3_errmsg(handle)))
     }
 }
@@ -69,7 +109,7 @@ final class ProjectLifecycleArchiveTests:XCTestCase {
         XCTAssertEqual(decoded.archived_at,timestamp)
     }
 
-    func testSchemaV11MigrationPreservesV10ProjectDataAndCreatesStrictArchiveTable() throws {
+    func testSchemaV10MigrationReachesV14AndPreservesProjectArchiveData() throws {
         let created = try store.createProject(
             input:ProjectInput(name:"Платформа",goal:"Сохранить данные",state:.paused)
         )
@@ -82,7 +122,7 @@ final class ProjectLifecycleArchiveTests:XCTestCase {
 
         let migrated = try PlannerStore(url:databaseURL,backupBeforeNative:false)
         XCTAssertNotNil(migrated.initialBackupURL)
-        XCTAssertEqual(try lifecycleInteger(at:databaseURL,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try lifecycleInteger(at:databaseURL,sql:"PRAGMA user_version"),16)
         XCTAssertEqual(try lifecycleInteger(
             at:databaseURL,sql:"SELECT count(*) FROM pragma_foreign_key_list('project_archive_states')"
         ),1)
@@ -151,7 +191,14 @@ final class ProjectLifecycleArchiveTests:XCTestCase {
         _ = try store.setProjectArchived(id:project.id,isArchived:true)
         XCTAssertNil(try store.plan(day:settings.day))
         XCTAssertNotNil(try store.plan(day:otherSettings.day))
-        XCTAssertTrue(try store.savePlan(settings).blocks.compactMap(\.task_id).isEmpty)
+        XCTAssertThrowsError(try store.savePlan(settings)) { error in
+            guard case PlannerError.authorizationDenied(let decision) = error else {
+                return XCTFail("Ожидался отказ записи в архивный проект: \(error)")
+            }
+            XCTAssertEqual(decision.action,.editTaskPlanning)
+            XCTAssertEqual(decision.reasonCode,.projectArchived)
+        }
+        XCTAssertNil(try store.plan(day:settings.day))
 
         _ = try store.setProjectArchived(id:project.id,isArchived:false)
         XCTAssertNil(try store.plan(day:settings.day))
@@ -229,14 +276,14 @@ final class ProjectLifecycleArchiveTests:XCTestCase {
         XCTAssertEqual(try store.task(id:taskID)?.status,"done")
     }
 
-    func testJSONV10RoundTripPreservesArchiveAndV8V9DefaultToVisible() throws {
+    func testJSONV14RoundTripPreservesArchiveAndV8V9DefaultToVisible() throws {
         let project = try store.createProject(input:ProjectInput(name:"Платформа")).project
         _ = try store.setProjectArchived(id:project.id,isArchived:true)
         let currentData = try store.exportJSON()
         let currentRoot = try XCTUnwrap(
             JSONSerialization.jsonObject(with:currentData) as? [String:Any]
         )
-        XCTAssertEqual(currentRoot["schema_version"] as? Int,10)
+        XCTAssertEqual(currentRoot["schema_version"] as? Int,16)
         XCTAssertEqual((currentRoot["project_archive_states"] as? [[String:Any]])?.count,1)
 
         let restoredURL = directory.appendingPathComponent("restored.sqlite3")
@@ -251,6 +298,16 @@ final class ProjectLifecycleArchiveTests:XCTestCase {
             var root = currentRoot
             root["schema_version"] = legacyVersion
             root.removeValue(forKey:"project_archive_states")
+            root.removeValue(forKey:"team_workspaces")
+            root.removeValue(forKey:"team_members")
+            root.removeValue(forKey:"project_team_scopes")
+            root.removeValue(forKey:"project_memberships")
+            root.removeValue(forKey:"project_team_assignments")
+            root.removeValue(forKey:"activity_log")
+            root.removeValue(forKey:"project_comments")
+            root.removeValue(forKey:"project_discussion_states")
+            root.removeValue(forKey:"project_sprints")
+            root.removeValue(forKey:"task_sprint_assignments")
             if legacyVersion == 8 {
                 root.removeValue(forKey:"project_note_archive_states")
                 root.removeValue(forKey:"format")
@@ -259,14 +316,14 @@ final class ProjectLifecycleArchiveTests:XCTestCase {
             let legacyURL = directory.appendingPathComponent("legacy-v\(legacyVersion).sqlite3")
             var legacy:PlannerStore? = try PlannerStore(url:legacyURL,backupBeforeNative:false)
             let result = try legacy!.replaceAllData(withJSON:data)
-            XCTAssertEqual(result.imported.sqliteVersion,11)
+            XCTAssertEqual(result.imported.sqliteVersion,16)
             legacy = nil
             let reopened = try PlannerStore(url:legacyURL,backupBeforeNative:false)
             XCTAssertFalse(try XCTUnwrap(reopened.project(named:"Платформа")).isArchived)
         }
     }
 
-    func testJSONV10AndSQLiteRejectInvalidArchiveTimestamp() throws {
+    func testJSONV14AndSQLiteRejectInvalidArchiveTimestamp() throws {
         let project = try store.createProject(input:ProjectInput(name:"Платформа")).project
         _ = try store.setProjectArchived(id:project.id,isArchived:true)
         var root = try XCTUnwrap(
@@ -286,7 +343,7 @@ final class ProjectLifecycleArchiveTests:XCTestCase {
         XCTAssertThrowsError(try PlannerStore(url:databaseURL,backupBeforeNative:true)) { error in
             XCTAssertTrue(error.localizedDescription.contains("архиве проектов"))
         }
-        XCTAssertEqual(try lifecycleInteger(at:databaseURL,sql:"PRAGMA user_version"),11)
+        XCTAssertEqual(try lifecycleInteger(at:databaseURL,sql:"PRAGMA user_version"),16)
         XCTAssertFalse(FileManager.default.fileExists(
             atPath:directory.appendingPathComponent("Backups").path
         ))

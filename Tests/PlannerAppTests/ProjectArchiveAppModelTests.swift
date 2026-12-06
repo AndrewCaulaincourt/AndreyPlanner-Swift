@@ -42,11 +42,13 @@ private final class ProjectArchiveRecorder:@unchecked Sendable {
             automaticallyOpen:false
         )
         let delegate = PlannerAppDelegate()
+        model.showOnboarding = true
 
         delegate.handleExternalDocumentURLs([packageURL,packageURL])
         delegate.attach(model:model)
         await Task.yield()
 
+        XCTAssertFalse(model.showOnboarding,"A Finder archive must take presentation priority without being hidden behind onboarding.")
         XCTAssertEqual(model.pendingExternalProjectArchiveOpenCount,1)
         XCTAssertTrue(recorder.inspectedURLs.isEmpty)
         XCTAssertTrue(model.projectRecords.isEmpty)
@@ -179,6 +181,106 @@ private final class ProjectArchiveRecorder:@unchecked Sendable {
         XCTAssertEqual(model.pendingFileOperations,0)
     }
 
+    func testTeamArchiveUsesExplicitUUIDMappingAndNeverMatchesByName() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let packageURL = directory.appendingPathComponent("team.andreyproject",isDirectory:true)
+        let manifest = try teamArchiveManifest()
+        let recorder = ProjectArchiveRecorder()
+        let model = AppModel(
+            storeURL:directory.appendingPathComponent("planner.sqlite3"),
+            projectArchiveFileClient:archiveClient(
+                manifest:manifest,directory:directory,recorder:recorder
+            )
+        )
+        let becameReady = await waitUntil {
+            model.dataReady && model.projectArchiveActivity == .idle && model.pendingFileOperations == 0
+        }
+        XCTAssertTrue(becameReady)
+
+        let localOwner = try await model.saveTeamMember(
+            existing:nil,input:TeamMemberInput(displayName:"Локальный руководитель")
+        )
+        let sameNameButDifferentPerson = try await model.saveTeamMember(
+            existing:nil,input:TeamMemberInput(displayName:"Разработчик из архива")
+        )
+
+        model.inspectProjectArchive(at:packageURL)
+        let showedPreview = await waitUntil {
+            model.projectArchivePreview?.teamMembers.count == 2 &&
+                model.projectArchiveActivity == .idle
+        }
+        XCTAssertTrue(showedPreview)
+        XCTAssertNotNil(model.projectArchiveTeamWorkspaceID)
+        XCTAssertEqual(model.projectArchiveTeamMemberChoice(for:1),.createNew)
+        XCTAssertEqual(model.projectArchiveTeamMemberChoice(for:2),.createNew)
+
+        model.setProjectArchiveTeamMemberChoice(.existing(localOwner.id),for:1)
+        XCTAssertEqual(model.projectArchiveTeamMemberChoice(for:1),.existing(localOwner.id))
+        XCTAssertEqual(
+            model.projectArchiveTeamMemberChoice(for:2),.createNew,
+            "An equal display name must not silently resolve to an existing UUID."
+        )
+        model.projectArchiveImportName = "Командный проект"
+        model.confirmProjectArchiveImport()
+
+        let imported = await waitUntil {
+            model.projectArchiveReport?.projectName == "Командный проект" &&
+                model.projectArchiveActivity == .idle
+        }
+        XCTAssertTrue(imported)
+        let projectID = try XCTUnwrap(model.projectRecords.first(where:{ $0.name == "Командный проект" })?.id)
+        let memberships = model.teamDirectory.memberships.filter {
+            $0.projectID == projectID && !$0.metadata.isArchived
+        }
+        XCTAssertEqual(memberships.count,2)
+        XCTAssertEqual(memberships.first(where:{ $0.memberID == localOwner.id })?.role,.owner)
+        XCTAssertFalse(memberships.contains(where:{ $0.memberID == sameNameButDifferentPerson.id }))
+        let importedDeveloperID = try XCTUnwrap(
+            memberships.first(where:{ $0.memberID != localOwner.id })?.memberID
+        )
+        XCTAssertEqual(
+            model.teamDirectory.members.first(where:{ $0.id == importedDeveloperID })?.displayName,
+            "Разработчик из архива"
+        )
+        XCTAssertEqual(
+            model.teamDirectory.members.filter { $0.displayName == "Разработчик из архива" }.count,2
+        )
+        XCTAssertNil(model.projectArchiveTeamWorkspaceID)
+        XCTAssertTrue(model.projectArchiveTeamMemberChoices.isEmpty)
+    }
+
+    func testChangingArchiveWorkspaceAndDuplicateMemberChoiceStayUnambiguous() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let packageURL = directory.appendingPathComponent("team.andreyproject",isDirectory:true)
+        let manifest = try teamArchiveManifest()
+        let model = AppModel(
+            storeURL:directory.appendingPathComponent("planner.sqlite3"),
+            projectArchiveFileClient:archiveClient(
+                manifest:manifest,directory:directory,recorder:ProjectArchiveRecorder()
+            )
+        )
+        let becameReady = await waitUntil { model.dataReady && model.pendingFileOperations == 0 }
+        XCTAssertTrue(becameReady)
+        let member = try await model.saveTeamMember(
+            existing:nil,input:TeamMemberInput(displayName:"Один UUID")
+        )
+        model.inspectProjectArchive(at:packageURL)
+        let showedPreview = await waitUntil { model.projectArchivePreview?.teamMembers.count == 2 }
+        XCTAssertTrue(showedPreview)
+
+        model.setProjectArchiveTeamMemberChoice(.existing(member.id),for:1)
+        model.setProjectArchiveTeamMemberChoice(.existing(member.id),for:2)
+        XCTAssertEqual(model.projectArchiveTeamMemberChoice(for:1),.createNew)
+        XCTAssertEqual(model.projectArchiveTeamMemberChoice(for:2),.existing(member.id))
+
+        model.cancelProjectArchivePreview()
+        XCTAssertNil(model.projectArchivePreview)
+        XCTAssertNil(model.projectArchiveTeamWorkspaceID)
+        XCTAssertTrue(model.projectArchiveTeamMemberChoices.isEmpty)
+    }
+
     private func archiveManifest() throws -> PortableProjectArchiveManifest {
         let stamp = "2026-09-19T10:00:00Z"
         let record = PortableProjectRecord(
@@ -191,6 +293,36 @@ private final class ProjectArchiveRecorder:@unchecked Sendable {
                     status:.todo,created_at:stamp,updated_at:stamp
                 )
             ]
+        )
+        return try PortableProjectArchiveManifest(
+            exported_at:stamp,record:record,material_payloads:[]
+        ).validated()
+    }
+
+    private func teamArchiveManifest() throws -> PortableProjectArchiveManifest {
+        let stamp = "2026-09-19T10:00:00Z"
+        let record = PortableProjectRecord(
+            project:PortableProject(
+                input:ProjectInput(name:"Командный проект"),created_at:stamp,updated_at:stamp
+            ),
+            team:PortableProjectTeam(
+                source_workspace_id:TeamEntityID(),
+                members:[
+                    PortableProjectTeamMember(
+                        ref:1,source_member_id:TeamEntityID(),
+                        display_name:"Руководитель из архива",accent:.blue,source_role:.owner
+                    ),
+                    PortableProjectTeamMember(
+                        ref:2,source_member_id:TeamEntityID(),
+                        display_name:"Разработчик из архива",accent:.teal,source_role:.member
+                    )
+                ],
+                assignments:[
+                    PortableProjectTeamAssignment(
+                        target_kind:.project,member_ref:1,responsibility:.projectOwner
+                    )
+                ]
+            )
         )
         return try PortableProjectArchiveManifest(
             exported_at:stamp,record:record,material_payloads:[]

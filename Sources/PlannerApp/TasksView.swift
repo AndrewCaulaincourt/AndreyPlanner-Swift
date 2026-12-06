@@ -20,7 +20,11 @@ import PlannerCore
                     subtitle:"Один понятный следующий шаг."
                 ) {
                     Button { model.newTask() } label: { Label("Новая задача",systemImage:"plus") }
-                        .buttonStyle(PlannerPrimaryStyle()).disabled(!model.dataReady)
+                        .buttonStyle(PlannerPrimaryStyle())
+                        .accessibilityIdentifier("planner.tasks.new")
+                        .disabled(!model.dataReady || newTaskAuthorizationReason != nil)
+                        .help(newTaskAuthorizationReason ?? "Создать задачу")
+                        .accessibilityHint(newTaskAuthorizationReason ?? "Открывает редактор новой задачи")
                 }
                 ViewThatFits(in:.horizontal) {
                     HStack(spacing:layout.scaled(14)) {
@@ -33,16 +37,50 @@ import PlannerCore
                         projectPicker.frame(maxWidth:.infinity)
                     }
                 }
+                ViewThatFits(in:.horizontal) {
+                    HStack(spacing:layout.scaled(10)) {
+                        memberFilterPicker(
+                            title:"Исполнитель",selection:$model.taskAssigneeFilter,
+                            identifier:"planner.tasks.filters.assignee"
+                        )
+                        memberFilterPicker(
+                            title:"Наблюдатель",selection:$model.taskWatcherFilter,
+                            identifier:"planner.tasks.filters.watcher"
+                        )
+                        if hasTeamFilters {
+                            Button("Сбросить") {
+                                model.taskAssigneeFilter = .all
+                                model.taskWatcherFilter = .all
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("planner.tasks.filters.reset")
+                        }
+                        Spacer(minLength:0)
+                    }
+                    VStack(alignment:.leading,spacing:layout.scaled(9)) {
+                        memberFilterPicker(
+                            title:"Исполнитель",selection:$model.taskAssigneeFilter,
+                            identifier:"planner.tasks.filters.assignee"
+                        )
+                        memberFilterPicker(
+                            title:"Наблюдатель",selection:$model.taskWatcherFilter,
+                            identifier:"planner.tasks.filters.watcher"
+                        )
+                    }
+                }
                 HStack(spacing:layout.scaled(9)) {
                     Image(systemName:"magnifyingglass").plannerFont(size:13).foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                     TextField("Название, результат или проект",text:$model.search)
-                        .plannerFont(size:13).textFieldStyle(.plain).focused($searchFocused).accessibilityLabel("Поиск задач")
+                        .plannerFont(size:13).textFieldStyle(.plain).focused($searchFocused)
+                        .accessibilityLabel("Поиск задач")
+                        .accessibilityIdentifier("planner.tasks.search")
                     if !model.search.isEmpty {
                         Button { model.search = "" } label: {
                             Image(systemName:"xmark.circle.fill").plannerFont(size:13).foregroundStyle(.tertiary)
                         }
-                            .buttonStyle(.plain).accessibilityLabel("Очистить поиск").help("Очистить поиск")
+                            .buttonStyle(.plain).accessibilityLabel("Очистить поиск")
+                            .accessibilityIdentifier("planner.tasks.search.clear").help("Очистить поиск")
                     }
                 }.padding(layout.scaled(13))
                     .background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:layout.scaled(11)))
@@ -55,9 +93,12 @@ import PlannerCore
                     .accessibilityElement(children:.combine)
                     .accessibilityLabel("Обновляю список задач")
                 }
+                Text("Найдено: \(presentation.rows.count) задач")
+                    .plannerFont(size:10,weight:.medium).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("planner.tasks.resultsCount")
                 if presentation.rows.isEmpty {
                     PlannerCard {
-                        if !model.search.isEmpty || !model.projectFilter.isEmpty {
+                        if !model.search.isEmpty || !model.projectFilter.isEmpty || hasTeamFilters {
                             EmptyState(symbol:"magnifyingglass",title:"Ничего не найдено",text:"Измени запрос или выбери все проекты.")
                             Button("Сбросить фильтры") { model.resetTaskFilters() }.frame(maxWidth:.infinity)
                         } else {
@@ -88,6 +129,7 @@ import PlannerCore
         .confirmationDialog("Переместить задачу в архив?",isPresented:Binding(get:{archiveCandidate != nil},set:{if !$0 {archiveCandidate = nil}}),titleVisibility:.visible) {
             if let task = archiveCandidate {
                 Button("Переместить в архив",role:.destructive) { model.archive(task); archiveCandidate = nil }
+                    .disabled(model.taskMutationAuthorizationReason(task) != nil)
             }
             Button("Отмена",role:.cancel) { archiveCandidate = nil }
         } message: {
@@ -139,6 +181,7 @@ import PlannerCore
         .accessibilityLabel("\(status.title), задач: \(count)")
         .accessibilityValue(selected ? "Выбрано" : "Не выбрано")
         .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("planner.tasks.filters.status.\(status.rawValue)")
         .help("Показать задачи со статусом «\(status.title)»")
     }
     private func statusMenu(counts:[TaskExecutionStatus:Int]) -> some View {
@@ -182,6 +225,44 @@ import PlannerCore
             Text("Все проекты").tag("")
             ForEach(model.taskProjectFilters,id:\.self) { Text($0).tag($0) }
         }.labelsHidden().plannerFont(size:12)
+            .accessibilityLabel("Фильтр по проекту")
+            .accessibilityIdentifier("planner.tasks.filters.project")
+    }
+    private var hasTeamFilters:Bool {
+        model.taskAssigneeFilter != .all || model.taskWatcherFilter != .all
+    }
+    private func memberFilterPicker(
+        title:String,selection:Binding<TeamMemberFilterSelection>,identifier:String
+    ) -> some View {
+        Picker(title,selection:selection) {
+            Text("\(title): все").tag(TeamMemberFilterSelection.all)
+            Text("\(title): не назначен").tag(TeamMemberFilterSelection.unassigned)
+            Divider()
+            ForEach(model.workspaceTeamMembers()) { member in
+                Text(memberFilterTitle(member)).tag(TeamMemberFilterSelection.member(member.id))
+            }
+        }
+        .pickerStyle(.menu)
+        .plannerFont(size:11)
+        .accessibilityLabel("Фильтр по \(title.lowercased())")
+        .accessibilityValue(memberFilterValue(selection.wrappedValue))
+        .accessibilityIdentifier(identifier)
+    }
+    private func memberFilterTitle(_ member:TeamMember) -> String {
+        var parts = [member.displayName]
+        if !member.jobTitle.isEmpty { parts.append(member.jobTitle) }
+        return parts.joined(separator:" · ")
+    }
+    private func memberFilterValue(_ selection:TeamMemberFilterSelection) -> String {
+        switch selection {
+        case .all:return "Все"
+        case .unassigned:return "Не назначен"
+        case .member(let id):return teamFilterMemberValue(id)
+        }
+    }
+    private func teamFilterMemberValue(_ id:TeamEntityID) -> String {
+        guard let member = model.teamMember(id:id) else { return "Участник недоступен" }
+        return memberFilterTitle(member)
     }
     private var emptyStatusState:(symbol:String,title:String,text:String) {
         switch model.taskStatus {
@@ -206,6 +287,13 @@ import PlannerCore
         case .archived:return "Архивные задачи можно восстановить. Запись, история, блокировки и рабочее состояние сохраняются."
         }
     }
+    private var newTaskAuthorizationReason:String? {
+        let project = model.suggestedProjectForNewTask
+        if let record = model.projectRecord(named:project) {
+            return model.authorizationReason(for:.editProjectTasks,projectID:record.id)
+        }
+        return model.authorizationReason(for:.createProject)
+    }
 }
 
 @MainActor struct TaskRowView:View {
@@ -217,6 +305,15 @@ import PlannerCore
     var matchingSubtask:PlannerTask?
     var onArchive:()->Void
     private var isArchived:Bool { task.status == "archived" }
+    private var mutationAuthorizationReason:String? {
+        guard let projectID = model.projectRecord(named:task.project)?.id else {
+            return "Проект задачи больше не найден."
+        }
+        return model.authorizationReason(for:.editProjectTasks,projectID:projectID)
+    }
+    private var mutationUnavailable:Bool {
+        !model.dataReady || model.isTaskFamilyMutationPending(task) || mutationAuthorizationReason != nil
+    }
     var body:some View {
         PlannerCard(padding:19) {
             HStack(alignment:.top,spacing:layout.scaled(14)) {
@@ -235,6 +332,9 @@ import PlannerCore
                                 ? "Вернуть задачу «\(task.title)» в работу"
                                 : "Отметить задачу «\(task.title)» выполненной"
                     )
+                    .disabled(mutationUnavailable)
+                    .help(mutationAuthorizationReason ?? "Изменить состояние задачи")
+                    .accessibilityHint(mutationAuthorizationReason ?? "Изменяет состояние задачи")
                 VStack(alignment:.leading,spacing:layout.scaled(10)) {
                     Button { model.showTaskDetails(task) } label: {
                         Text(task.title).plannerFont(size:14,weight:.semibold).strikethrough(task.status == "done")
@@ -256,25 +356,28 @@ import PlannerCore
                 Menu {
                     if isArchived {
                         Button("Открыть карточку") { model.showTaskDetails(task) }
-                        Button("Изменить") { model.edit(task) }
+                        Button("Изменить") { model.edit(task) }.disabled(mutationUnavailable)
                         Divider()
-                        Button("Восстановить из архива") { model.restore(task) }
+                        Button("Восстановить из архива") { model.restore(task) }.disabled(mutationUnavailable)
                     } else {
                         Button("Открыть карточку") { model.showTaskDetails(task) }
-                        Button("Изменить") { model.edit(task) }
+                        Button("Изменить") { model.edit(task) }.disabled(mutationUnavailable)
                         Button(task.status == "done" ? "Вернуть в работу" : "Завершить") { model.toggle(task) }
+                            .disabled(mutationUnavailable)
                         Divider()
-                        Button("В архив…",role:.destructive,action:onArchive)
+                        Button("В архив…",role:.destructive,action:onArchive).disabled(mutationUnavailable)
                     }
                 } label: {
                     Image(systemName:"ellipsis").plannerFont(size:17)
                         .frame(width:layout.scaled(40),height:layout.scaled(40))
                 }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .accessibilityLabel("Действия с задачей \(task.title)").help("Действия с задачей")
+                    .accessibilityLabel("Действия с задачей \(task.title)")
+                    .help(mutationAuthorizationReason ?? "Действия с задачей")
+                    .accessibilityHint(mutationAuthorizationReason ?? "Открывает доступные действия с задачей")
             }
         }
-        .disabled(!model.dataReady || model.isTaskFamilyMutationPending(task))
+        .accessibilityIdentifier("planner.task.row.\(task.id)")
     }
 }
 struct TaskBadgesView:View {
@@ -357,6 +460,14 @@ struct SubtaskProgressSummaryView:View {
         _executionStatus = State(initialValue:item.executionStatus)
         _manualBlockReason = State(initialValue:item.manualBlockReason)
     }
+    private var authorizationReason:String? {
+        let project = normalizedProject
+        if let record = model.projectRecord(named:project) {
+            return model.authorizationReason(for:.editProjectTasks,projectID:record.id)
+        }
+        return model.authorizationReason(for:.createProject)
+    }
+    private var authorizationAllowed:Bool { authorizationReason == nil }
     var body:some View {
         VStack(alignment:.leading,spacing:0) {
             HStack(spacing:layout.scaled(8)) {
@@ -376,6 +487,13 @@ struct SubtaskProgressSummaryView:View {
             Divider()
             ScrollView {
                 VStack(alignment:.leading,spacing:layout.scaled(18)) {
+                    if let authorizationReason {
+                        Label(authorizationReason,systemImage:"lock.fill")
+                            .plannerFont(size:10,weight:.medium).foregroundStyle(.orange)
+                            .padding(layout.scaled(11)).frame(maxWidth:.infinity,alignment:.leading)
+                            .background(Color.orange.opacity(0.07),in:RoundedRectangle(cornerRadius:layout.scaled(9)))
+                            .accessibilityLabel("Редактирование недоступно. \(authorizationReason)")
+                    }
                     editorSection(symbol:"text.alignleft",title:"Содержание",tint:PlannerTheme.blue) {
                         taskTextArea(
                             title:"Что сделать",
@@ -383,7 +501,8 @@ struct SubtaskProgressSummaryView:View {
                             text:$input.title,
                             limit:180,
                             field:.title,
-                            validationMessage:titleValidationMessage
+                            validationMessage:titleValidationMessage,
+                            accessibilityIdentifier:"planner.taskEditor.title"
                         )
                         taskTextArea(
                             title:"Как понять, что готово",
@@ -391,7 +510,8 @@ struct SubtaskProgressSummaryView:View {
                             text:$input.result,
                             limit:1600,
                             field:.result,
-                            validationMessage:resultValidationMessage
+                            validationMessage:resultValidationMessage,
+                            accessibilityIdentifier:"planner.taskEditor.result"
                         )
                     }
                     if item.taskID != nil { stateSection }
@@ -417,7 +537,7 @@ struct SubtaskProgressSummaryView:View {
                             .plannerFont(size:12).foregroundStyle(.orange).textSelection(.enabled)
                     }
                 }.textFieldStyle(.roundedBorder).padding(layout.scaled(24))
-            }.disabled(saving)
+            }.disabled(saving || !authorizationAllowed)
             Divider()
             ViewThatFits(in:.horizontal) {
                 HStack(spacing:layout.scaled(8)) {
@@ -438,6 +558,7 @@ struct SubtaskProgressSummaryView:View {
                 width:min(layout.scaled(720),max(layout.scaled(570),layout.viewport.width-layout.scaled(80))),
                 height:min(layout.scaled(800),max(layout.scaled(620),layout.viewport.height-layout.scaled(80)))
             )
+            .accessibilityIdentifier("planner.taskEditor.sheet")
             .onAppear {
                 focusedField = .title
                 model.updateTaskEditorDirty(hasUnsavedChanges,editorID:item.id)
@@ -538,7 +659,8 @@ struct SubtaskProgressSummaryView:View {
                     text:$manualBlockReason,
                     limit:600,
                     field:.blockReason,
-                    validationMessage:blockReasonValidationMessage
+                    validationMessage:blockReasonValidationMessage,
+                    accessibilityIdentifier:"planner.taskEditor.blockReason"
                 )
             }
             if executionStatus == .archived,item.executionStatus != .archived {
@@ -673,7 +795,8 @@ struct SubtaskProgressSummaryView:View {
     }
 
     private func taskTextArea(title:String,placeholder:String,text:Binding<String>,limit:Int,
-                              field:EditorField,validationMessage:String?) -> some View {
+                              field:EditorField,validationMessage:String?,
+                              accessibilityIdentifier:String = "") -> some View {
         let count = text.wrappedValue.trimmingCharacters(in:.whitespacesAndNewlines).unicodeScalars.count
         return VStack(alignment:.leading,spacing:layout.scaled(7)) {
             HStack(alignment:.firstTextBaseline) {
@@ -696,6 +819,7 @@ struct SubtaskProgressSummaryView:View {
                     .padding(.horizontal,layout.scaled(6)).padding(.vertical,layout.scaled(5))
                     .focused($focusedField,equals:field)
                     .accessibilityLabel(title)
+                    .accessibilityIdentifier(accessibilityIdentifier)
             }
             .frame(minHeight:layout.scaled(105))
             .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:layout.scaled(9),style:.continuous))
@@ -907,9 +1031,12 @@ struct SubtaskProgressSummaryView:View {
             }
             .buttonStyle(PlannerPrimaryStyle())
             .keyboardShortcut(.defaultAction)
-            .disabled(saving || !model.dataReady || formValidationMessage != nil ||
+            .disabled(saving || !model.dataReady || !authorizationAllowed || formValidationMessage != nil ||
                       (item.taskID != nil && !hasUnsavedChanges))
+            .help(authorizationReason ?? editorSaveTitle)
+            .accessibilityHint(authorizationReason ?? "Сохраняет изменения задачи")
             .accessibilityLabel(saving ? "Сохраняю" : item.parentTaskID == nil ? "Сохранить задачу" : "Сохранить подзадачу")
+            .accessibilityIdentifier("planner.taskEditor.save")
         }
     }
     private var hasUnsavedChanges:Bool {
@@ -995,6 +1122,10 @@ struct SubtaskProgressSummaryView:View {
     private func save() {
         guard !saving else { return }
         do {
+            if let authorizationReason {
+                error = authorizationReason
+                return
+            }
             if let formValidationMessage {
                 error = formValidationMessage
                 focusFirstInvalidField()

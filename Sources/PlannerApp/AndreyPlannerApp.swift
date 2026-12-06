@@ -133,6 +133,7 @@ enum PlannerLaunchConfiguration:Equatable,Sendable {
         }
     }
     var isQADatabase:Bool { if case .qaDatabase = self { return true }; return false }
+    var isStandardLaunch:Bool { if case .standard = self { return true }; return false }
     var errorMessage:String? { if case .invalidQA(let message) = self { return message }; return nil }
     private static var invalidMessage:String {
         "Аргумент --qa-database отклонён. Укажи абсолютный нормализованный путь /private/tmp/andreyplanner-qa-…/planner.sqlite3. Рабочая база не открывалась."
@@ -271,10 +272,17 @@ private final class PlannerWindowDelegateProxy:NSObject,NSWindowDelegate {
     @NSApplicationDelegateAdaptor(PlannerAppDelegate.self) private var delegate
     private let launchConfiguration:PlannerLaunchConfiguration
     @StateObject private var model:AppModel
+    @State private var didReportQASmokeReady = false
+    @State private var qaSmokeReadyTask:Task<Void,Never>?
     @AppStorage("appearance") private var appearance = "system"
     private var colorScheme:ColorScheme? { appearance == "light" ? .light : appearance == "dark" ? .dark : nil }
     init() {
         let configuration = PlannerLaunchConfiguration.parse(arguments:ProcessInfo.processInfo.arguments).securedForLaunch()
+        PlannerOnboardingPolicy.prepareForLaunch(
+            defaults:.standard,
+            databaseExistedBeforeLaunch:FileManager.default.fileExists(atPath:configuration.databaseURL.path),
+            isStandardLaunch:configuration.isStandardLaunch
+        )
         launchConfiguration = configuration
         _model = StateObject(wrappedValue:AppModel(storeURL:configuration.databaseURL,
                                                    storeFactory:Self.storeFactory(for:configuration),
@@ -292,12 +300,21 @@ private final class PlannerWindowDelegateProxy:NSObject,NSWindowDelegate {
         }
     }
     var body:some Scene {
-        Window("Планировщик Андрея",id:"planner-main") {
+        Window("Планировщик",id:"planner-main") {
             RootView(launchConfiguration:launchConfiguration).environmentObject(model).preferredColorScheme(colorScheme)
                 .environment(\.locale,Locale(identifier:"ru_RU"))
                 .frame(minWidth:900,minHeight:660)
                 .background(PlannerWindowCloseGuard().frame(width:0,height:0))
-                .onAppear { delegate.attach(model:model) }
+                .onAppear {
+                    delegate.attach(model:model)
+                    scheduleQASmokeReadyReport()
+                }
+                .onChange(of:model.dataReady) { _ in scheduleQASmokeReadyReport() }
+                .onChange(of:model.terminationState) { _ in scheduleQASmokeReadyReport() }
+                .onDisappear {
+                    qaSmokeReadyTask?.cancel()
+                    qaSmokeReadyTask = nil
+                }
         }
         .defaultSize(width:1280,height:850)
         .windowStyle(.hiddenTitleBar)
@@ -305,33 +322,54 @@ private final class PlannerWindowDelegateProxy:NSObject,NSWindowDelegate {
         .commands {
             CommandGroup(replacing:.newItem) {
                 Button("Новая задача") { model.newTask() }.keyboardShortcut("n",modifiers:.command)
-                    .disabled(!model.dataReady || model.editor != nil || model.showSettings || model.isSavingTask)
+                    .disabled(!model.dataReady || model.editor != nil || model.showSettings || model.showOnboarding || model.isSavingTask)
             }
             CommandGroup(replacing:.appSettings) {
                 Button("Настройки…") { model.showSettings = true }.keyboardShortcut(",",modifiers:.command)
-                    .disabled(model.editor != nil || model.showSettings)
+                    .disabled(model.editor != nil || model.showSettings || model.showOnboarding)
             }
             CommandMenu("Планировщик") {
                 Button("Сегодня") { model.page = .today }.keyboardShortcut("1",modifiers:.command)
-                    .disabled(!model.dataReady || model.editor != nil || model.showSettings)
+                    .disabled(!model.dataReady || model.editor != nil || model.showSettings || model.showOnboarding)
                 Button("Задачи") { model.showTasks() }.keyboardShortcut("2",modifiers:.command)
-                    .disabled(!model.dataReady || model.editor != nil || model.showSettings)
+                    .disabled(!model.dataReady || model.editor != nil || model.showSettings || model.showOnboarding)
                 Button("Проекты") { model.showProjects() }.keyboardShortcut("3",modifiers:.command)
-                    .disabled(!model.dataReady || model.editor != nil || model.showSettings)
+                    .disabled(!model.dataReady || model.editor != nil || model.showSettings || model.showOnboarding)
                 Button("Помощник") { model.page = .assistant }.keyboardShortcut("4",modifiers:.command)
-                    .disabled(!model.dataReady || model.editor != nil || model.showSettings)
+                    .disabled(!model.dataReady || model.editor != nil || model.showSettings || model.showOnboarding)
                 Divider()
                 Button("Глобальный поиск") { model.presentGlobalSearch() }
                     .keyboardShortcut("f",modifiers:.command)
-                    .disabled(!model.dataReady || model.editor != nil || model.showSettings || model.showGlobalSearch)
+                    .disabled(!model.dataReady || model.editor != nil || model.showSettings || model.showOnboarding || model.showGlobalSearch)
                 Button("Обновить данные") { model.perform { try model.reload() } }.keyboardShortcut("r",modifiers:.command)
-                    .disabled(!model.dataReady || model.editor != nil || model.showSettings)
+                    .disabled(!model.dataReady || model.editor != nil || model.showSettings || model.showOnboarding)
                 Divider()
                 Button("Экспортировать данные…") { model.exportData() }
-                    .disabled(model.store == nil || model.isOpeningStore || model.editor != nil || model.showSettings)
+                    .disabled(model.store == nil || model.isOpeningStore || model.editor != nil || model.showSettings || model.showOnboarding)
                 Button("Резервная копия…") { model.backupData() }
-                    .disabled(model.store == nil || model.isOpeningStore || model.editor != nil || model.showSettings)
+                    .disabled(model.store == nil || model.isOpeningStore || model.editor != nil || model.showSettings || model.showOnboarding)
             }
+        }
+    }
+
+    /// CI launches the installed bundle through Launch Services.  Emit a
+    /// deterministic handshake only after the isolated store is readable and
+    /// no startup write/backup can trigger the unsaved-work quit confirmation.
+    private func scheduleQASmokeReadyReport() {
+        qaSmokeReadyTask?.cancel()
+        qaSmokeReadyTask = nil
+        guard !didReportQASmokeReady,
+              launchConfiguration.isQADatabase,
+              ProcessInfo.processInfo.environment["ANDREYPLANNER_QA_SMOKE"] == "1" else { return }
+        qaSmokeReadyTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds:750_000_000)
+            guard !Task.isCancelled,!didReportQASmokeReady,
+                  model.dataReady,
+                  model.terminationState.decision == .terminateImmediately else { return }
+            didReportQASmokeReady = true
+            qaSmokeReadyTask = nil
+            print("ANDREYPLANNER_QA_READY \(model.databaseURL.path)")
+            fflush(stdout)
         }
     }
 }

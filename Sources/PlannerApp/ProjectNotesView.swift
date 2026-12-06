@@ -70,10 +70,15 @@ struct ProjectNotesView:View {
             (query.isEmpty || note.title.localizedCaseInsensitiveContains(query) ||
                 note.body.localizedCaseInsensitiveContains(query) ||
                 note.owner.localizedCaseInsensitiveContains(query) ||
+                model.noteTeamOwner(noteID:note.id)?.displayName.localizedCaseInsensitiveContains(query) == true ||
                 note.tags.contains(where:{ $0.localizedCaseInsensitiveContains(query) }) ||
                 note.mitigation.localizedCaseInsensitiveContains(query) ||
                 note.decision_rationale.localizedCaseInsensitiveContains(query) ||
                 note.participants.contains(where:{ $0.localizedCaseInsensitiveContains(query) }) ||
+                model.meetingTeamParticipants(noteID:note.id).contains {
+                    $0.displayName.localizedCaseInsensitiveContains(query) ||
+                    $0.jobTitle.localizedCaseInsensitiveContains(query)
+                } ||
                 note.action_items.contains(where:{ $0.localizedCaseInsensitiveContains(query) }))
         }.sorted { lhs,rhs in
             if lhs.is_pinned != rhs.is_pinned { return lhs.is_pinned && !rhs.is_pinned }
@@ -100,6 +105,8 @@ struct ProjectNotesView:View {
                         }
                         .buttonStyle(PlannerPrimaryStyle())
                         .disabled(mutationsBlocked)
+                        .help(mutationDenialReason ?? "Создать заметку")
+                        .accessibilityHint(mutationDenialReason ?? "Открывает редактор новой заметки")
                     }
                     .frame(maxWidth:.infinity)
                 }
@@ -174,12 +181,16 @@ struct ProjectNotesView:View {
                         Button { editor = ProjectNoteEditorItem(note:nil) } label: {
                             Label("Новая заметка",systemImage:"plus")
                         }.buttonStyle(PlannerPrimaryStyle()).fixedSize().disabled(mutationsBlocked)
+                            .help(mutationDenialReason ?? "Создать заметку")
+                            .accessibilityHint(mutationDenialReason ?? "Открывает редактор новой заметки")
                     }
                     VStack(alignment:.leading,spacing:layout.scaled(12)) {
                         toolbarIdentity
                         Button { editor = ProjectNoteEditorItem(note:nil) } label: {
                             Label("Новая заметка",systemImage:"plus")
                         }.buttonStyle(PlannerPrimaryStyle()).disabled(mutationsBlocked)
+                            .help(mutationDenialReason ?? "Создать заметку")
+                            .accessibilityHint(mutationDenialReason ?? "Открывает редактор новой заметки")
                     }
                 }
                 ViewThatFits(in:.horizontal) {
@@ -280,7 +291,7 @@ struct ProjectNotesView:View {
                 ForEach(notes) { note in
                     ProjectNoteCard(
                         note:note,stage:stages.first(where:{ $0.id == note.stage_id }),
-                        actionsDisabled:mutationsBlocked,
+                        actionsDisabled:mutationsBlocked,unavailableReason:mutationDenialReason,
                         onEdit:{ editor = ProjectNoteEditorItem(note:note) },
                         onTogglePin:{ Task { await togglePin(note) } },
                         onToggleArchive:{ Task { await toggleArchive(note) } },
@@ -291,7 +302,12 @@ struct ProjectNotesView:View {
         }
     }
 
-    private var mutationsBlocked:Bool { !model.canMutatePlanning(project:project) }
+    private var mutationsBlocked:Bool { !model.canEditProjectContent(project:project) }
+    private var mutationDenialReason:String? {
+        guard let record = model.projectRecord(named:project) else { return "Проект больше не найден." }
+        if record.isArchived { return "Сначала восстанови проект из архива, затем изменяй заметки." }
+        return model.authorizationReason(for:.editProjectContent,projectID:record.id)
+    }
     private func matchesSelectedStage(_ note:ProjectNote) -> Bool {
         guard let selectedStageFilterID else { return true }
         return selectedStageFilterID == 0
@@ -332,10 +348,12 @@ struct ProjectNotesView:View {
 }
 
 private struct ProjectNoteCard:View {
+    @EnvironmentObject private var model:AppModel
     @Environment(\.plannerLayout) private var layout
     let note:ProjectNote
     let stage:ProjectStage?
     let actionsDisabled:Bool
+    let unavailableReason:String?
     let onEdit:()->Void
     let onTogglePin:()->Void
     let onToggleArchive:()->Void
@@ -362,22 +380,27 @@ private struct ProjectNoteCard:View {
                     }
                     Spacer(minLength:layout.scaled(4))
                     Menu {
-                        Button("Изменить…",systemImage:"pencil",action:onEdit)
+                        Button(actionsDisabled ? "Открыть" : "Изменить…",
+                               systemImage:actionsDisabled ? "doc.text.magnifyingglass" : "pencil",action:onEdit)
                         Button(note.is_pinned ? "Открепить" : "Закрепить",
                                systemImage:note.is_pinned ? "pin.slash" : "pin",action:onTogglePin)
+                            .disabled(actionsDisabled)
                         Divider()
                         Button(note.status == .archived ? "Восстановить" : "В архив",
                                systemImage:note.status == .archived ? "arrow.uturn.backward" : "archivebox",
                                action:onToggleArchive)
+                            .disabled(actionsDisabled)
                         if note.status == .archived {
                             Divider()
                             Button("Удалить навсегда…",systemImage:"trash",role:.destructive,action:onDelete)
+                                .disabled(actionsDisabled)
                         }
                     } label: {
                         Image(systemName:"ellipsis").frame(width:layout.scaled(28),height:layout.scaled(28))
                     }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                        .disabled(actionsDisabled)
                         .accessibilityLabel("Действия с заметкой \(note.title)")
+                        .help(unavailableReason ?? "Действия с заметкой")
+                        .accessibilityHint(unavailableReason ?? "Открывает доступные действия с заметкой")
                 }
                 Button(action:onEdit) {
                     Text(note.body.isEmpty ? "Черновик без текста" : note.body)
@@ -392,6 +415,13 @@ private struct ProjectNoteCard:View {
                     : "Текст заметки: \(String(note.body.prefix(400)))")
                 .accessibilityHint("Открывает редактор заметки")
                 if hasStructuredSummary { structuredSummary }
+                if !historySummary.isEmpty {
+                    Label(historySummary,systemImage:"clock.arrow.circlepath")
+                        .plannerFont(size:9,weight:.medium)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .accessibilityIdentifier("planner.note.teamHistory.\(note.id)")
+                }
                 if !note.tags.isEmpty {
                     LazyVGrid(
                         columns:[GridItem(.adaptive(minimum:layout.scaled(58)),spacing:layout.scaled(5),alignment:.leading)],
@@ -414,8 +444,8 @@ private struct ProjectNoteCard:View {
                         Label("Весь проект",systemImage:"folder")
                             .plannerFont(size:9,weight:.medium).foregroundStyle(.secondary)
                     }
-                    if !note.owner.isEmpty {
-                        Label(note.owner,systemImage:"person")
+                    if !displayOwner.isEmpty {
+                        Label(displayOwner,systemImage:"person")
                             .plannerFont(size:9,weight:.medium).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer()
@@ -466,8 +496,8 @@ private struct ProjectNoteCard:View {
                 if !note.occurred_date.isEmpty {
                     noteMetadataLine(symbol:"calendar",text:"Встреча: \(projectNoteDateLabel(note.occurred_date))",tint:.teal)
                 }
-                if !note.participants.isEmpty {
-                    noteMetadataLine(symbol:"person.2",text:note.participants.joined(separator:", "),tint:.teal)
+                if !displayParticipants.isEmpty {
+                    noteMetadataLine(symbol:"person.2",text:displayParticipants.joined(separator:", "),tint:.teal)
                 }
                 if !note.action_items.isEmpty {
                     noteMetadataLine(
@@ -493,7 +523,40 @@ private struct ProjectNoteCard:View {
         !note.target_date.isEmpty ||
         (note.kind == .risk && (note.risk_impact != .unspecified || note.risk_probability != .unspecified || !note.mitigation.isEmpty)) ||
         (note.kind == .decision && (!note.decision_date.isEmpty || !note.decision_rationale.isEmpty)) ||
-        (note.kind == .meeting && (!note.occurred_date.isEmpty || !note.participants.isEmpty || !note.action_items.isEmpty))
+        (note.kind == .meeting && (!note.occurred_date.isEmpty || !displayParticipants.isEmpty || !note.action_items.isEmpty))
+    }
+    private var displayOwner:String {
+        if let member = model.noteTeamOwner(noteID:note.id) {
+            return member.isActive ? member.displayName : "\(member.displayName) (деактивирован)"
+        }
+        if model.hasTeamAssignmentHistory(
+            targetKind:.note,targetID:note.id,responsibilities:[.noteOwner]
+        ) { return "" }
+        return note.owner
+    }
+    private var displayParticipants:[String] {
+        let linked = model.meetingTeamParticipants(noteID:note.id).map {
+            $0.isActive ? $0.displayName : "\($0.displayName) (деактивирован)"
+        }
+        if !linked.isEmpty { return linked }
+        if model.hasTeamAssignmentHistory(
+            targetKind:.note,targetID:note.id,responsibilities:[.meetingParticipant]
+        ) { return [] }
+        return note.participants
+    }
+    private var historySummary:String {
+        var parts:[String] = []
+        let owners = model.inactiveHistoricalTeamMembers(
+            targetKind:.note,targetID:note.id,responsibilities:[.noteOwner]
+        ).map { "\($0.displayName) (деактивирован)" }
+        if !owners.isEmpty { parts.append("Ответственный ранее: \(owners.joined(separator:", "))") }
+        let participants = model.inactiveHistoricalTeamMembers(
+            targetKind:.note,targetID:note.id,responsibilities:[.meetingParticipant]
+        ).map { "\($0.displayName) (деактивирован)" }
+        if !participants.isEmpty {
+            parts.append("Участники встречи ранее: \(participants.joined(separator:", "))")
+        }
+        return parts.joined(separator:" · ")
     }
     private var riskSummaryTint:Color {
         note.risk_impact == .critical || note.risk_probability == .critical ? .red : .orange
@@ -527,6 +590,8 @@ struct ProjectNoteEditorItem:Identifiable {
     @State private var occurredDate:Date
     @State private var position:Int
     @State private var originalPosition:Int
+    @State private var teamOwnerID:TeamEntityID?
+    @State private var teamParticipantIDs:Set<TeamEntityID> = []
     @State private var didLoad = false
     @State private var saving = false
     @State private var error:String?
@@ -552,7 +617,19 @@ struct ProjectNoteEditorItem:Identifiable {
         _originalPosition = State(initialValue:0)
     }
 
-    private var isReadOnly:Bool { model.projectRecord(named:project)?.isArchived == true }
+    private var projectRecord:PlannerProject? { model.projectRecord(named:project) }
+    private var authorizationReason:String? {
+        guard let projectRecord else { return "Проект больше не найден." }
+        if projectRecord.isArchived {
+            return "Восстанови проект из архива, чтобы изменить заметку."
+        }
+        return model.authorizationReason(for:.editProjectContent,projectID:projectRecord.id)
+    }
+    private var assignmentAuthorizationReason:String? {
+        guard let projectRecord else { return "Проект больше не найден." }
+        return model.authorizationReason(for:.manageTaskAssignments,projectID:projectRecord.id)
+    }
+    private var isReadOnly:Bool { authorizationReason != nil }
 
     var body:some View {
         VStack(alignment:.leading,spacing:0) {
@@ -598,6 +675,10 @@ struct ProjectNoteEditorItem:Identifiable {
                 let initial = item.note.flatMap(noteCohortIndex) ?? cohortNotes.count
                 position = initial
                 originalPosition = initial
+                if let note = item.note {
+                    teamOwnerID = model.noteTeamOwner(noteID:note.id)?.id
+                    teamParticipantIDs = Set(model.meetingTeamParticipants(noteID:note.id).map(\.id))
+                }
                 didLoad = true
             }
             if !isReadOnly { focusedField = .title }
@@ -609,6 +690,8 @@ struct ProjectNoteEditorItem:Identifiable {
             position = cohortNotes.count
         }
         .onChange(of:position) { _ in error = nil }
+        .onChange(of:teamOwnerID) { _ in error = nil }
+        .onChange(of:teamParticipantIDs) { _ in error = nil }
         .onChange(of:model.stages(in:project).map(\.id)) { ids in
             if let stageID = input.stage_id,!ids.contains(stageID) { input.stage_id = nil }
         }
@@ -634,7 +717,7 @@ struct ProjectNoteEditorItem:Identifiable {
                     .plannerFont(size:20,weight:.semibold)
                     .accessibilityAddTraits(.isHeader)
                 Text(isReadOnly
-                     ? "Проект находится в архиве — содержание доступно без изменений."
+                     ? "Содержание доступно в режиме просмотра без изменений."
                      : "Контекст проекта: требование, решение, риск или итог встречи.")
                     .plannerFont(size:10).foregroundStyle(.secondary)
             }
@@ -646,11 +729,11 @@ struct ProjectNoteEditorItem:Identifiable {
     }
 
     private var readOnlyNotice:some View {
-        Label("Режим просмотра: восстанови проект из архива, чтобы изменить заметку.",systemImage:"archivebox.fill")
+        Label("Режим просмотра: \(authorizationReason ?? "изменение заметки недоступно")",systemImage:"lock.fill")
             .plannerFont(size:10,weight:.medium).foregroundStyle(.orange)
             .padding(layout.scaled(11)).frame(maxWidth:.infinity,alignment:.leading)
             .background(Color.orange.opacity(0.07),in:RoundedRectangle(cornerRadius:layout.scaled(9)))
-            .accessibilityLabel("Проект в архиве. Заметка доступна только для просмотра")
+            .accessibilityLabel("Заметка доступна только для просмотра. \(authorizationReason ?? "Изменение недоступно")")
     }
 
     private var contentSection:some View {
@@ -668,6 +751,129 @@ struct ProjectNoteEditorItem:Identifiable {
         }
     }
 
+    private var projectTeamMembers:[TeamMember] { model.teamMembers(in:project) }
+    private var accountableTeamMembers:[TeamMember] {
+        guard let projectID = model.projectRecord(named:project)?.id else { return [] }
+        let permitted = Set(model.teamMemberships(in:projectID)
+            .filter { $0.role != .viewer }.map(\.memberID))
+        return projectTeamMembers.filter { permitted.contains($0.id) }
+    }
+    private var inactiveTeamOwner:TeamMember? {
+        guard let teamOwnerID,let member = model.teamMember(id:teamOwnerID),!member.isActive else {
+            return nil
+        }
+        return member
+    }
+    private var inactiveTeamParticipants:[TeamMember] {
+        teamParticipantIDs.compactMap { model.teamMember(id:$0) }.filter { !$0.isActive }.sorted {
+            $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+        }
+    }
+    private var hasStructuredTeamContext:Bool {
+        !projectTeamMembers.isEmpty || originalTeamOwnerID != nil || !originalTeamParticipantIDs.isEmpty
+    }
+    @ViewBuilder private var noteOwnerField:some View {
+        if !hasStructuredTeamContext {
+            TextField("Человек или команда",text:$input.owner)
+                .textFieldStyle(.roundedBorder).focused($focusedField,equals:.owner)
+        } else {
+            VStack(alignment:.leading,spacing:layout.scaled(7)) {
+                Picker("Владелец заметки",selection:$teamOwnerID) {
+                    Text("Не назначен").tag(TeamEntityID?.none)
+                    ForEach(accountableTeamMembers) { member in
+                        Text(noteTeamMemberTitle(member)).tag(Optional(member.id))
+                    }
+                    if let inactiveTeamOwner {
+                        Divider()
+                        Text(noteTeamMemberTitle(inactiveTeamOwner))
+                            .tag(Optional(inactiveTeamOwner.id))
+                            .disabled(true)
+                    }
+                }
+                .pickerStyle(.menu).labelsHidden().frame(maxWidth:.infinity,alignment:.leading)
+                .disabled(assignmentAuthorizationReason != nil)
+                .help(assignmentAuthorizationReason ?? "Назначить ответственного за заметку")
+                .accessibilityHint(assignmentAuthorizationReason ?? "Выбирает ответственного из команды проекта")
+                .accessibilityValue(teamOwnerID.flatMap { model.teamMember(id:$0) }
+                    .map(noteTeamMemberTitle) ?? "Не назначен")
+                .accessibilityIdentifier("planner.noteEditor.owner")
+                if let inactiveTeamOwner {
+                    InactiveTeamAssignmentNotice(
+                        member:inactiveTeamOwner,role:"Ответственный за заметку",
+                        identifier:"planner.noteEditor.owner.inactive.\(inactiveTeamOwner.id.storageValue)"
+                    )
+                }
+            }
+        }
+    }
+    private var noteParticipantsMenu:some View {
+        VStack(alignment:.leading,spacing:layout.scaled(7)) {
+            Menu {
+                ForEach(projectTeamMembers) { member in
+                    Button {
+                        if teamParticipantIDs.contains(member.id) {
+                            teamParticipantIDs.remove(member.id)
+                        } else {
+                            teamParticipantIDs.insert(member.id)
+                        }
+                    } label: {
+                        Label(
+                            noteTeamMemberTitle(member),
+                            systemImage:teamParticipantIDs.contains(member.id)
+                                ? "checkmark.circle.fill" : "circle"
+                        )
+                    }
+                    .accessibilityValue(teamParticipantIDs.contains(member.id) ? "Выбрано" : "Не выбрано")
+                    .accessibilityIdentifier("planner.noteEditor.participants.member.\(member.id.storageValue)")
+                }
+                if !inactiveTeamParticipants.isEmpty {
+                    Divider()
+                    ForEach(inactiveTeamParticipants) { member in
+                        Label(noteTeamMemberTitle(member),systemImage:"archivebox")
+                            .accessibilityLabel("\(member.displayName), деактивирован, только просмотр")
+                    }
+                }
+            } label: {
+                HStack {
+                    Text(teamParticipantIDs.isEmpty
+                         ? "Не выбраны" : "Выбрано: \(teamParticipantIDs.count)")
+                        .plannerFont(size:11)
+                    Spacer()
+                    Image(systemName:"chevron.up.chevron.down")
+                        .plannerFont(size:8,weight:.semibold).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal,layout.scaled(10)).frame(minHeight:layout.scaled(32))
+                .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:layout.scaled(7)))
+                .overlay(RoundedRectangle(cornerRadius:layout.scaled(7)).strokeBorder(Color.primary.opacity(0.1)))
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden)
+            .disabled(assignmentAuthorizationReason != nil)
+            .help(assignmentAuthorizationReason ?? "Выбрать участников встречи")
+            .accessibilityHint(assignmentAuthorizationReason ?? "Изменяет список участников встречи")
+            .accessibilityLabel("Участники встречи")
+            .accessibilityValue(noteParticipantAccessibilityValue)
+            .accessibilityIdentifier("planner.noteEditor.participants")
+            ForEach(inactiveTeamParticipants) { member in
+                InactiveTeamAssignmentNotice(
+                    member:member,role:"Участник встречи",
+                    identifier:"planner.noteEditor.participants.inactive.\(member.id.storageValue)"
+                )
+            }
+        }
+    }
+    private var noteParticipantAccessibilityValue:String {
+        guard !teamParticipantIDs.isEmpty else { return "Не выбраны" }
+        let names = teamParticipantIDs.compactMap { model.teamMember(id:$0) }
+            .map(noteTeamMemberTitle).sorted()
+        return names.isEmpty ? "Выбрано: \(teamParticipantIDs.count)" : names.joined(separator:", ")
+    }
+    private func noteTeamMemberTitle(_ member:TeamMember) -> String {
+        var parts = [member.displayName]
+        if !member.jobTitle.isEmpty { parts.append(member.jobTitle) }
+        if !member.isActive { parts.append("деактивирован") }
+        return parts.joined(separator:" · ")
+    }
+
     private var workflowSection:some View {
         editorSection(symbol:"point.3.connected.trianglepath.dotted",title:"Рабочее состояние",tint:.blue) {
             ViewThatFits(in:.horizontal) {
@@ -680,8 +886,7 @@ struct ProjectNoteEditorItem:Identifiable {
                         }.labelsHidden().frame(maxWidth:.infinity)
                     }
                     FieldCaption("Ответственный") {
-                        TextField("Человек или команда",text:$input.owner)
-                            .textFieldStyle(.roundedBorder).focused($focusedField,equals:.owner)
+                        noteOwnerField
                     }
                 }
                 VStack(alignment:.leading,spacing:layout.scaled(12)) {
@@ -693,8 +898,7 @@ struct ProjectNoteEditorItem:Identifiable {
                         }.labelsHidden().frame(maxWidth:.infinity)
                     }
                     FieldCaption("Ответственный") {
-                        TextField("Человек или команда",text:$input.owner)
-                            .textFieldStyle(.roundedBorder).focused($focusedField,equals:.owner)
+                        noteOwnerField
                     }
                 }
             }
@@ -756,8 +960,12 @@ struct ProjectNoteEditorItem:Identifiable {
             editorSection(symbol:"person.2",title:"Итоги встречи",tint:.teal) {
                 dateField(title:"Дата встречи",enabled:$includesOccurredDate,date:$occurredDate)
                 FieldCaption("Участники") {
-                    TextField("Имена через запятую",text:$participantsText)
-                        .textFieldStyle(.roundedBorder).focused($focusedField,equals:.participants)
+                    if !hasStructuredTeamContext {
+                        TextField("Имена через запятую",text:$participantsText)
+                            .textFieldStyle(.roundedBorder).focused($focusedField,equals:.participants)
+                    } else {
+                        noteParticipantsMenu
+                    }
                 }
                 noteTextArea(
                     title:"Действия после встречи",placeholder:"Один пункт на строку",
@@ -906,7 +1114,7 @@ struct ProjectNoteEditorItem:Identifiable {
     @ViewBuilder private var editorFooter:some View {
         if isReadOnly {
             HStack(spacing:layout.scaled(10)) {
-                Label("Проект в архиве · изменения отключены",systemImage:"lock.fill")
+                Label(authorizationReason ?? "Изменения отключены",systemImage:"lock.fill")
                     .plannerFont(size:10).foregroundStyle(.secondary)
                 Spacer()
                 Button("Закрыть",action:requestDismiss)
@@ -947,6 +1155,8 @@ struct ProjectNoteEditorItem:Identifiable {
             }
             .buttonStyle(PlannerPrimaryStyle()).keyboardShortcut("s",modifiers:.command)
             .disabled(!canSave)
+            .help(saveAuthorizationReason ?? saveTitle)
+            .accessibilityHint(saveAuthorizationReason ?? "Сохраняет заметку в проекте")
             .accessibilityLabel(saving ? "Сохраняю заметку" : saveTitle)
         }
     }
@@ -962,7 +1172,9 @@ struct ProjectNoteEditorItem:Identifiable {
     }
 
     private var saveTitle:String { item.note == nil ? "Создать заметку" : "Сохранить заметку" }
-    private var baseline:ProjectNoteInput { item.note?.input ?? ProjectNoteInput() }
+    private var baseline:ProjectNoteInput {
+        item.note?.input ?? ProjectNoteInput()
+    }
     private var preparedInput:ProjectNoteInput {
         var value = input
         value.tags = commaSeparatedValues(tagsText)
@@ -974,7 +1186,26 @@ struct ProjectNoteEditorItem:Identifiable {
         return value
     }
     private var hasUnsavedChanges:Bool {
-        didLoad && (preparedInput != baseline || position != originalPosition)
+        didLoad && (preparedInput != baseline || position != originalPosition ||
+                    teamOwnerID != originalTeamOwnerID ||
+                    teamParticipantIDs != originalTeamParticipantIDs)
+    }
+    private var teamAssignmentsChanged:Bool {
+        teamOwnerID != originalTeamOwnerID || teamParticipantIDs != originalTeamParticipantIDs
+    }
+    private var requiresStructuredTeamSave:Bool {
+        teamOwnerID != nil || !teamParticipantIDs.isEmpty || originalTeamOwnerID != nil ||
+            !originalTeamParticipantIDs.isEmpty
+    }
+    private var saveAuthorizationReason:String? {
+        authorizationReason ?? (teamAssignmentsChanged ? assignmentAuthorizationReason : nil)
+    }
+    private var originalTeamOwnerID:TeamEntityID? {
+        item.note.flatMap { model.noteTeamOwner(noteID:$0.id)?.id }
+    }
+    private var originalTeamParticipantIDs:Set<TeamEntityID> {
+        guard let note = item.note else { return [] }
+        return Set(model.meetingTeamParticipants(noteID:note.id).map(\.id))
     }
     private var cohortNotes:[ProjectNote] {
         model.notes(in:project).filter {
@@ -1041,7 +1272,7 @@ struct ProjectNoteEditorItem:Identifiable {
         }
     }
     private var canSave:Bool {
-        didLoad && !saving && model.canMutatePlanning(project:project) &&
+        didLoad && !saving && saveAuthorizationReason == nil && model.canEditProjectContent(project:project) &&
             titleValidation == nil && bodyValidation == nil &&
             (try? preparedInput.validated()) != nil &&
             (item.note == nil || hasUnsavedChanges)
@@ -1055,13 +1286,17 @@ struct ProjectNoteEditorItem:Identifiable {
         guard !saving else { return }
         hasAttemptedSave = true
         do {
+            if let saveAuthorizationReason {
+                error = saveAuthorizationReason
+                return
+            }
             if let validation = titleValidation ?? bodyValidation {
                 error = validation
                 if titleValidation != nil { focusedField = .title }
                 else { focusedField = .body }
                 return
             }
-            guard model.canMutatePlanning(project:project) else { return }
+            guard model.canEditProjectContent(project:project) else { return }
             let validated = try preparedInput.validated()
             let requestedPosition = storagePosition
             saving = true
@@ -1069,9 +1304,17 @@ struct ProjectNoteEditorItem:Identifiable {
             Task { @MainActor in
                 defer { saving = false }
                 do {
-                    try await model.saveProjectNote(
-                        in:project,note:item.note,input:validated,at:requestedPosition
-                    )
+                    if requiresStructuredTeamSave {
+                        _ = try await model.saveProjectNoteWithTeam(
+                            in:project,note:item.note,input:validated,at:requestedPosition,
+                            ownerID:teamOwnerID,
+                            meetingParticipantIDs:teamParticipantIDs.sorted()
+                        )
+                    } else {
+                        _ = try await model.saveProjectNote(
+                            in:project,note:item.note,input:validated,at:requestedPosition
+                        )
+                    }
                     model.updateProjectEditorDirty(false,editorID:item.id)
                     dismiss()
                 } catch is CancellationError {

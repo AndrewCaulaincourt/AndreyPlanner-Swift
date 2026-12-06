@@ -841,9 +841,199 @@ final class ProjectOverviewStateTests:XCTestCase {
             canonicalProjectPersonName(" Алёна "),canonicalProjectPersonName("алена")
         )
     }
+
+    func testOverviewPrefersUUIDTeamAssignmentsAndKeepsSameNamedMembersSeparate() {
+        let workspaceID = TeamEntityID(rawValue:UUID(uuidString:"10000000-0000-0000-0000-000000000001")!)
+        let firstID = TeamEntityID(rawValue:UUID(uuidString:"20000000-0000-0000-0000-000000000001")!)
+        let secondID = TeamEntityID(rawValue:UUID(uuidString:"20000000-0000-0000-0000-000000000002")!)
+        let first = TeamMember(id:firstID,workspaceID:workspaceID,displayName:"Алексей")
+        let second = TeamMember(id:secondID,workspaceID:workspaceID,displayName:"Алексей")
+        let project = PlannerProject(id:10,name:"Платформа",owner:"Старый владелец")
+        let firstTask = PlannerTask(
+            id:1,input:TaskInput(title:"API",project:"Платформа",minutes:40)
+        )
+        let secondTask = PlannerTask(
+            id:2,input:TaskInput(title:"UI",project:"Платформа",minutes:20)
+        )
+        let directory = TeamDirectory(
+            members:[first,second],
+            assignments:[
+                ProjectTeamAssignment(
+                    projectID:10,targetKind:.project,targetID:10,memberID:firstID,
+                    responsibility:.projectOwner
+                ),
+                ProjectTeamAssignment(
+                    projectID:10,targetKind:.task,targetID:1,memberID:firstID,
+                    responsibility:.primaryAssignee
+                ),
+                ProjectTeamAssignment(
+                    projectID:10,targetKind:.task,targetID:2,memberID:secondID,
+                    responsibility:.primaryAssignee
+                )
+            ]
+        )
+
+        let state = ProjectOverviewState(
+            projectName:"Платформа",project:project,
+            summary:ProjectSummary(
+                name:"Платформа",activeCount:2,completedCount:0,archivedCount:0,
+                remainingMinutes:60
+            ),
+            stages:[],notes:[],materials:[],tasks:[firstTask,secondTask],
+            taskPlanning:[
+                TaskPlanning(task_id:1,project_id:10,assignee:"Старое имя 1"),
+                TaskPlanning(task_id:2,project_id:10,assignee:"Старое имя 2")
+            ],
+            actionableTasks:[firstTask,secondTask],readyTasks:[firstTask,secondTask],
+            teamDirectory:directory
+        )
+
+        XCTAssertEqual(state.responsibleNames,["Алексей"])
+        XCTAssertFalse(state.responsibleNames.contains("Старый владелец"))
+        XCTAssertEqual(Set(state.workloads.compactMap(\.memberID)),Set([firstID,secondID]))
+        XCTAssertEqual(state.workloads.count,2,"Одинаковые имена не должны объединять UUID участников.")
+        XCTAssertEqual(Set(state.workloads.map(\.id)).count,2)
+        XCTAssertFalse(state.workloads.contains { $0.assignee?.contains("Старое имя") == true })
+    }
+
+    func testTypedWatcherWithoutPrimaryMakesWorkloadExplicitlyUnassigned() {
+        let workspaceID = TeamEntityID(rawValue:UUID(uuidString:"10000000-0000-0000-0000-000000000002")!)
+        let watcherID = TeamEntityID(rawValue:UUID(uuidString:"30000000-0000-0000-0000-000000000001")!)
+        let task = PlannerTask(
+            id:1,input:TaskInput(title:"Проверка",project:"Платформа",minutes:15)
+        )
+        let directory = TeamDirectory(
+            members:[TeamMember(id:watcherID,workspaceID:workspaceID,displayName:"Наблюдатель")],
+            assignments:[ProjectTeamAssignment(
+                projectID:10,targetKind:.task,targetID:1,memberID:watcherID,responsibility:.watcher
+            )]
+        )
+        let state = ProjectOverviewState(
+            projectName:"Платформа",project:PlannerProject(id:10,name:"Платформа"),
+            summary:ProjectSummary(
+                name:"Платформа",activeCount:1,completedCount:0,archivedCount:0,
+                remainingMinutes:15
+            ),stages:[],notes:[],materials:[],tasks:[task],
+            taskPlanning:[TaskPlanning(task_id:1,project_id:10,assignee:"Устаревший")],
+            actionableTasks:[task],readyTasks:[task],teamDirectory:directory
+        )
+
+        XCTAssertEqual(state.workloads,[
+            ProjectOverviewWorkload(assignee:nil,taskCount:1,remainingMinutes:15)
+        ])
+        XCTAssertTrue(state.responsibleNames.isEmpty)
+    }
 }
 
 final class AppModelTests:XCTestCase {
+    func testUserProfileNormalizesVisibleFieldsAndInitials() {
+        let profile = PlannerUserProfile(
+            displayName:"  Мария\nИванова  ",
+            role:"  Руководитель   проекта ",
+            workspaceName:"   "
+        )
+
+        XCTAssertEqual(profile.displayName,"Мария Иванова")
+        XCTAssertEqual(profile.role,"Руководитель проекта")
+        XCTAssertEqual(profile.workspaceName,PlannerProfilePreferences.defaultWorkspaceName)
+        XCTAssertEqual(profile.initials,"МИ")
+        XCTAssertEqual(profile.todayTitle,"Сегодня, Мария Иванова.")
+
+        let anonymous = PlannerUserProfile(displayName:"",role:"",workspaceName:"")
+        XCTAssertEqual(anonymous.visibleName,"Профиль")
+        XCTAssertEqual(anonymous.visibleRole,"Настройки и данные")
+        XCTAssertEqual(anonymous.initials,"П")
+        XCTAssertEqual(anonymous.todayTitle,"План на сегодня")
+    }
+
+    func testUserProfileEnforcesStorageLimits() {
+        let profile = PlannerUserProfile(
+            displayName:String(repeating:"И",count:100),
+            role:String(repeating:"Р",count:120),
+            workspaceName:String(repeating:"П",count:120)
+        )
+
+        XCTAssertEqual(profile.displayName.count,PlannerUserProfile.displayNameLimit)
+        XCTAssertEqual(profile.role.count,PlannerUserProfile.roleLimit)
+        XCTAssertEqual(profile.workspaceName.count,PlannerUserProfile.workspaceNameLimit)
+    }
+
+    func testOnboardingStartPagePersistsAndFallsBackSafely() {
+        XCTAssertEqual(PlannerProfilePreferences.onboardingStartPage(from:"today"),.today)
+        XCTAssertEqual(PlannerProfilePreferences.onboardingStartPage(from:"tasks"),.tasks)
+        XCTAssertEqual(PlannerProfilePreferences.onboardingStartPage(from:"projects"),.projects)
+        XCTAssertEqual(PlannerProfilePreferences.onboardingStartPage(from:"unknown"),.projects)
+    }
+
+    func testOnboardingPolicyRequiresFreshReadyUnblockedProductionLaunch() {
+        XCTAssertTrue(PlannerOnboardingPolicy.shouldPresent(
+            completedVersion:0,isStandardLaunch:true,dataReady:true,hasBlockingPresentation:false
+        ))
+        XCTAssertFalse(PlannerOnboardingPolicy.shouldPresent(
+            completedVersion:PlannerProfilePreferences.currentOnboardingVersion,
+            isStandardLaunch:true,dataReady:true,hasBlockingPresentation:false
+        ))
+        XCTAssertFalse(PlannerOnboardingPolicy.shouldPresent(
+            completedVersion:0,isStandardLaunch:false,dataReady:true,hasBlockingPresentation:false
+        ))
+        XCTAssertFalse(PlannerOnboardingPolicy.shouldPresent(
+            completedVersion:0,isStandardLaunch:true,dataReady:false,hasBlockingPresentation:false
+        ))
+        XCTAssertFalse(PlannerOnboardingPolicy.shouldPresent(
+            completedVersion:0,isStandardLaunch:true,dataReady:true,hasBlockingPresentation:true
+        ))
+        XCTAssertTrue(PlannerOnboardingPolicy.shouldRemainPresented(
+            completedVersion:0,isStandardLaunch:true,hasCriticalBlocker:false
+        ),"Transient reloads and automatic backups must not recreate the onboarding sheet.")
+        XCTAssertFalse(PlannerOnboardingPolicy.shouldRemainPresented(
+            completedVersion:0,isStandardLaunch:true,hasCriticalBlocker:true
+        ))
+    }
+
+    func testLaunchPreparationKeepsFreshOnboardingPendingAcrossRelaunch() throws {
+        let suiteName = "PlannerFreshOnboardingPolicyTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName:suiteName))
+        defer { defaults.removePersistentDomain(forName:suiteName) }
+
+        PlannerOnboardingPolicy.prepareForLaunch(
+            defaults:defaults,databaseExistedBeforeLaunch:false,isStandardLaunch:true
+        )
+        XCTAssertNil(defaults.object(forKey:PlannerProfilePreferences.onboardingVersionKey))
+        XCTAssertTrue(defaults.bool(forKey:PlannerProfilePreferences.onboardingPendingFirstRunKey))
+
+        PlannerOnboardingPolicy.prepareForLaunch(
+            defaults:defaults,databaseExistedBeforeLaunch:true,isStandardLaunch:true
+        )
+        XCTAssertNil(defaults.object(forKey:PlannerProfilePreferences.onboardingVersionKey))
+
+        let invalidSuiteName = "PlannerInvalidQAOnboardingPolicyTests-\(UUID().uuidString)"
+        let invalidDefaults = try XCTUnwrap(UserDefaults(suiteName:invalidSuiteName))
+        defer { invalidDefaults.removePersistentDomain(forName:invalidSuiteName) }
+
+        PlannerOnboardingPolicy.prepareForLaunch(
+            defaults:invalidDefaults,databaseExistedBeforeLaunch:true,isStandardLaunch:false
+        )
+        XCTAssertNil(invalidDefaults.object(forKey:PlannerProfilePreferences.onboardingVersionKey))
+        XCTAssertFalse(invalidDefaults.bool(forKey:PlannerProfilePreferences.onboardingPendingFirstRunKey))
+
+        let legacySuiteName = "PlannerLegacyOnboardingPolicyTests-\(UUID().uuidString)"
+        let legacyDefaults = try XCTUnwrap(UserDefaults(suiteName:legacySuiteName))
+        defer { legacyDefaults.removePersistentDomain(forName:legacySuiteName) }
+
+        PlannerOnboardingPolicy.prepareForLaunch(
+            defaults:legacyDefaults,databaseExistedBeforeLaunch:true,isStandardLaunch:true
+        )
+        XCTAssertEqual(
+            legacyDefaults.integer(forKey:PlannerProfilePreferences.onboardingVersionKey),
+            PlannerProfilePreferences.currentOnboardingVersion
+        )
+    }
+
+    func testAssistantPromptHasNoHardCodedOwnerName() {
+        XCTAssertFalse(OllamaClient.systemPrompt.localizedCaseInsensitiveContains("Андрей"))
+        XCTAssertTrue(OllamaClient.systemPrompt.contains("локальный помощник"))
+    }
+
     @MainActor func testProjectOverviewKeepsPausedWorkVisibleButNotReady() {
         let model = AppModel(client:client,automaticallyOpen:false)
         model.projectRecords = [PlannerProject(id:1,name:"Пауза",state:.paused,owner:"Анна")]
@@ -1260,6 +1450,225 @@ final class AppModelTests:XCTestCase {
             XCTAssertNotNil(model.alert,String(describing:action))
             XCTAssertNil(model.pendingProjectContentRoute,String(describing:action))
         }
+    }
+
+    @MainActor func testDiscussionModelLifecycleSearchWatchReadAndStableDeepLink() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let database = directory.appendingPathComponent("discussion-model.sqlite3")
+        let project:PlannerProject
+        let taskID:Int64
+        let stageID:Int64
+        let foreignStageID:Int64
+        let materialID:Int64
+        do {
+            let seed = try PlannerStore(url:database,backupBeforeNative:false)
+            project = try seed.createProject(input:ProjectInput(name:"Платформа обсуждений")).project
+            taskID = try seed.addTask(TaskInput(title:"Собрать API",project:project.name))
+            stageID = try seed.createProjectStage(
+                input:ProjectStageInput(name:"Разработка"),to:project.id
+            ).id
+            let foreign = try seed.createProject(input:ProjectInput(name:"Чужой проект")).project
+            foreignStageID = try seed.createProjectStage(
+                input:ProjectStageInput(name:"Чужой этап"),to:foreign.id
+            ).id
+            materialID = try XCTUnwrap(seed.addProjectMaterials([
+                try appMaterialInput(
+                    name:"discussion-api.pdf",path:"/private/discussion-api.pdf",identity:"discussion"
+                )
+            ],to:project.id).first?.id)
+        }
+        let model = AppModel(
+            storeURL:database,client:client,storeFactory:factory(for:database),
+            materialFileClient:testMaterialFileClient(
+                prepare:{ _ in throw ProjectMaterialFileError.missing },
+                resolve:{ _ in .unavailable(.missing) }
+            )
+        )
+        let loaded = await waitUntil {
+            model.dataReady && model.projectDiscussionSnapshot(projectID:project.id) != nil
+        }
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(model.projectDiscussionSnapshot(projectID:project.id)?.comments,[])
+
+        do {
+            _ = try await model.addProjectComment(
+                projectID:project.id,
+                input:ProjectCommentInput(
+                    body:"Эта запись должна откатиться",stageLinkIDs:[foreignStageID]
+                )
+            )
+            XCTFail("Связь с этапом другого проекта должна быть отклонена.")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("другого проекта"))
+        }
+        XCTAssertEqual(model.projectDiscussionSnapshot(projectID:project.id)?.comments,[])
+        XCTAssertTrue(model.pendingDiscussionScopes.isEmpty)
+        XCTAssertTrue(model.pendingDiscussionCommentIDs.isEmpty)
+        XCTAssertNil(model.startupError)
+
+        let root = try await model.addProjectComment(
+            projectID:project.id,
+            input:ProjectCommentInput(
+                body:"Обсудим контракт поиска",taskID:taskID,taskLinkIDs:[taskID],
+                stageLinkIDs:[stageID],materialLinkIDs:[materialID]
+            )
+        )
+        XCTAssertTrue(model.canEditProjectComment(root))
+        XCTAssertNil(model.projectCommentEditReason(root))
+        let reply = try await model.addProjectComment(
+            projectID:project.id,
+            input:ProjectCommentInput(
+                body:"Ответ с уточнением",taskID:taskID,parentCommentID:root.id
+            )
+        )
+        XCTAssertEqual(reply.parentCommentID,root.id)
+        let taskCommentIDs = model.projectComments(
+            projectID:project.id,taskID:taskID
+        ).map(\.id)
+        XCTAssertEqual(taskCommentIDs.count,2)
+        XCTAssertEqual(Set(taskCommentIDs),Set([root.id,reply.id]))
+
+        var editedInput = root.input
+        editedInput.body = "Обновлённый контракт глубокого перехода"
+        let edited = try await model.updateProjectComment(root,input:editedInput)
+        XCTAssertTrue(edited.isEdited)
+        XCTAssertEqual(edited.taskLinkIDs,[taskID])
+        XCTAssertEqual(edited.stageLinkIDs,[stageID])
+        XCTAssertEqual(edited.materialLinkIDs,[materialID])
+        let search = try await model.searchProjectComments(
+            projectID:project.id,query:"глубокого перехода",taskID:taskID
+        )
+        XCTAssertEqual(search.map(\.comment.id),[root.id])
+
+        try await model.setProjectDiscussionWatching(
+            projectID:project.id,taskID:taskID,isWatching:true
+        )
+        XCTAssertEqual(
+            model.projectDiscussionState(projectID:project.id,taskID:taskID)?.isWatching,true
+        )
+        try await model.markProjectDiscussionRead(
+            projectID:project.id,taskID:taskID,throughCommentID:reply.id
+        )
+        XCTAssertEqual(model.projectDiscussionUnreadCount(projectID:project.id,taskID:taskID),0)
+
+        let index = model.makeGlobalSearchIndex()
+        let hit = try XCTUnwrap(index.search("глубокого перехода",scope:.discussions).first)
+        XCTAssertEqual(
+            hit.item.action,
+            .comment(
+                commentID:root.id,projectID:project.id,taskID:taskID,
+                projectName:project.name
+            )
+        )
+        model.openGlobalSearchAction(hit.item.action)
+        XCTAssertEqual(
+            model.pendingProjectContentRoute,
+            ProjectContentRoute(
+                projectName:project.name,destination:.discussions,
+                commentID:root.id,taskID:taskID
+            )
+        )
+
+        try await model.deleteProjectComment(edited)
+        let deleted = try XCTUnwrap(
+            model.projectComments(projectID:project.id).first(where:{ $0.id == root.id })
+        )
+        XCTAssertTrue(deleted.isDeleted)
+        XCTAssertTrue(model.makeGlobalSearchIndex().search("глубокого перехода").isEmpty)
+        model.pendingProjectContentRoute = nil
+        model.alert = nil
+        model.openGlobalSearchAction(hit.item.action)
+        XCTAssertNil(model.pendingProjectContentRoute)
+        XCTAssertNotNil(model.alert)
+
+        try await model.restoreProjectComment(deleted)
+        let restored = try XCTUnwrap(
+            model.projectComments(projectID:project.id).first(where:{ $0.id == root.id })
+        )
+        XCTAssertFalse(restored.isDeleted)
+        let restoredSearch = try await model.searchProjectComments(
+            projectID:project.id,query:"глубокого перехода",taskID:taskID
+        )
+        XCTAssertEqual(restoredSearch.map(\.comment.id),[root.id])
+
+        let linkedMaterial = try XCTUnwrap(model.materials(in:project.name).first {
+            $0.id == materialID
+        })
+        model.removeProjectMaterial(linkedMaterial)
+        let materialLinkWasRemoved = await waitUntil {
+            model.projectComments(projectID:project.id).first(where:{ $0.id == root.id })?
+                .materialLinkIDs.isEmpty == true
+        }
+        XCTAssertTrue(materialLinkWasRemoved)
+        let linkedStage = try XCTUnwrap(model.stages(in:project.name).first { $0.id == stageID })
+        model.deleteProjectStage(linkedStage)
+        let stageLinkWasRemoved = await waitUntil {
+            model.projectComments(projectID:project.id).first(where:{ $0.id == root.id })?
+                .stageLinkIDs.isEmpty == true
+        }
+        XCTAssertTrue(stageLinkWasRemoved)
+        let cleaned = try XCTUnwrap(
+            model.projectComments(projectID:project.id).first(where:{ $0.id == root.id })
+        )
+        var cleanedEdit = cleaned.input
+        cleanedEdit.body += " после очистки ссылок"
+        let savedAfterCleanup = try await model.updateProjectComment(cleaned,input:cleanedEdit)
+        XCTAssertTrue(savedAfterCleanup.materialLinkIDs.isEmpty)
+        XCTAssertTrue(savedAfterCleanup.stageLinkIDs.isEmpty)
+    }
+
+    @MainActor func testProjectDiscussionStateIsAggregateWhileTaskStateRemainsIndependent() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let database = directory.appendingPathComponent("discussion-aggregate-state.sqlite3")
+        let project:PlannerProject
+        let taskID:Int64
+        let taskCommentID:TeamEntityID
+        do {
+            let seed = try PlannerStore(url:database,backupBeforeNative:false)
+            project = try seed.createProject(input:ProjectInput(name:"Агрегат обсуждений")).project
+            taskID = try seed.addTask(TaskInput(title:"Задача с веткой",project:project.name))
+            let author = try seed.createTeamMember(input:TeamMemberInput(displayName:"Мария"))
+            _ = try seed.addProjectMember(projectID:project.id,memberID:author.id,role:.member)
+            seed.setAuthorizationPrincipal(.member(author.id))
+            _ = try seed.addProjectComment(
+                projectID:project.id,input:ProjectCommentInput(body:"Проектный комментарий")
+            )
+            taskCommentID = try seed.addProjectComment(
+                projectID:project.id,
+                input:ProjectCommentInput(body:"Комментарий задачи",taskID:taskID)
+            ).id
+            seed.setAuthorizationPrincipal(.localAdministrator)
+        }
+
+        let model = AppModel(storeURL:database,client:client,storeFactory:factory(for:database))
+        let loaded = await waitUntil {
+            model.dataReady && model.projectDiscussionSnapshot(projectID:project.id) != nil
+        }
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(model.projectDiscussionUnreadCount(projectID:project.id),2)
+        XCTAssertNil(model.projectDiscussionState(projectID:project.id,taskID:taskID))
+
+        _ = try await model.loadProjectDiscussion(projectID:project.id,taskID:taskID)
+        XCTAssertEqual(model.projectDiscussionUnreadCount(projectID:project.id,taskID:taskID),1)
+        XCTAssertEqual(model.projectDiscussionUnreadCount(projectID:project.id),2)
+
+        try await model.markProjectDiscussionRead(
+            projectID:project.id,taskID:taskID,throughCommentID:taskCommentID
+        )
+        XCTAssertEqual(model.projectDiscussionUnreadCount(projectID:project.id,taskID:taskID),0)
+        XCTAssertEqual(model.projectDiscussionUnreadCount(projectID:project.id),2)
+
+        try await model.markProjectDiscussionRead(projectID:project.id)
+        XCTAssertEqual(model.projectDiscussionUnreadCount(projectID:project.id),0)
+        try await model.setProjectDiscussionWatching(
+            projectID:project.id,taskID:taskID,isWatching:true
+        )
+        XCTAssertEqual(
+            model.projectDiscussionState(projectID:project.id,taskID:taskID)?.isWatching,true
+        )
+        XCTAssertEqual(model.projectDiscussionState(projectID:project.id)?.isWatching,false)
     }
 
     func testTerminationDecisionRequiresConfirmationOnlyForActiveRisk() {
@@ -1950,6 +2359,7 @@ final class AppModelTests:XCTestCase {
         defer { try? FileManager.default.removeItem(at:directory) }
         let database = directory.appendingPathComponent("project-duplicate.sqlite3")
         let sourceID:Int64
+        let ownerID:TeamEntityID
         do {
             let seed = try PlannerStore(url:database,backupBeforeNative:false)
             let source = try seed.createProject(
@@ -1957,11 +2367,31 @@ final class AppModelTests:XCTestCase {
                 initialStages:[ProjectStageInput(name:"Разработка",state:.active)]
             )
             sourceID = source.project.id
-            _ = try seed.addTask(TaskInput(
+            let stageID = try XCTUnwrap(source.stages.first?.id)
+            let taskID = try seed.addTask(TaskInput(
                 title:"Реализовать endpoint",project:"Платформа",minutes:90
             ))
-            _ = try seed.addProjectNote(
+            let note = try seed.addProjectNote(
                 input:ProjectNoteInput(title:"ADR",body:"REST"),to:sourceID
+            )
+            let owner = try seed.createTeamMember(input:TeamMemberInput(displayName:"Андрей"))
+            ownerID = owner.id
+            _ = try seed.addProjectMember(projectID:sourceID,memberID:owner.id,role:.owner)
+            _ = try seed.setTeamAssignment(
+                projectID:sourceID,targetKind:.stage,targetID:stageID,
+                responsibility:.stageOwner,memberID:owner.id
+            )
+            _ = try seed.setTeamAssignment(
+                projectID:sourceID,targetKind:.task,targetID:taskID,
+                responsibility:.primaryAssignee,memberID:owner.id
+            )
+            _ = try seed.setTeamAssignment(
+                projectID:sourceID,targetKind:.note,targetID:note.id,
+                responsibility:.noteOwner,memberID:owner.id
+            )
+            _ = try seed.addProjectComment(
+                projectID:sourceID,
+                input:ProjectCommentInput(body:"Обсудить API перед выпуском",taskID:taskID)
             )
             _ = try seed.setProjectArchived(id:sourceID,isArchived:true)
         }
@@ -1988,6 +2418,36 @@ final class AppModelTests:XCTestCase {
         XCTAssertEqual(model.projectPlanning(named:copied.name)?.stages.map(\.name),["Разработка"])
         XCTAssertEqual(model.projectPlanning(named:copied.name)?.tasks.map(\.title),["Реализовать endpoint"])
         XCTAssertEqual(model.projectPlanning(named:copied.name)?.notes.map(\.title),["ADR"])
+        let copiedDiscussion = try XCTUnwrap(model.projectDiscussionSnapshot(projectID:copied.id))
+        XCTAssertEqual(copiedDiscussion.comments.map(\.body),["Обсудить API перед выпуском"])
+        XCTAssertTrue(
+            model.makeGlobalSearchIndex().search("обсудить API",scope:.discussions).contains {
+                $0.item.projectName == copied.name
+            },
+            "Копия обсуждения должна немедленно войти в опубликованный глобальный поиск."
+        )
+        let copiedMemberships = model.teamDirectory.memberships.filter {
+            $0.projectID == copied.id && !$0.metadata.isArchived
+        }
+        XCTAssertEqual(copiedMemberships.map(\.memberID),[ownerID],
+                       "Копия должна немедленно появиться в опубликованном teamDirectory.")
+        let copiedAssignments = model.teamDirectory.assignments.filter {
+            $0.projectID == copied.id && $0.isActive
+        }
+        XCTAssertEqual(copiedAssignments.count,4)
+        XCTAssertEqual(Set(copiedAssignments.map(\.memberID)),Set([ownerID]))
+        let copiedPlanning = try XCTUnwrap(model.projectPlanning(named:copied.name))
+        let copiedStageIDs = Set(copiedPlanning.stages.map(\.id))
+        let copiedTaskIDs = Set(copiedPlanning.tasks.map(\.id))
+        let copiedNoteIDs = Set(copiedPlanning.notes.map(\.id))
+        for assignment in copiedAssignments {
+            switch assignment.targetKind {
+            case .project:XCTAssertEqual(assignment.targetID,copied.id)
+            case .stage:XCTAssertTrue(copiedStageIDs.contains(assignment.targetID))
+            case .task:XCTAssertTrue(copiedTaskIDs.contains(assignment.targetID))
+            case .note:XCTAssertTrue(copiedNoteIDs.contains(assignment.targetID))
+            }
+        }
         XCTAssertEqual(model.toast,"Копия проекта «Платформа — копия» создана")
         XCTAssertFalse(model.isSavingProject)
         XCTAssertEqual(model.pendingStoreMutations,0)
@@ -1995,6 +2455,7 @@ final class AppModelTests:XCTestCase {
         let persisted = try PlannerStore(url:database,backupBeforeNative:false)
         XCTAssertTrue(try XCTUnwrap(persisted.project(named:"Платформа")).isArchived)
         XCTAssertFalse(try XCTUnwrap(persisted.project(named:copied.name)).isArchived)
+        XCTAssertEqual(try persisted.teamDirectory(),model.teamDirectory)
     }
 
     @MainActor func testProjectStageLifecycleAndAssignmentRefreshOneAtomicPlanningSnapshot() async throws {
@@ -2220,7 +2681,7 @@ final class AppModelTests:XCTestCase {
         }
 
         blocker.release()
-        try await save.value
+        _ = try await save.value
         XCTAssertFalse(model.isProjectNotePending(note))
         XCTAssertFalse(model.projectNotesPending(in:"Проект"))
         XCTAssertEqual(model.pendingStoreMutations,0)
@@ -3198,6 +3659,276 @@ final class AppModelTests:XCTestCase {
         XCTAssertEqual(model.databaseURL.standardizedFileURL,url.standardizedFileURL)
         XCTAssertEqual(model.dataDirectory.standardizedFileURL,directory.standardizedFileURL)
         XCTAssertEqual(model.tasks.map(\.title),["Только временная база"])
+    }
+
+    @MainActor func testSaveTeamMemberCreatesInRequestedWorkspace() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let database = directory.appendingPathComponent("team-member-workspace.sqlite3")
+        let workspaceID = TeamEntityID(
+            rawValue:UUID(uuidString:"f1000000-0000-0000-0000-000000000002")!
+        )
+        do { _ = try PlannerStore(url:database,backupBeforeNative:false) }
+        let stamp = PlannerClock.now()
+        try executeSQL(at:database,sql:"""
+        INSERT INTO team_workspaces(id,name,created_at,updated_at,version,archived_at)
+        VALUES('\(workspaceID.storageValue)','Второе пространство','\(stamp)','\(stamp)',1,NULL)
+        """)
+
+        let model = AppModel(storeURL:database,client:client,storeFactory:factory(for:database))
+        let loaded = await waitUntil { model.dataReady }
+        XCTAssertTrue(loaded)
+
+        let saved = try await model.saveTeamMember(
+            existing:nil,workspaceID:workspaceID,
+            input:TeamMemberInput(displayName:"Участник второго пространства")
+        )
+
+        XCTAssertEqual(saved.workspaceID,workspaceID)
+        XCTAssertEqual(model.teamDirectory.members.first { $0.id == saved.id }?.workspaceID,workspaceID)
+        let reader = try PlannerStore(url:database,backupBeforeNative:false)
+        XCTAssertEqual(try reader.teamDirectory().members.first { $0.id == saved.id }?.workspaceID,workspaceID)
+    }
+
+    @MainActor func testMergeTeamMembersUpdatesDirectoryFiltersAndPersistentHistoryWithoutReload() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let database = directory.appendingPathComponent("team-member-merge.sqlite3")
+        let projectID:Int64
+        let taskID:Int64
+        let sourceID:TeamEntityID
+        let survivorID:TeamEntityID
+        do {
+            let seed = try PlannerStore(url:database,backupBeforeNative:false)
+            let project = try seed.createProject(input:ProjectInput(name:"Merge model")).project
+            projectID = project.id
+            let source = try seed.createTeamMember(input:TeamMemberInput(displayName:"Мария Иванова"))
+            let survivor = try seed.createTeamMember(input:TeamMemberInput(
+                displayName:"Мария И.",email:"survivor@example.test"
+            ))
+            sourceID = source.id
+            survivorID = survivor.id
+            _ = try seed.addProjectMember(projectID:project.id,memberID:source.id,role:.owner)
+            _ = try seed.addProjectMember(projectID:project.id,memberID:survivor.id,role:.member)
+            taskID = try seed.addTask(TaskInput(
+                title:"Объединить карточки",project:project.name,result:"Одна личность"
+            ))
+            _ = try seed.setTaskTeamAssignment(
+                projectID:project.id,taskID:taskID,
+                assignment:TaskTeamAssignment(
+                    primaryAssigneeID:source.id,watcherIDs:[source.id]
+                )
+            )
+        }
+
+        let model = AppModel(storeURL:database,client:client,storeFactory:factory(for:database))
+        let loaded = await waitUntil { model.dataReady }
+        XCTAssertTrue(loaded)
+        let tasksBefore = model.tasks
+        model.taskAssigneeFilter = .member(sourceID)
+        model.taskWatcherFilter = .member(sourceID)
+
+        let result = try await model.mergeTeamMembers(from:sourceID,into:survivorID)
+
+        XCTAssertEqual(result.preview.activeProjectCount,1)
+        XCTAssertEqual(result.preview.activeMembershipCount,1)
+        XCTAssertEqual(result.preview.activeAssignmentCount,3)
+        XCTAssertEqual(result.preview.ownerTransferCount,1)
+        XCTAssertEqual(result.directory,model.teamDirectory)
+        XCTAssertEqual(model.tasks,tasksBefore,"Merge команды не должен требовать полной перезагрузки задач.")
+        XCTAssertEqual(model.taskAssigneeFilter,.member(survivorID))
+        XCTAssertEqual(model.taskWatcherFilter,.member(survivorID))
+        XCTAssertEqual(model.toast,"Дубликат объединён; исходная карточка сохранена в истории")
+        XCTAssertFalse(try XCTUnwrap(model.teamMember(id:sourceID)).isActive)
+        XCTAssertEqual(try XCTUnwrap(model.teamMember(id:survivorID)).email,"survivor@example.test")
+        XCTAssertTrue(model.teamDirectory.memberships.contains {
+            $0.projectID == projectID && $0.memberID == sourceID &&
+                $0.role == .owner && $0.metadata.isArchived
+        })
+        XCTAssertTrue(model.teamDirectory.assignments.contains {
+            $0.projectID == projectID && $0.targetKind == .project &&
+                $0.memberID == survivorID && $0.responsibility == .projectOwner && $0.isActive
+        })
+        XCTAssertTrue(model.teamDirectory.assignments.contains {
+            $0.targetKind == .task && $0.targetID == taskID && $0.memberID == survivorID &&
+                $0.responsibility == .primaryAssignee && $0.isActive
+        })
+        XCTAssertTrue(model.teamDirectory.assignments.contains {
+            $0.targetKind == .task && $0.targetID == taskID && $0.memberID == survivorID &&
+                $0.responsibility == .watcher && $0.isActive
+        })
+
+        let reader = try PlannerStore(url:database,backupBeforeNative:false)
+        XCTAssertEqual(try reader.teamDirectory(),model.teamDirectory)
+    }
+
+    @MainActor func testWorkspaceDirectoryAndTaskFiltersUseOnlyPrimaryActiveWorkspace() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let database = directory.appendingPathComponent("workspace-scope.sqlite3")
+        let secondaryWorkspaceID = TeamEntityID(
+            rawValue:UUID(uuidString:"f2000000-0000-0000-0000-000000000002")!
+        )
+        let primaryMemberID:TeamEntityID
+        let secondaryMemberID:TeamEntityID
+        do {
+            let seed = try PlannerStore(url:database,backupBeforeNative:false)
+            primaryMemberID = try seed.createTeamMember(
+                input:TeamMemberInput(displayName:"Основная команда")
+            ).id
+            let stamp = "2099-01-01T00:00:00Z"
+            try executeSQL(at:database,sql:"""
+            INSERT INTO team_workspaces(id,name,created_at,updated_at,version,archived_at)
+            VALUES('\(secondaryWorkspaceID.storageValue)','Второе пространство','\(stamp)','\(stamp)',1,NULL)
+            """)
+            secondaryMemberID = try seed.createTeamMember(
+                workspaceID:secondaryWorkspaceID,input:TeamMemberInput(displayName:"Другая команда")
+            ).id
+        }
+
+        let model = AppModel(storeURL:database,client:client,storeFactory:factory(for:database))
+        let loaded = await waitUntil { model.dataReady }
+        XCTAssertTrue(loaded)
+
+        XCTAssertEqual(model.workspaceTeamMembers(includeInactive:true).map(\.id),[primaryMemberID])
+        XCTAssertFalse(model.workspaceTeamMembers(includeInactive:true).contains { $0.id == secondaryMemberID })
+        model.taskAssigneeFilter = .member(primaryMemberID)
+        let primary = try XCTUnwrap(model.teamMember(id:primaryMemberID))
+        try await model.setTeamMemberActive(primary,isActive:false)
+        XCTAssertEqual(model.taskAssigneeFilter,.all)
+    }
+
+    @MainActor func testTaskTeamFiltersMatchRootFamiliesAndKeepWatcherAxisIndependent() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let database = directory.appendingPathComponent("task-team-filter-semantics.sqlite3")
+        let primaryRootID:Int64
+        let collaboratorRootID:Int64
+        let watcherRootID:Int64
+        let unassignedRootID:Int64
+        let parentID:Int64
+        let memberID:TeamEntityID
+        do {
+            let seed = try PlannerStore(url:database,backupBeforeNative:false)
+            let project = try seed.createProject(input:ProjectInput(name:"Командные фильтры")).project
+            let member = try seed.createTeamMember(input:TeamMemberInput(displayName:"Мария"))
+            memberID = member.id
+            _ = try seed.addProjectMember(projectID:project.id,memberID:member.id)
+
+            primaryRootID = try seed.addTask(TaskInput(title:"Основная",project:project.name))
+            collaboratorRootID = try seed.addTask(TaskInput(title:"Совместная",project:project.name))
+            watcherRootID = try seed.addTask(TaskInput(title:"Наблюдаемая",project:project.name))
+            unassignedRootID = try seed.addTask(TaskInput(title:"Без команды",project:project.name))
+            parentID = try seed.addTask(TaskInput(title:"Семейство",project:project.name))
+            let childID = try seed.addSubtask(
+                TaskInput(title:"Дочерняя",project:project.name),to:parentID
+            )
+            _ = try seed.setTeamAssignment(
+                projectID:project.id,targetKind:.task,targetID:primaryRootID,
+                responsibility:.primaryAssignee,memberID:member.id
+            )
+            _ = try seed.setTeamParticipants(
+                projectID:project.id,targetKind:.task,targetID:collaboratorRootID,
+                responsibility:.collaborator,memberIDs:[member.id]
+            )
+            _ = try seed.setTeamParticipants(
+                projectID:project.id,targetKind:.task,targetID:watcherRootID,
+                responsibility:.watcher,memberIDs:[member.id]
+            )
+            _ = try seed.setTeamAssignment(
+                projectID:project.id,targetKind:.task,targetID:childID,
+                responsibility:.primaryAssignee,memberID:member.id
+            )
+        }
+
+        let model = AppModel(storeURL:database,client:client,storeFactory:factory(for:database))
+        let loaded = await waitUntil { model.dataReady }
+        XCTAssertTrue(loaded)
+        model.taskStatus = .inProgress
+
+        model.taskAssigneeFilter = .member(memberID)
+        XCTAssertEqual(
+            Set(model.filteredTasks.map(\.id)),
+            Set([primaryRootID,collaboratorRootID,parentID]),
+            "Исполнитель включает основного, соисполнителя и назначенную подзадачу, но не наблюдателя."
+        )
+
+        model.taskAssigneeFilter = .unassigned
+        XCTAssertEqual(
+            Set(model.filteredTasks.map(\.id)),Set([watcherRootID,unassignedRootID]),
+            "Наблюдение не превращает задачу в назначенную исполнителю."
+        )
+
+        model.taskAssigneeFilter = .all
+        model.taskWatcherFilter = .member(memberID)
+        XCTAssertEqual(model.filteredTasks.map(\.id),[watcherRootID])
+
+        model.taskWatcherFilter = .unassigned
+        XCTAssertEqual(
+            Set(model.filteredTasks.map(\.id)),
+            Set([primaryRootID,collaboratorRootID,unassignedRootID,parentID])
+        )
+
+        let project = try XCTUnwrap(model.projectRecord(named:"Командные фильтры"))
+        _ = try await model.setProjectArchived(project,isArchived:true)
+        XCTAssertEqual(
+            model.teamMemberImpact(memberID).activeAssignmentCount,0,
+            "Связи read-only архива остаются историей и не блокируют lifecycle участника."
+        )
+    }
+
+    @MainActor func testInactiveHistoricalTeamMemberRemainsVisibleWithoutBecomingActive() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let database = directory.appendingPathComponent("inactive-team-history.sqlite3")
+        let taskID:Int64
+        let formerID:TeamEntityID
+        do {
+            let seed = try PlannerStore(url:database,backupBeforeNative:false)
+            let project = try seed.createProject(input:ProjectInput(name:"История команды")).project
+            let currentOwner = try seed.createTeamMember(
+                input:TeamMemberInput(displayName:"Текущий руководитель")
+            )
+            let former = try seed.createTeamMember(
+                input:TeamMemberInput(displayName:"Бывший исполнитель")
+            )
+            formerID = former.id
+            _ = try seed.addProjectMember(projectID:project.id,memberID:currentOwner.id,role:.owner)
+            _ = try seed.addProjectMember(projectID:project.id,memberID:former.id,role:.member)
+            taskID = try seed.addTask(TaskInput(
+                title:"Сохранить автора",project:project.name,result:"История видна"
+            ))
+            _ = try seed.setTeamAssignment(
+                projectID:project.id,targetKind:.task,targetID:taskID,
+                responsibility:.primaryAssignee,memberID:former.id
+            )
+            _ = try seed.setTeamAssignment(
+                projectID:project.id,targetKind:.task,targetID:taskID,
+                responsibility:.primaryAssignee,memberID:nil
+            )
+            _ = try seed.setTeamParticipants(
+                projectID:project.id,targetKind:.task,targetID:taskID,
+                responsibility:.collaborator,memberIDs:[former.id]
+            )
+            _ = try seed.setTeamParticipants(
+                projectID:project.id,targetKind:.task,targetID:taskID,
+                responsibility:.collaborator,memberIDs:[]
+            )
+            _ = try seed.setTeamMemberActive(id:former.id,isActive:false)
+        }
+
+        let model = AppModel(storeURL:database,client:client,storeFactory:factory(for:database))
+        let loaded = await waitUntil { model.dataReady }
+        XCTAssertTrue(loaded)
+
+        let history = model.inactiveHistoricalTeamMembers(
+            targetKind:.task,targetID:taskID,
+            responsibilities:[.primaryAssignee,.collaborator,.watcher]
+        )
+        XCTAssertEqual(history.map(\.id),[formerID],"Несколько прошлых ролей не дублируют участника.")
+        XCTAssertEqual(history.first?.displayName,"Бывший исполнитель")
+        XCTAssertFalse(try XCTUnwrap(history.first).isActive)
+        XCTAssertNil(model.taskTeamAssignment(taskID:taskID).primaryAssigneeID)
     }
 
     @MainActor func testAppModelCreatesPersistedSubtaskAndKeepsParentProject() async throws {

@@ -8,6 +8,7 @@ import PlannerCore
 enum GlobalSearchKind:String,CaseIterable,Identifiable,Sendable {
     case project
     case task
+    case discussion
     case note
     case material
 
@@ -16,6 +17,7 @@ enum GlobalSearchKind:String,CaseIterable,Identifiable,Sendable {
         switch self {
         case .project:return "Проекты"
         case .task:return "Задачи"
+        case .discussion:return "Обсуждения"
         case .note:return "Заметки"
         case .material:return "Материалы"
         }
@@ -24,6 +26,7 @@ enum GlobalSearchKind:String,CaseIterable,Identifiable,Sendable {
         switch self {
         case .project:return "Проект"
         case .task:return "Задача"
+        case .discussion:return "Комментарий"
         case .note:return "Заметка"
         case .material:return "Материал"
         }
@@ -32,8 +35,9 @@ enum GlobalSearchKind:String,CaseIterable,Identifiable,Sendable {
         switch self {
         case .project:return 0
         case .task:return 1
-        case .note:return 2
-        case .material:return 3
+        case .discussion:return 2
+        case .note:return 3
+        case .material:return 4
         }
     }
 }
@@ -42,6 +46,7 @@ enum GlobalSearchScope:String,CaseIterable,Identifiable,Sendable {
     case all
     case projects
     case tasks
+    case discussions
     case notes
     case materials
 
@@ -51,6 +56,7 @@ enum GlobalSearchScope:String,CaseIterable,Identifiable,Sendable {
         case .all:return "Везде"
         case .projects:return "Проекты"
         case .tasks:return "Задачи"
+        case .discussions:return "Обсуждения"
         case .notes:return "Заметки"
         case .materials:return "Материалы"
         }
@@ -60,6 +66,7 @@ enum GlobalSearchScope:String,CaseIterable,Identifiable,Sendable {
         case .all:return nil
         case .projects:return .project
         case .tasks:return .task
+        case .discussions:return .discussion
         case .notes:return .note
         case .materials:return .material
         }
@@ -72,6 +79,7 @@ enum GlobalSearchScope:String,CaseIterable,Identifiable,Sendable {
 enum GlobalSearchActionID:Hashable,Sendable {
     case project(projectID:Int64,name:String)
     case task(taskID:Int64,projectID:Int64?,projectName:String)
+    case comment(commentID:TeamEntityID,projectID:Int64,taskID:Int64?,projectName:String)
     case note(noteID:Int64,projectID:Int64,projectName:String)
     case material(materialID:Int64,projectID:Int64,projectName:String)
 }
@@ -117,6 +125,11 @@ enum GlobalSearchNormalizer {
     }
 }
 
+private struct GlobalSearchTeamTarget:Hashable {
+    let kind:TeamAssignmentTargetKind
+    let id:Int64
+}
+
 /// Immutable local index. No database or file access happens during search.
 /// Rebuild it from the current AppModel snapshot whenever the sheet is opened.
 struct GlobalSearchIndex:Sendable {
@@ -134,7 +147,8 @@ struct GlobalSearchIndex:Sendable {
     let items:[GlobalSearchItem]
 
     init(projects:[PlannerProject],tasks:[PlannerTask],planning:[ProjectPlanning],
-         materials:[ProjectMaterial]) {
+         materials:[ProjectMaterial],comments:[ProjectComment] = [],
+         teamDirectory:TeamDirectory = TeamDirectory()) {
         var projectsByID:[Int64:PlannerProject] = [:]
         for project in planning.map(\.project) { projectsByID[project.id] = project }
         for project in projects { projectsByID[project.id] = project }
@@ -149,23 +163,84 @@ struct GlobalSearchIndex:Sendable {
 
         var taskPlanningByTaskID:[Int64:TaskPlanning] = [:]
         var stageNameByID:[Int64:String] = [:]
+        var stagesByProjectID:[Int64:[ProjectStage]] = [:]
         for snapshot in planning {
             for taskPlanning in snapshot.task_planning {
                 taskPlanningByTaskID[taskPlanning.task_id] = taskPlanning
             }
-            for stage in snapshot.stages { stageNameByID[stage.id] = stage.name }
+            for stage in snapshot.stages {
+                stageNameByID[stage.id] = stage.name
+                stagesByProjectID[stage.project_id,default:[]].append(stage)
+            }
+        }
+
+        let memberByID = Dictionary(uniqueKeysWithValues:teamDirectory.members.map { ($0.id,$0) })
+        let activeMembershipsByProject = Dictionary(grouping:teamDirectory.memberships.filter {
+            !$0.metadata.isArchived
+        },by:\.projectID)
+        let assignmentsByTarget = Dictionary(grouping:teamDirectory.assignments) {
+            GlobalSearchTeamTarget(kind:$0.targetKind,id:$0.targetID)
+        }
+        func assignments(_ kind:TeamAssignmentTargetKind,_ id:Int64) -> [ProjectTeamAssignment] {
+            assignmentsByTarget[GlobalSearchTeamTarget(kind:kind,id:id),default:[]]
+                .filter(\.isActive)
+                .sorted { $0.id < $1.id }
+        }
+        func hasTypedHistory(_ kind:TeamAssignmentTargetKind,_ id:Int64,
+                             _ responsibilities:Set<TeamResponsibilityKind>) -> Bool {
+            assignmentsByTarget[GlobalSearchTeamTarget(kind:kind,id:id),default:[]].contains {
+                responsibilities.contains($0.responsibility)
+            }
+        }
+        func memberText(_ assignment:ProjectTeamAssignment) -> String {
+            guard let member = memberByID[assignment.memberID] else { return "" }
+            // The workspace-wide index must not reveal private contact data
+            // through either result matching or query probing.
+            return [
+                member.displayName,member.jobTitle,
+                Self.responsibilitySearchTitle(assignment.responsibility),
+                member.isActive ? "активен" : "неактивен деактивирован"
+            ].joined(separator:" ")
+        }
+        func assignmentText(_ values:[ProjectTeamAssignment]) -> String {
+            values.map(memberText).joined(separator:" ")
+        }
+        func membershipText(_ projectID:Int64) -> String {
+            activeMembershipsByProject[projectID,default:[]].compactMap { membership in
+                guard let member = memberByID[membership.memberID] else { return nil }
+                return [
+                    member.displayName,member.jobTitle,
+                    Self.membershipRoleSearchTitle(membership.role),
+                    member.isActive ? "активен" : "неактивен деактивирован"
+                ].joined(separator:" ")
+            }.joined(separator:" ")
         }
 
         var result:[Entry] = []
         for project in orderedProjects {
+            let ownerAssignments = assignments(.project,project.id).filter {
+                $0.responsibility == .projectOwner
+            }
+            let hasTypedOwner = hasTypedHistory(.project,project.id,[.projectOwner])
+            let typedOwner = ownerAssignments.compactMap { memberByID[$0.memberID]?.displayName }.first
+            let stageTeamText = stagesByProjectID[project.id,default:[]].map { stage in
+                let typed = assignments(.stage,stage.id).filter { $0.responsibility == .stageOwner }
+                let people = hasTypedHistory(.stage,stage.id,[.stageOwner]) ?
+                    assignmentText(typed) : stage.owner
+                return "\(stage.name) \(people)"
+            }.joined(separator:" ")
             result.append(Self.entry(
                 item:GlobalSearchItem(
                     id:"project:\(project.id)",kind:.project,title:project.name,
-                    subtitle:Self.projectSubtitle(project),projectName:project.name,
+                    subtitle:Self.projectSubtitle(
+                        project,typedOwner:typedOwner,useTypedOwner:hasTypedOwner
+                    ),projectName:project.name,
                     isProjectArchived:project.isArchived,
                     action:.project(projectID:project.id,name:project.name)
                 ),
-                details:[project.goal,project.definition_of_done,project.owner,
+                details:[project.goal,project.definition_of_done,
+                         hasTypedOwner ? assignmentText(ownerAssignments) : project.owner,
+                         membershipText(project.id),stageTeamText,
                          Self.projectStateTitle(project.state),Self.archiveSearchText(project)]
             ))
         }
@@ -181,6 +256,12 @@ struct GlobalSearchIndex:Sendable {
             let project = projectByName[GlobalSearchNormalizer.normalize(task.project)]
             let hierarchy = task.parent_task_id == nil ? "Основная задача" : "Подзадача"
             let taskPlanning = taskPlanningByTaskID[task.id]
+            let teamAssignments = assignments(.task,task.id).filter {
+                [.primaryAssignee,.collaborator,.watcher].contains($0.responsibility)
+            }
+            let hasTypedTeam = hasTypedHistory(
+                .task,task.id,[.primaryAssignee,.collaborator,.watcher]
+            )
             let status = Self.taskStatusTitle(task,planning:taskPlanning,tasksByID:tasksByID)
             result.append(Self.entry(
                 item:GlobalSearchItem(
@@ -191,9 +272,45 @@ struct GlobalSearchIndex:Sendable {
                 ),
                 details:[task.result,status,hierarchy,task.due_date,
                          taskPlanning.map { Self.taskPlanningSearchText(
-                            $0,stageName:$0.stage_id.flatMap { stageNameByID[$0] }
+                            $0,stageName:$0.stage_id.flatMap { stageNameByID[$0] },
+                            includeLegacyAssignee:!hasTypedTeam
                          ) } ?? "",
+                         assignmentText(teamAssignments),
                          project.map(Self.archiveSearchText) ?? ""]
+            ))
+        }
+
+        let materialByID = Dictionary(uniqueKeysWithValues:materials.map { ($0.id,$0) })
+        for comment in comments.sorted(by:{ lhs,rhs in
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+            return lhs.id.storageValue < rhs.id.storageValue
+        }) where !comment.isDeleted {
+            guard let project = projectsByID[comment.projectID] else { continue }
+            let task = comment.taskID.flatMap { tasksByID[$0] }
+            let linkedMembers = (comment.mentionedMemberIDs + comment.memberLinkIDs)
+                .compactMap { memberByID[$0]?.displayName }
+            let linkedTasks = comment.taskLinkIDs.compactMap { tasksByID[$0]?.title }
+            let linkedStages = comment.stageLinkIDs.compactMap { stageNameByID[$0] }
+            let linkedMaterials = comment.materialLinkIDs.compactMap { materialByID[$0]?.display_name }
+            let title = Self.commentResultTitle(comment.body)
+            result.append(Self.entry(
+                item:GlobalSearchItem(
+                    id:"comment:\(comment.id.storageValue)",kind:.discussion,title:title,
+                    subtitle:[project.name,task.map { "Задача: \($0.title)" } ?? "Проектное обсуждение",
+                              comment.authorDisplayName].joined(separator:" · "),
+                    projectName:project.name,isProjectArchived:project.isArchived,
+                    action:.comment(
+                        commentID:comment.id,projectID:project.id,taskID:comment.taskID,
+                        projectName:project.name
+                    )
+                ),
+                // Deleted comments are excluded above. Only display metadata
+                // is indexed for linked materials; private paths/bookmarks and
+                // member contact fields never enter the search corpus.
+                details:[comment.body,comment.authorDisplayName,
+                         linkedMembers.joined(separator:" "),linkedTasks.joined(separator:" "),
+                         linkedStages.joined(separator:" "),linkedMaterials.joined(separator:" "),
+                         Self.archiveSearchText(project)]
             ))
         }
 
@@ -205,6 +322,10 @@ struct GlobalSearchIndex:Sendable {
             guard let project = projectsByID[note.project_id] else { continue }
             let kind = Self.noteKindTitle(note.kind)
             let status = Self.noteStatusTitle(note.status)
+            let teamAssignments = assignments(.note,note.id).filter {
+                $0.responsibility == .noteOwner || $0.responsibility == .meetingParticipant
+            }
+            let hasTypedTeam = hasTypedHistory(.note,note.id,[.noteOwner,.meetingParticipant])
             result.append(Self.entry(
                 item:GlobalSearchItem(
                     id:"note:\(note.id)",kind:.note,title:note.title,
@@ -212,8 +333,11 @@ struct GlobalSearchIndex:Sendable {
                     projectName:project.name,isProjectArchived:project.isArchived,
                     action:.note(noteID:note.id,projectID:project.id,projectName:project.name)
                 ),
-                details:[note.body,note.owner,note.tags.joined(separator:" "),note.mitigation,
-                         note.decision_rationale,note.participants.joined(separator:" "),
+                details:[note.body,hasTypedTeam ? "" : note.owner,
+                         note.tags.joined(separator:" "),note.mitigation,
+                         note.decision_rationale,
+                         hasTypedTeam ? "" : note.participants.joined(separator:" "),
+                         assignmentText(teamAssignments),
                          note.action_items.joined(separator:" "),status,kind,
                          Self.archiveSearchText(project)]
             ))
@@ -300,9 +424,11 @@ struct GlobalSearchIndex:Sendable {
         return lhs.item.id < rhs.item.id
     }
 
-    private static func projectSubtitle(_ project:PlannerProject) -> String {
+    private static func projectSubtitle(_ project:PlannerProject,typedOwner:String? = nil,
+                                        useTypedOwner:Bool = false) -> String {
         var values = [projectStateTitle(project.state)]
-        if !project.owner.isEmpty { values.append(project.owner) }
+        let owner = useTypedOwner ? (typedOwner ?? "") : project.owner
+        if !owner.isEmpty { values.append(owner) }
         return values.joined(separator:" · ")
     }
     private static func archiveSearchText(_ project:PlannerProject) -> String {
@@ -312,6 +438,11 @@ struct GlobalSearchIndex:Sendable {
         let fileExtension = (material.display_name as NSString).pathExtension
         if !fileExtension.isEmpty { return fileExtension.uppercased() }
         return "Файл проекта"
+    }
+    private static func commentResultTitle(_ body:String) -> String {
+        let collapsed = body.split(whereSeparator:\.isWhitespace).joined(separator:" ")
+        guard collapsed.count > 96 else { return collapsed }
+        return String(collapsed.prefix(95))+"…"
     }
     private static func projectStateTitle(_ state:ProjectState) -> String {
         switch state {
@@ -330,15 +461,36 @@ struct GlobalSearchIndex:Sendable {
             taskStatus:task.status,workflowState:workflow,isBlocked:blocked
         ).title
     }
-    private static func taskPlanningSearchText(_ planning:TaskPlanning,stageName:String?) -> String {
+    private static func taskPlanningSearchText(_ planning:TaskPlanning,stageName:String?,
+                                               includeLegacyAssignee:Bool = true) -> String {
         [
             workItemKindSearchTitle(planning.kind),planning.kind.rawValue,
             workflowSearchTitle(planning.state),planning.state.rawValue,
-            planning.assignee,planning.labels.joined(separator:" "),planning.description,
+            includeLegacyAssignee ? planning.assignee : "",
+            planning.labels.joined(separator:" "),planning.description,
             planning.manual_block_reason,stageName ?? "",planning.start_date,planning.due_date,
             scheduleModeSearchTitle(planning.schedule_mode),planning.schedule_mode.rawValue,
             planning.story_points > 0 ? "\(planning.story_points) story points" : ""
         ].joined(separator:" ")
+    }
+    private static func responsibilitySearchTitle(_ value:TeamResponsibilityKind) -> String {
+        switch value {
+        case .projectOwner:return "руководитель владелец проекта"
+        case .stageOwner:return "ответственный за этап"
+        case .primaryAssignee:return "основной исполнитель ответственный"
+        case .collaborator:return "соисполнитель"
+        case .watcher:return "наблюдатель"
+        case .noteOwner:return "владелец автор заметки"
+        case .meetingParticipant:return "участник встречи"
+        }
+    }
+    private static func membershipRoleSearchTitle(_ value:ProjectMembershipRole) -> String {
+        switch value {
+        case .owner:return "владелец руководитель проекта"
+        case .manager:return "менеджер проекта"
+        case .member:return "участник команды"
+        case .viewer:return "наблюдатель просмотр"
+        }
     }
     private static func workItemKindSearchTitle(_ kind:ProjectWorkItemKind) -> String {
         switch kind {
@@ -418,6 +570,7 @@ struct GlobalSearchIndex:Sendable {
         }
         .frame(minWidth:layout.scaled(680),idealWidth:layout.scaled(760),minHeight:layout.scaled(520))
         .background(Color(nsColor:.windowBackgroundColor))
+        .accessibilityIdentifier("planner.globalSearch.sheet")
         .onAppear { searchFocused = true }
     }
 
@@ -427,7 +580,7 @@ struct GlobalSearchIndex:Sendable {
             VStack(alignment:.leading,spacing:layout.scaled(3)) {
                 Text("Поиск по всему пространству").plannerFont(size:19,weight:.semibold)
                     .accessibilityAddTraits(.isHeader)
-                Text("Проекты, задачи, подзадачи, заметки и материалы")
+                Text("Проекты, задачи, обсуждения, заметки и материалы")
                     .plannerFont(size:11).foregroundStyle(.secondary)
             }
             Spacer(minLength:0)
@@ -443,9 +596,10 @@ struct GlobalSearchIndex:Sendable {
         VStack(spacing:layout.scaled(13)) {
             HStack(spacing:layout.scaled(9)) {
                 Image(systemName:"magnifyingglass").plannerFont(size:14).foregroundStyle(.secondary)
-                TextField("Название, текст, проект или файл",text:$query)
+                TextField("Название, комментарий, проект или файл",text:$query)
                     .plannerFont(size:14).textFieldStyle(.plain).focused($searchFocused)
                     .accessibilityLabel("Глобальный поиск")
+                    .accessibilityIdentifier("planner.globalSearch.query")
                     .onSubmit { if let first = hits.first { select(first.item) } }
                 if !query.isEmpty {
                     Button { query = "" } label: {
@@ -529,6 +683,7 @@ struct GlobalSearchIndex:Sendable {
         switch kind {
         case .project:return "folder"
         case .task:return "checklist"
+        case .discussion:return "bubble.left.and.bubble.right"
         case .note:return "note.text"
         case .material:return "doc"
         }
@@ -536,6 +691,7 @@ struct GlobalSearchIndex:Sendable {
     private func tint(for kind:GlobalSearchKind) -> Color {
         switch kind {
         case .project,.task:return PlannerTheme.blue
+        case .discussion:return .indigo
         case .note:return .teal
         case .material:return .purple
         }
