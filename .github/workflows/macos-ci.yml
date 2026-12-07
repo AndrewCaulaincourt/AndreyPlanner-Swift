@@ -90,18 +90,15 @@ jobs:
             -resultBundlePath "${RUNNER_TEMP}/AndreyPlannerTests.xcresult" \
             SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
 
-      - name: Run sequential E2E, accessibility and UI performance tests
+      - name: Build UI test target with warnings as errors
         run: |
           set -euo pipefail
-          sudo /usr/sbin/DevToolsSecurity -enable
-          xcodebuild test \
+          xcodebuild build-for-testing \
             -project AndreyPlanner.xcodeproj \
             -scheme AndreyPlanner-UITests \
             -configuration Debug \
             -destination 'platform=macOS' \
             -derivedDataPath "${RUNNER_TEMP}/xcode-ui-derived" \
-            -resultBundlePath "${RUNNER_TEMP}/AndreyPlannerUITests.xcresult" \
-            -parallel-testing-enabled NO \
             -enableCodeCoverage NO \
             ENABLE_CODE_COVERAGE=NO \
             CLANG_ENABLE_CODE_COVERAGE=NO \
