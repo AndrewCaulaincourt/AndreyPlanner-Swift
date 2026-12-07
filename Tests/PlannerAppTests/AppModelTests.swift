@@ -3617,6 +3617,7 @@ final class AppModelTests:XCTestCase {
             throw PlannerError.storage("Не удалось открыть временную тестовую SQLite.")
         }
         defer { sqlite3_close(handle) }
+        sqlite3_busy_timeout(handle,5_000)
         guard sqlite3_exec(handle,sql,nil,nil,nil) == SQLITE_OK else {
             throw PlannerError.storage(String(cString:sqlite3_errmsg(handle)))
         }
@@ -3628,6 +3629,7 @@ final class AppModelTests:XCTestCase {
             throw PlannerError.storage("Не удалось открыть временную тестовую SQLite.")
         }
         defer { sqlite3_close(handle) }
+        sqlite3_busy_timeout(handle,5_000)
         var statement:OpaquePointer?
         guard sqlite3_prepare_v2(handle,"UPDATE plans SET plan_json=? WHERE day=?",-1,&statement,nil) == SQLITE_OK,
               let statement else { throw PlannerError.storage(String(cString:sqlite3_errmsg(handle))) }
